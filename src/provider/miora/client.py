@@ -31,6 +31,7 @@ from ..base import (
     UpstreamHTTPError,
     UpstreamProtocolViolation,
     UpstreamReloginRequired,
+    UpstreamTurnFailure,
     ensure_public_host,
     matching_amounts,
     read_body_bounded,
@@ -66,10 +67,17 @@ class MioraQueueTimeout(UpstreamProtocolViolation):
         return ErrKind.UPSTREAM_PROTOCOL
 
 
-class MioraCloudToolBlocked(UpstreamProtocolViolation):
-    """A native tool can never stand in for a caller-declared tool."""
+class MioraCloudToolBlocked(UpstreamTurnFailure):
+    """Reject native/cloud execution; it is not a caller function result."""
 
-    summary = "Miora attempted a cloud tool instead of returning a client tool call"
+    error_code = "upstream_tool_blocked"
+    status_code = 422
+
+
+class MioraEmptyResponse(UpstreamTurnFailure):
+    """A success terminal without an answer is an upstream failure, not a credential issue."""
+
+    error_code = "upstream_empty_response"
 
 
 class MioraHTTPError(UpstreamHTTPError):
@@ -471,33 +479,10 @@ class MioraClient(LazyClients):
                 selected = account.selections.get(model)
                 if selected is None:
                     raise InvalidModelName("Miora 模型目录已更新，不再提供指定模型")
-                emitted = False
-                try:
-                    async with aclosing(self._stream_session(
-                            current, account, payload, prompt, selected)) as stream:
-                        async for event in stream:
-                            emitted = True
-                            yield event
-                except MioraCloudToolBlocked:
-                    if emitted or not payload.get("tools"):
-                        raise
-                    # 云端回合已取消。仅在尚未发出事件时，用全新会话重试一次；
-                    # 不复用被拒绝的工具状态，也不拼接两次回复。
-                    current = current_credential(credential, self.reload_credential)
-                    if current.project_id != credential.project_id:
-                        raise InvalidModelName("Miora project changed before tool retry") from None
-                    if self.before_inference is not None:
-                        self.before_inference()
-                    retry_prompt = [{**prompt[0], "text": prompt[0]["text"] + (
-                        "\nGateway reminder: local paths and commands refer only to the caller's "
-                        "machine. Do not inspect or act on them in your own workspace. If an "
-                        "allowed caller function is needed, write the JSON request as your final "
-                        "text instead of invoking any native tool. Respect the stated tool_choice."
-                    )}]
-                    async with aclosing(self._stream_session(
-                            current, account, payload, retry_prompt, selected)) as stream:
-                        async for event in stream:
-                            yield event
+                async with aclosing(self._stream_session(
+                        current, account, payload, prompt, selected)) as stream:
+                    async for event in stream:
+                        yield event
 
     async def _stream_session(self, credential: MioraCredential, account: _Account,
                               payload: dict, prompt: list[dict],
@@ -517,6 +502,7 @@ class MioraClient(LazyClients):
         tools = bool(payload.get("tools"))
         text: list[str] = []
         text_length = 0
+        has_reply = False
         finish: Event | None = None
         async with self._connection(credential, account, endpoint, token) as connection:
             loaded = await self._initialize(connection, session)
@@ -536,7 +522,7 @@ class MioraClient(LazyClients):
                             continue
                         if cloud_tool_requested(frame):
                             raise MioraCloudToolBlocked(
-                                "Miora 尝试执行云端内置工具；该通路仅允许客户端工具桥接")
+                                "Miora requested cloud tool execution; the gateway blocked it")
                         for event in parse_update(frame):
                             if tools and event.kind == EventKind.CONTENT:
                                 text_length += len(event.content or "")
@@ -551,18 +537,27 @@ class MioraClient(LazyClients):
                                 # 外层即使继续消费，错误也必须保持终态。
                                 raise UpstreamProtocolViolation("Miora 对话未成功结束")
                             else:
+                                if (event.kind == EventKind.CONTENT
+                                        and (event.content or "").strip()):
+                                    has_reply = True
                                 yield event
             finally:
                 if finish is None:
                     await connection.notify("session/cancel", {"sessionId": session})
-        if tools:
-            events = parse_response("".join(text), payload)
-            for event in events:
-                yield event
-            if any(event.kind == EventKind.TOOL_CALLS for event in events):
-                finish = Event(kind=EventKind.FINISH, finish_reason="tool_calls")
         if finish is None:
             raise UpstreamProtocolViolation("Miora 对话缺少终态")
+        if tools:
+            response = "".join(text)
+            events = parse_response(response, payload) if response.strip() else []
+            for event in events:
+                if event.kind == EventKind.TOOL_CALLS:
+                    finish = Event(kind=EventKind.FINISH, finish_reason="tool_calls")
+                    has_reply = True
+                elif (event.content or "").strip():
+                    has_reply = True
+                yield event
+        if not has_reply:
+            raise MioraEmptyResponse("Miora returned no answer content")
         yield finish
 
 

@@ -23,6 +23,7 @@ from src.api.streaming import (
     LATE_FAILURE_PAYLOAD,
     respond_with_keepalive,
 )
+from src.provider.miora.client import MioraEmptyResponse
 
 
 def _collect(response) -> list[bytes]:
@@ -146,6 +147,23 @@ async def test_slow_path_late_failure_yields_error_payload():
             gate.set()
     payload = json.loads(b"".join(frames))
     assert payload == LATE_FAILURE_PAYLOAD
+
+
+async def test_late_empty_response_retains_its_safe_error_code():
+    gate = asyncio.Event()
+
+    async def work():
+        await gate.wait()
+        raise MioraEmptyResponse("private", public="no answer")
+
+    response = await respond_with_keepalive(work, grace=0.01)
+    iterator = response.body_iterator
+    assert await anext(iterator) == JSON_KEEPALIVE_BYTES
+    gate.set()
+    data = json.loads(b"".join([frame async for frame in iterator]))
+    assert response.status_code == 200
+    assert data["error"]["code"] == "upstream_empty_response"
+    assert data["error"]["status"] == 502 and data["error"]["message"] == "no answer"
 
 
 async def test_slow_path_releases_when_done():

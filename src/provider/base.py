@@ -726,6 +726,13 @@ class UpstreamProtocolViolation(ValueError):
         self.public_message = message if public is None else public
 
 
+class UpstreamTurnFailure(UpstreamProtocolViolation):
+    """A submitted turn failed; use a controlled error and do not replay it."""
+
+    error_code: str
+    status_code = 502
+
+
 class UpstreamTransportError(ConnectionError):
     """上游请求在传输层失败（连接超时 / DNS / 连接被拒 / 读超时）。
 

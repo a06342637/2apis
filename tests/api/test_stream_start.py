@@ -52,6 +52,18 @@ async def test_first_frame_request_error_becomes_400():
     assert mark == ["closed"]          # 出口生成器被关闭 → 租约归还
 
 
+@pytest.mark.parametrize("code,status", [
+    ("upstream_empty_response", 502), ("upstream_tool_blocked", 422),
+])
+async def test_submitted_upstream_failure_before_headers_uses_specific_status(code, status):
+    closed = []
+    response = await respond_with_stream_start(_gen([b"error"], mark=closed),
+                                               {"code": code, "message": "safe description"})
+    assert response.status_code == status
+    assert code in response.body.decode()
+    assert closed == ["closed"]
+
+
 async def test_first_frame_content_keeps_200_and_same_frames():
     """正常首帧：状态码仍是 200，首帧回填后帧序列逐字节不变。"""
     terminal: dict[str, str] = {}
