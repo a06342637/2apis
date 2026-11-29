@@ -22,6 +22,7 @@ from ..base import (
     ErrKind,
     EventKind,
     UpstreamHTTPError,
+    UpstreamIncompleteResponse,
     UpstreamProtocolViolation,
     read_body_bounded,
     retry_hints,
@@ -264,7 +265,7 @@ class AcpConnection:
                         # 迟到的上一轮 RPC 响应不是当前轮的内容或终态。
                         if is_prompt and self._prompt_progress(frame, session_id):
                             idle_deadline = now() + self.timeout
-                        if frame.get("method") == "session/endTurn":
+                        if is_prompt and frame.get("method") == "session/endTurn":
                             candidate = frame.get("params")
                             if (isinstance(candidate, dict)
                                     and candidate.get("sessionId") == session_id):
@@ -275,7 +276,7 @@ class AcpConnection:
                                     # POST 的成功 result 将本轮部分回答收成成功。
                                     label = reason if reason in _FAILED_STOP_REASONS else "unknown"
                                     logger.warning("Miora ACP turn failed: stop_reason=%s", label)
-                                    raise UpstreamProtocolViolation("Miora ACP 对话未成功结束")
+                                    raise UpstreamIncompleteResponse("Miora ACP 对话未成功结束")
                         yield frame
                 # GET endTurn 是内容已全部送达的栅栏；POST result 先到也不丢尾帧。
                 if result is not None and end_params is not None:
@@ -287,7 +288,7 @@ class AcpConnection:
                     reason = end_params.get("stopReason")
                     if reason is None:
                         logger.warning("Miora ACP turn failed: stop_reason=missing")
-                        raise UpstreamProtocolViolation("Miora ACP 对话未成功结束")
+                        raise UpstreamIncompleteResponse("Miora ACP 对话未成功结束")
                     yield {"jsonrpc": "2.0", "id": request_id,
                            "result": {"stopReason": reason}}
                     return

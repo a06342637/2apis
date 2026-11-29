@@ -19,6 +19,7 @@ from ..provider.base import CheckinResult, UpstreamReloginRequired
 from ..request_context import credential_scope
 from . import TaskReport
 from .account_shape import is_enterprise_account
+from .maintenance import MaintenanceQueue, background_slot
 from .pacer import Pacer
 from .refresh import _wait_committed
 
@@ -114,9 +115,11 @@ class CheckinTask:
                  jitter_minutes: int | Callable[[], int] = 0,
                  skip_providers: str | Callable[[], str] = "",
                  auto_login: bool | Callable[[], bool] = False,
-                 rng: Callable[[int], int] | None = None) -> None:
+                 rng: Callable[[int], int] | None = None,
+                 maintenance: MaintenanceQueue | None = None) -> None:
         self._credentials = credentials
         self._providers = providers
+        self._maintenance = maintenance
         self._on_success = on_success
         # 签到审计日志仓储（CheckinEventRepository）：None 时（老调用方/测试）
         # 不落库，只跑签到本身——生产路径总是传入。
@@ -383,75 +386,85 @@ class CheckinTask:
                 continue
             provider = self._providers.get(candidate.provider)
             checkin_scope = getattr(provider, "checkin_scope", None)
-            # 解不开（APP_SECRET 换过 / 密文损坏）→ 跳过这条凭证：一条坏凭证
-            # 不该让整轮签到失败（早先直接冒泡 → 整轮任务挂掉）。
-            try:
-                data = self._credentials.credential_data(candidate.credential_id)
-            except CredentialDecryptError:
-                logger.error("签到跳过 %s：凭证解密失败（APP_SECRET 是否被更换过？）",
-                             candidate.credential_id)
-                report.skipped += 1
-                continue
-            if provider is None or data is None or checkin_scope is None:
-                report.skipped += 1
-                continue
-            # 企业版账号没有个人版签到活动：硬跑必然失败，会把「今日全成功」
-            # 涂黑并触发 checkin_failing 告警（见 `account_shape`）。
-            if is_enterprise_account(data):
-                report.skipped += 1
-                continue
-            # 身份未知（provider 返回空 scope）时绝不共享：共享会让第二个账号被
-            # 永久跳过（空 scope 相同 → seen 去重命中），代价是漏签一个号且无任何
-            # 报错。回落到 credential_id 最坏只是多签一次，上游签到幂等（返回 ALREADY）。
-            scope = checkin_scope(data) or f"credential|{candidate.credential_id}"
-            done_key = self._done_key(day, scope)
-            if self._sealed(done_key, current):
-                report.skipped += 1                      # 封账未到期，不再调上游
-                continue
-            if scope in seen:
-                report.skipped += 1                      # 同一轮同上游账号只签一次
-                continue
-            seen.add(scope)
-            if self._backed_off(done_key, current, manual=manual):
-                report.skipped += 1                      # 退避未到期，不调上游
-                continue
-            report.attempted += 1
-            # 签到一轮含 status+claim+回查三次上游调用，与 quota_probe/growth
-            # 共用同一 Pacer，避免绕开全局频率风控对策
-            if self._pacer is not None:
-                await self._pacer.wait_turn()
-            try:
-                with credential_scope(candidate.credential_id):
-                    result = await provider.checkin(data)
-            except Exception as error:  # noqa: BLE001
-                logger.warning("checkin failed for %s: %s", candidate.credential_id,
-                               error_text(error))
-                self._note_failure(done_key, current)
-                report.failed += 1
-                continue
-            # 当天这笔没发时，若凭证带登录凭据就按需登录一次再核（默认关）：
-            # 上游只在「新登录」补发当天 300，而 refresh 换不出新会话。
-            if not result.ok and self._can_autologin(provider, data, done_key, day):
-                result, data = await self._try_autologin(
-                    provider, candidate, data, result, done_key, day)
-            if result.ok:
-                report.succeeded += 1
-                self._clear_failure(done_key)
-                # 成功即封账该作用域：封账期内不再重试，失败凭证不受影响可继续
-                # 重试。渠道给了 `seal_until` 就按它封（签到周期 ≠ 自然日，
-                # 见 `CheckinResult.seal_until`），否则封到本地当日结束。
-                # 上游可能给出超长值把该凭证长期封住 → 钳到 48h 上界。
-                self._done_scopes[done_key] = self._seal_deadline(result, current)
-                if self._on_success is not None:
-                    self._on_success(candidate.credential_id)
-            else:
-                report.failed += 1
-                self._note_failure(done_key, current, retry_at=result.retry_at)
-                logger.warning("checkin failed for %s: %s",
-                               candidate.credential_id, result.message or "未知原因")
-            # 审计日志：成功/失败/已签都记一行（上游异常没有 result 时不记）。
-            # 失败也要记是刻意的——「这个号连续几天签到都失败」正是要回看的东西。
-            if self._events is not None:
-                self._events.record(credential_id=candidate.credential_id,
-                                    result=result, trigger=trigger)
+            async with background_slot(
+                    self._maintenance, candidate.provider, candidate.credential_id,
+                    "checkin") as admitted:
+                if not admitted:
+                    report.skipped += 1
+                    continue
+                if (self._maintenance is not None
+                        and not self._credentials.maintenance_allowed(candidate.credential_id)):
+                    report.skipped += 1
+                    continue
+                # 解不开（APP_SECRET 换过 / 密文损坏）→ 跳过这条凭证：一条坏凭证
+                # 不该让整轮签到失败（早先直接冒泡 → 整轮任务挂掉）。
+                try:
+                    data = self._credentials.credential_data(candidate.credential_id)
+                except CredentialDecryptError:
+                    logger.error("签到跳过 %s：凭证解密失败（APP_SECRET 是否被更换过？）",
+                                 candidate.credential_id)
+                    report.skipped += 1
+                    continue
+                if provider is None or data is None or checkin_scope is None:
+                    report.skipped += 1
+                    continue
+                # 企业版账号没有个人版签到活动：硬跑必然失败，会把「今日全成功」
+                # 涂黑并触发 checkin_failing 告警（见 `account_shape`）。
+                if is_enterprise_account(data):
+                    report.skipped += 1
+                    continue
+                # 身份未知（provider 返回空 scope）时绝不共享：共享会让第二个账号被
+                # 永久跳过（空 scope 相同 → seen 去重命中），代价是漏签一个号且无任何
+                # 报错。回落到 credential_id 最坏只是多签一次，上游签到幂等（返回 ALREADY）。
+                scope = checkin_scope(data) or f"credential|{candidate.credential_id}"
+                done_key = self._done_key(day, scope)
+                if self._sealed(done_key, current):
+                    report.skipped += 1                      # 封账未到期，不再调上游
+                    continue
+                if scope in seen:
+                    report.skipped += 1                      # 同一轮同上游账号只签一次
+                    continue
+                seen.add(scope)
+                if self._backed_off(done_key, current, manual=manual):
+                    report.skipped += 1                      # 退避未到期，不调上游
+                    continue
+                report.attempted += 1
+                # 签到一轮含 status+claim+回查三次上游调用，与 quota_probe/growth
+                # 共用同一 Pacer，避免绕开全局频率风控对策
+                if self._pacer is not None:
+                    await self._pacer.wait_turn()
+                try:
+                    with credential_scope(candidate.credential_id):
+                        result = await provider.checkin(data)
+                except Exception as error:  # noqa: BLE001
+                    logger.warning("checkin failed for %s: %s", candidate.credential_id,
+                                   error_text(error))
+                    self._note_failure(done_key, current)
+                    report.failed += 1
+                    continue
+                # 当天这笔没发时，若凭证带登录凭据就按需登录一次再核（默认关）：
+                # 上游只在「新登录」补发当天 300，而 refresh 换不出新会话。
+                if not result.ok and self._can_autologin(provider, data, done_key, day):
+                    result, data = await self._try_autologin(
+                        provider, candidate, data, result, done_key, day)
+                if result.ok:
+                    report.succeeded += 1
+                    self._clear_failure(done_key)
+                    # 成功即封账该作用域：封账期内不再重试，失败凭证不受影响可继续
+                    # 重试。渠道给了 `seal_until` 就按它封（签到周期 ≠ 自然日，
+                    # 见 `CheckinResult.seal_until`），否则封到本地当日结束。
+                    # 上游可能给出超长值把该凭证长期封住 → 钳到 48h 上界。
+                    self._done_scopes[done_key] = self._seal_deadline(result, current)
+                    if self._on_success is not None:
+                        self._on_success(candidate.credential_id)
+                else:
+                    report.failed += 1
+                    self._note_failure(done_key, current, retry_at=result.retry_at)
+                    logger.warning("checkin failed for %s: %s",
+                                   candidate.credential_id, result.message or "未知原因")
+                # 审计日志：成功/失败/已签都记一行（上游异常没有 result 时不记）。
+                # 失败也要记是刻意的——「这个号连续几天签到都失败」正是要回看的东西。
+                if self._events is not None:
+                    self._events.record(credential_id=candidate.credential_id,
+                                        result=result, trigger=trigger)
         return report

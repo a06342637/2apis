@@ -17,6 +17,7 @@ from ..error_text import error_text
 from ..request_context import credential_scope
 from . import TaskReport
 from .account_shape import is_enterprise_account
+from .maintenance import MaintenanceQueue, background_slot
 from .pacer import Pacer
 
 logger = logging.getLogger(__name__)
@@ -27,9 +28,11 @@ class GrowthTask:
 
     def __init__(self, credentials: CredentialRepository, providers: dict,
                  events: GrowthRepository, *, allow_irreversible: bool = True,
-                 pacer: Pacer | None = None) -> None:
+                 pacer: Pacer | None = None,
+                 maintenance: MaintenanceQueue | None = None) -> None:
         self._credentials = credentials
         self._providers = providers
+        self._maintenance = maintenance
         self._events = events
         # 不可逆动作开关可热更：每轮读当前值，改配置当轮生效
         self._allow_source = live(allow_irreversible)
@@ -58,48 +61,58 @@ class GrowthTask:
             if candidate.disabled:
                 report.skipped += 1
                 continue
-            # 解不开（APP_SECRET 换过 / 密文损坏）→ 跳过这条凭证：一条坏凭证
-            # 不该让整轮成长中心失败（早先直接冒泡 → 整轮任务挂掉）。
-            try:
-                data = self._credentials.credential_data(candidate.credential_id)
-            except CredentialDecryptError:
-                logger.error("成长中心跳过 %s：凭证解密失败（APP_SECRET 是否被更换过？）",
-                             candidate.credential_id)
-                report.skipped += 1
-                continue
-            if data is None:
-                report.skipped += 1
-                continue
-            # 企业版账号没有成长中心（个人版活动）：跳过，别白耗 Pacer。
-            if is_enterprise_account(data):
-                report.skipped += 1
-                continue
-            # 同上游账号多凭证共享一轮：重复领会被上游拒绝，但要额外打一串请求
-            checkin_scope = getattr(provider, "checkin_scope", None)
-            scope = (checkin_scope(data) or candidate.credential_id) if checkin_scope else (
-                candidate.credential_id)
-            if scope in seen:
-                report.skipped += 1
-                continue
-            seen.add(scope)
-            report.attempted += 1
-            if self._pacer is not None:
-                await self._pacer.wait_turn()
-            try:
-                with credential_scope(candidate.credential_id):
-                    result = await growth(data, allow_irreversible=self.allow_irreversible)
-            except Exception as error:  # noqa: BLE001 - 一个凭证失败不拖累其余
-                logger.warning("growth failed for %s: %s", candidate.credential_id,
-                               error_text(error))
-                report.failed += 1
-                continue
-            if result.ok and not result.session_dead:
-                report.succeeded += 1
-            else:
-                report.failed += 1
-            self._credentials.save_growth_result(candidate.credential_id, result.report)
-            self._events.record(credential_id=candidate.credential_id, result=result,
-                                trigger=trigger)
+            async with background_slot(
+                    self._maintenance, candidate.provider, candidate.credential_id,
+                    "growth") as admitted:
+                if not admitted:
+                    report.skipped += 1
+                    continue
+                if (self._maintenance is not None
+                        and not self._credentials.maintenance_allowed(candidate.credential_id)):
+                    report.skipped += 1
+                    continue
+                # 解不开（APP_SECRET 换过 / 密文损坏）→ 跳过这条凭证：一条坏凭证
+                # 不该让整轮成长中心失败（早先直接冒泡 → 整轮任务挂掉）。
+                try:
+                    data = self._credentials.credential_data(candidate.credential_id)
+                except CredentialDecryptError:
+                    logger.error("成长中心跳过 %s：凭证解密失败（APP_SECRET 是否被更换过？）",
+                                 candidate.credential_id)
+                    report.skipped += 1
+                    continue
+                if data is None:
+                    report.skipped += 1
+                    continue
+                # 企业版账号没有成长中心（个人版活动）：跳过，别白耗 Pacer。
+                if is_enterprise_account(data):
+                    report.skipped += 1
+                    continue
+                # 同上游账号多凭证共享一轮：重复领会被上游拒绝，但要额外打一串请求
+                checkin_scope = getattr(provider, "checkin_scope", None)
+                scope = (checkin_scope(data) or candidate.credential_id) if checkin_scope else (
+                    candidate.credential_id)
+                if scope in seen:
+                    report.skipped += 1
+                    continue
+                seen.add(scope)
+                report.attempted += 1
+                if self._pacer is not None:
+                    await self._pacer.wait_turn()
+                try:
+                    with credential_scope(candidate.credential_id):
+                        result = await growth(data, allow_irreversible=self.allow_irreversible)
+                except Exception as error:  # noqa: BLE001 - 一个凭证失败不拖累其余
+                    logger.warning("growth failed for %s: %s", candidate.credential_id,
+                                   error_text(error))
+                    report.failed += 1
+                    continue
+                if result.ok and not result.session_dead:
+                    report.succeeded += 1
+                else:
+                    report.failed += 1
+                self._credentials.save_growth_result(candidate.credential_id, result.report)
+                self._events.record(credential_id=candidate.credential_id, result=result,
+                                    trigger=trigger)
         return report
 
     def due(self) -> bool:

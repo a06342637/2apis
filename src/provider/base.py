@@ -733,6 +733,12 @@ class UpstreamTurnFailure(UpstreamProtocolViolation):
     status_code = 502
 
 
+class UpstreamIncompleteResponse(UpstreamTurnFailure):
+    """The submitted turn did not provide a successful terminal status."""
+
+    error_code = "upstream_incomplete_response"
+
+
 class UpstreamTransportError(ConnectionError):
     """上游请求在传输层失败（连接超时 / DNS / 连接被拒 / 读超时）。
 

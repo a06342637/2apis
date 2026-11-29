@@ -15,6 +15,7 @@ from src.provider.base import (
     Model,
     UpstreamProtocolViolation,
     UpstreamReloginRequired,
+    UpstreamTurnFailure,
 )
 from src.provider.miora import client as mod
 from src.provider.miora.acp import AcpHTTPError
@@ -342,15 +343,13 @@ async def test_upstream_cancel_preserves_partial_output_but_never_reports_succes
         client = MioraClient(short_client=http, stream_client=http)
         credential = MioraCredential("long", uid="account")
         seen = []
-        with pytest.raises(UpstreamProtocolViolation, match="未成功结束"):
+        with pytest.raises(UpstreamTurnFailure, match="未成功结束") as caught:
             async for event in client.stream_chat(credential, {"messages": []}, "hy4flash-free"):
                 seen.append(event)
         assert [event.content for event in seen if event.kind == EventKind.CONTENT] == (
             ["partial answer"] if partial else [])
-        assert [event.kind for event in seen if event.kind != EventKind.CONTENT] == [
-            EventKind.ERROR,
-        ]
-        assert seen[-1].error_kind == ErrKind.UPSTREAM_PROTOCOL
+        assert all(event.kind == EventKind.CONTENT for event in seen)
+        assert caught.value.error_code == "upstream_incomplete_response"
         assert not any(event.kind == EventKind.FINISH for event in seen)
         assert any(method == "session/cancel" for method, _ in acp.calls)
         assert client._account(credential).users == 0
@@ -372,13 +371,13 @@ async def test_upstream_error_never_releases_buffered_tool_proposals(acp, api, f
     async with httpx.AsyncClient(transport=transport) as http:
         client = MioraClient(short_client=http, stream_client=http)
         seen = []
-        with pytest.raises(UpstreamProtocolViolation, match="未成功结束"):
+        with pytest.raises(UpstreamTurnFailure, match="未成功结束") as caught:
             async for event in client.stream_chat(
                 MioraCredential("long"), payload, "hy4flash-free"
             ):
                 seen.append(event)
-        assert [event.kind for event in seen] == [EventKind.ERROR]
-        assert "private-token" not in seen[0].error_message
+        assert seen == []
+        assert "private-token" not in caught.value.public_message
         assert any(method == "session/cancel" for method, _ in acp.calls)
         await client.aclose()
 
@@ -1050,3 +1049,29 @@ def test_retired_chat_model_and_its_tier_are_not_returned():
     ids = {m.id for m in models}
     assert "gpt-6.1-sol" in ids and "gpt-6.1-sol" in selections
     assert not {"gpt-6-sol", "miora-old-chat"} & (ids | selections.keys())
+
+
+@pytest.mark.parametrize("terminal", [[], [{"result": {}}], [{"error": "private detail"}],
+                                       [{"result": {"stopReason": "cancelled"}}]])
+async def test_bad_terminal_fails_once_and_preserves_usage(acp, api, terminal):
+    _, transport = api
+    usage = update("usage_update")
+    usage["params"]["update"]["usage"] = {"inputTokens": 13, "outputTokens": 2}
+    acp.frames = [update("agent_message_chunk", "partial"), usage, *terminal]
+    seen = []
+    account = MioraCredential("fixture", uid="account")
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = MioraClient(short_client=http, stream_client=http)
+        try:
+            with pytest.raises(UpstreamTurnFailure) as caught:
+                async for event in client.stream_chat(account, {"messages": []}, "hy4flash-free"):
+                    seen.append(event)
+            assert caught.value.error_code == "upstream_incomplete_response"
+            assert "private detail" not in caught.value.public_message
+            assert [e.kind for e in seen] == [EventKind.CONTENT, EventKind.USAGE]
+            assert seen[-1].usage.input_tokens == 13
+            assert [method for method, _ in acp.calls].count("session/prompt") == 1
+            assert [method for method, _ in acp.calls].count("session/cancel") == 1
+            assert not client._account(account).lock.locked()
+        finally:
+            await client.aclose()

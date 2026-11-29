@@ -59,6 +59,7 @@ from ..runtime_settings import RuntimeSettings
 from ..stats.groups import capture_group_scope
 from ..stats.live import LiveEventHub
 from ..stats.query import StatsQuery
+from ..tasks.maintenance import MaintenanceQueue
 from ..webapp.log_buffer import LogBuffer
 
 # 首登强制改密（must_change_password=1）时放行的端点，精确白名单。
@@ -139,6 +140,7 @@ class Services:
     # 凭证在途租约（executor 也持同一实例）：`/metrics` 的 `inflight` gauge 从
     # 它现读。为 None 时该指标输出 0（未装配的测试替身不该崩）。
     inflight: Any = None
+    maintenance: MaintenanceQueue = field(default_factory=MaintenanceQueue)
     # 即时探测（排队或执行中）；不持有凭证数据。
     pending_quota_probes: set[str] = field(default_factory=set)
     # 模型列表缓存：provider_id → {小写模型名: Model}（含元数据）。

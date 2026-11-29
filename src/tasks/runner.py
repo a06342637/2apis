@@ -22,11 +22,12 @@ from .alerting import AlertTask
 from .backup import BackupTask
 from .checkin import CheckinTask
 from .growth import GrowthTask
+from .maintenance import MaintenanceQueue
 from .model_probe import ModelProbeTask
 from .otlp_export import OtlpExportTask
 from .pacer import Pacer
 from .quota_probe import QuotaProbeTask
-from .refresh import RefreshTask
+from .refresh import RefreshTask, _wait_committed
 from .retention import RetentionTask
 from .status import TASK_BY_KEY, TASK_SPECS, TaskStatusStore
 from .upstream_status import UpstreamStatusTask
@@ -52,6 +53,9 @@ class _LoopSpec(NamedTuple):
     key: str
     runner: Callable[[], Awaitable[object]]
     interval: Callable[[], float]
+
+
+_STARTUP_SWEEPS = frozenset({"refresh", "quota_probe", "backup", "retention"})
 
 
 class TaskRunner:
@@ -225,7 +229,7 @@ class TaskRunner:
         return 60.0 if self._checkin.has_times() else 600.0
 
     async def start(self) -> None:
-        """启动所有周期任务；首轮额度探测与 token 预刷新都立即执行（不节流）。
+        """启动周期任务；立即触发 token 预刷新，并在其后做首轮不加间隔的额度探测。
 
         首轮刷新必须抢先跑：循环体是先睡后跑，而 CodeArts 的一次性
         refresh_token 现在只由 RefreshTask 轮转（额度探测不再保活）。服务重启时
@@ -236,23 +240,44 @@ class TaskRunner:
         `_loop` 是先睡后跑，backup 默认 1440 分钟、retention 首轮也要 5 分钟，
         每天重启一次的部署会永远等不到备份（README 承诺「每日」），retention
         也永远清不掉过期明细。各轮互相独立（各自 `_guarded`）：一个失败既不影响
-        另一个，也不影响后面的循环建立。注意**不改变** `_loop_specs` 的接线，
+        另一个；没有首轮扫表的循环不等待这些操作。`_loop_specs` 仍是唯一接线，
         手动触发仍走那份清单。
         """
         resume = getattr(self._refresh, "resume", None)
         if callable(resume):
             resume()
-        await self._guarded(self._refresh.run_once(),
-                            "启动 token 预刷新", key="refresh")
-        await self._guarded(self._quota_probe.run_once(apply_pacing=False),
-                            "启动额度探测", key="quota_probe")
+        # A long account sweep must not hold back the daily check-in clock (or
+        # unrelated background loops). Only the tasks with a first pass wait.
+        specs = self._loop_specs()
+        for spec in specs:
+            if spec.key not in _STARTUP_SWEEPS:
+                self._start_loop(spec)
+        storage_start = asyncio.create_task(self._prime_storage())
+        try:
+            try:
+                await self._run_guarded(self._refresh.run_once,
+                                        "启动 token 预刷新", key="refresh")
+                await self._run_guarded(lambda: self._quota_probe.run_once(apply_pacing=False),
+                                        "启动额度探测", key="quota_probe")
+            finally:
+                # Storage starts independently and may already own a worker
+                # thread. Drain it even if the account sweep was cancelled.
+                await _wait_committed(storage_start)
+        except asyncio.CancelledError:
+            await self.stop()
+            raise
+        for spec in specs:
+            if spec.key in _STARTUP_SWEEPS:
+                self._start_loop(spec)
+
+    def _start_loop(self, spec: _LoopSpec) -> None:
+        self._tasks.append(asyncio.create_task(
+            self._loop(TASK_BY_KEY[spec.key].name, spec.runner, spec.interval, key=spec.key)))
+
+    async def _prime_storage(self) -> None:
         if self._backup is not None:
             await self._guarded(self._sync_backup(), "启动数据库备份", key="backup")
         await self._guarded(self._sync_retention(), "启动明细清理", key="retention")
-        for spec in self._loop_specs():
-            self._tasks.append(asyncio.create_task(
-                self._loop(TASK_BY_KEY[spec.key].name, spec.runner, spec.interval,
-                           key=spec.key)))
 
     def _loop_specs(self, *, manual: bool = False) -> list[_LoopSpec]:
         """当前装配的全部周期循环（key + 一轮协程 + 间隔取值器）。
@@ -612,7 +637,8 @@ def build_runner(credentials, providers: dict, stats_collector, config,
                  otlp_export_seconds: int | Callable[[], int] = 60,
                  otlp_export_enabled: Callable[[], bool] | None = None,
                  status: TaskStatusStore | None = None,
-                 on_checkin_success: Callable[[str], None] | None = None) -> TaskRunner:
+                 on_checkin_success: Callable[[str], None] | None = None,
+                 maintenance: MaintenanceQueue | None = None) -> TaskRunner:
     """按配置装配后台任务（Pacer 由两个 provider 共享）。
 
     growth_events 为 None 时（老调用方/测试）不装配成长中心任务：没有落库目标
@@ -659,11 +685,11 @@ def build_runner(credentials, providers: dict, stats_collector, config,
     if growth_events is not None:
         growth = GrowthTask(credentials, providers, growth_events,
                             allow_irreversible=lambda: config.growth_irreversible_actions,
-                            pacer=pacer)
+                            pacer=pacer, maintenance=maintenance)
     # 活跃上报恒建对象（构造成本为零），是否真的跑由每条循环现读的开关决定：
     # 只有对象先存在，管理台才能把默认关闭的它热开到不需要重启。
     activity = ActivityTask(credentials, providers, events=growth_events,
-                            hour=lambda: config.activity_report_hour)
+                            hour=lambda: config.activity_report_hour, maintenance=maintenance)
     # 运维告警与运行态共享同一个 TaskStatusStore：告警要读各任务的连续失败
     # 计数，若自建 store 会永远读到 0（「任务连续失败」规则静默失效）。
     status_store = status or TaskStatusStore()
@@ -702,18 +728,18 @@ def build_runner(credentials, providers: dict, stats_collector, config,
                           clear_ticks=lambda: config.alert_clear_ticks,
                           app_secret=lambda: config.app_secret)
     return TaskRunner(
-        quota_probe=QuotaProbeTask(credentials, providers, pacer),
+        quota_probe=QuotaProbeTask(credentials, providers, pacer, maintenance=maintenance),
         checkin=CheckinTask(credentials, providers, pacer=pacer,
                             events=checkin_events,
                             times=lambda: config.checkin_times,
                             jitter_minutes=lambda: config.checkin_jitter_minutes,
                             skip_providers=lambda: config.checkin_skip_providers,
                             auto_login=lambda: config.raccoon_auto_login,
-                            on_success=on_checkin_success),
+                            on_success=on_checkin_success, maintenance=maintenance),
         growth=growth,
         activity=activity,
         refresh=RefreshTask(credentials, providers, skew_seconds=config.refresh_skew_hours * 3600,
-                            now=lambda: int(time.time()), pacer=pacer),
+                            now=lambda: int(time.time()), pacer=pacer, maintenance=maintenance),
         retention=RetentionTask(stats_collector, credentials=credentials,
                                 credit_events=credit_events,
                                 checkin_events=checkin_events, audit=audit,

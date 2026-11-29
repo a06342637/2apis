@@ -29,6 +29,7 @@ from ..base import (
     Model,
     Quota,
     UpstreamHTTPError,
+    UpstreamIncompleteResponse,
     UpstreamProtocolViolation,
     UpstreamReloginRequired,
     UpstreamTurnFailure,
@@ -532,10 +533,8 @@ class MioraClient(LazyClients):
                             elif event.kind == EventKind.FINISH:
                                 finish = event
                             elif event.kind == EventKind.ERROR:
-                                yield event
-                                # 不能在失败后解析缓冲的工具JSON并向客户端提出执行；
-                                # 外层即使继续消费，错误也必须保持终态。
-                                raise UpstreamProtocolViolation("Miora 对话未成功结束")
+                                # One terminal failure, with no partial tool proposals or replay.
+                                raise UpstreamIncompleteResponse("Miora 对话未成功结束")
                             else:
                                 if (event.kind == EventKind.CONTENT
                                         and (event.content or "").strip()):
@@ -545,7 +544,7 @@ class MioraClient(LazyClients):
                 if finish is None:
                     await connection.notify("session/cancel", {"sessionId": session})
         if finish is None:
-            raise UpstreamProtocolViolation("Miora 对话缺少终态")
+            raise UpstreamIncompleteResponse("Miora 对话缺少终态")
         if tools:
             response = "".join(text)
             events = parse_response(response, payload) if response.strip() else []

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from typing import Any
 
 from ..base import ErrKind, Event, EventKind, Usage
@@ -10,6 +9,7 @@ from ..base import ErrKind, Event, EventKind, Usage
 NORMAL_STOP_REASONS = ("end_turn", "stop")
 LENGTH_STOP_REASONS = ("max_tokens", "length")
 SUCCESS_STOP_REASONS = NORMAL_STOP_REASONS + LENGTH_STOP_REASONS
+_MAX_TOKEN_COUNT = 2**63 - 1  # SQLite INTEGER limit.
 
 
 def classify_status(status: int, body: bytes = b"") -> ErrKind:
@@ -37,33 +37,36 @@ def classify_status(status: int, body: bytes = b"") -> ErrKind:
 def _number(value: Any) -> int | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    if not math.isfinite(value) or value < 0:
-        return None
-    return int(value)
+    # Range comparison rejects negative values, infinities and NaN without converting
+    # oversized Python ints to float (which can raise OverflowError).
+    return int(value) if 0 <= value <= _MAX_TOKEN_COUNT else None
+
+
+def _token_count(raw: dict, primary: str, alias: str) -> int | None:
+    value = _number(raw.get(primary))
+    return _number(raw.get(alias)) if value is None else value
 
 
 def _usage(update: dict) -> Usage | None:
-    """保留上游明确给出的 token 计数；上下文 used/size 不冒充输出量。"""
-    raw = update.get("usage", update)
-    if not isinstance(raw, dict):
-        return None
-    prompt = _number(raw.get("inputTokens", raw.get("input_tokens")))
-    completion = _number(raw.get("outputTokens", raw.get("output_tokens")))
+    """保留有效的显式 token 计数；上下文 used/size 不冒充输出量。"""
+    nested = update.get("usage")
+    raw = nested if isinstance(nested, dict) else update
+    prompt = _token_count(raw, "inputTokens", "input_tokens")
+    completion = _token_count(raw, "outputTokens", "output_tokens")
     if prompt is None and completion is None:
         return None
     return Usage(
         input_tokens=prompt,
         output_tokens=completion,
-        cached_tokens=_number(raw.get("cachedReadTokens", raw.get("cache_read_input_tokens"))),
-        reasoning_tokens=_number(raw.get("reasoningTokens", raw.get("reasoning_tokens"))),
+        cached_tokens=_token_count(raw, "cachedReadTokens", "cache_read_input_tokens"),
+        reasoning_tokens=_token_count(raw, "reasoningTokens", "reasoning_tokens"),
     )
 
 
 def parse_update(frame: Any) -> list[Event]:
     if not isinstance(frame, dict):
         return []
-    error = frame.get("error")
-    if isinstance(error, dict):
+    if "error" in frame:
         return [
             Event(
                 kind=EventKind.ERROR,

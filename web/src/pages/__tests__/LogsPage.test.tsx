@@ -95,6 +95,20 @@ describe("LogsPage", () => {
     expect(screen.queryByText("普通请求")).not.toBeInTheDocument();
   });
 
+  it("账号维护队列分类不混入其他实时日志", async () => {
+    const historical = line({ seq: 1, logger: "src.tasks.maintenance", message: "维护任务排队" });
+    const spy = mockFetch({ "/api/logs": { ...SNAPSHOT, lines: [historical] } });
+    renderPage(<LogsPage />, { username: "root", is_admin: true }, "/logs?category=maintenance-queue");
+    await screen.findByText("维护任务排队");
+    expect(spy.mock.calls.some(([url]) => String(url).includes("category=maintenance-queue"))).toBe(true);
+    expect(screen.getByRole("combobox", { name: "日志分类" })).toHaveValue("maintenance-queue");
+    const source = MockEventSource.last();
+    source.emit(line({ seq: 2, logger: "src.tasks.refresh", message: "其他任务日志" }));
+    source.emit(line({ seq: 3, logger: "src.tasks.maintenance", message: "维护队列已清空" }));
+    await screen.findByText("维护队列已清空");
+    expect(screen.queryByText("其他任务日志")).not.toBeInTheDocument();
+  });
+
   it("重复 seq 去重，坏帧丢弃但连接继续", async () => {
     mockFetch({ "/api/logs": SNAPSHOT });
     renderPage(<LogsPage />, { username: "root", is_admin: true });

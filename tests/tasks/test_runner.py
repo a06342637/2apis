@@ -249,6 +249,67 @@ async def test_runner_start_refresh_and_quota_failures_are_independent(failed_ta
         await runner.stop()
 
 
+async def test_cancelled_start_waits_for_in_progress_storage_without_starting_loops(repo):
+    runner, _ = _runner(repo, StubProvider())
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def retention():
+        entered.set()
+        await release.wait()
+
+    runner._sync_retention = retention
+    startup = asyncio.create_task(runner.start())
+    await asyncio.wait_for(entered.wait(), 5)
+    assert len(runner._tasks) == 1  # 签到周期已经建立，不等待启动维护全部完成。
+    startup.cancel()
+    await asyncio.sleep(0)
+    try:
+        assert not startup.done()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await startup
+    assert not runner._tasks
+
+
+async def test_storage_starts_while_first_account_sweep_is_held(repo):
+    runner, _ = _runner(repo, StubProvider())
+    refresh_entered = asyncio.Event()
+    refresh_exited = asyncio.Event()
+    storage_entered = asyncio.Event()
+    release_storage = asyncio.Event()
+
+    async def refresh():
+        refresh_entered.set()
+        try:
+            await asyncio.Future()
+        finally:
+            refresh_exited.set()
+
+    async def retention():
+        assert refresh_entered.is_set()
+        storage_entered.set()
+        await release_storage.wait()
+
+    runner._refresh.run_once = refresh
+    runner._sync_retention = retention
+    startup = asyncio.create_task(runner.start())
+    try:
+        await asyncio.wait_for(storage_entered.wait(), 5)
+        assert not refresh_exited.is_set()
+    finally:
+        startup.cancel()
+        await asyncio.wait_for(refresh_exited.wait(), 5)
+        try:
+            assert not startup.done()
+        finally:
+            release_storage.set()
+        with pytest.raises(asyncio.CancelledError):
+            await startup
+    assert not runner._tasks
+
+
 async def test_runner_stop_cancels_all_loops(repo):
     provider = StubProvider()
     runner, _collector = _runner(repo, provider)
@@ -606,7 +667,7 @@ def test_lifespan_starts_task_runner_in_background(monkeypatch, tmp_path):
     `start()` 首轮是两个真实的上游网络调用（额度探测 + token 预刷新），最慢
     十几秒；内联会让 lifespan startup 不结束 → uvicorn 尚未 accept，容器健康
     探针在窗口内判 unhealthy。放后台后 /health 在 start 完成前就是可达的；
-    关闭期则先收尾 start 再 stop（否则 stop 先跑会产生孤儿循环任务）。
+    关闭期则先取消并收尾 start 再 stop（否则 stop 先跑会产生孤儿循环任务）。
     """
     import asyncio
 
@@ -615,26 +676,25 @@ def test_lifespan_starts_task_runner_in_background(monkeypatch, tmp_path):
     from src.main import build_app
     from tests.helpers.auth import isolated_settings
 
-    # 探测预算（远大于一次 /health 往返）：请求返回时首轮探测「仍在跑」
-    SLOW_START_SECONDS = 0.5
-
     class FakeRunner:
         """只实现 lifespan 用到的面：start / stop（与 state 引用）。"""
 
         def __init__(self):
             self.start_entered = asyncio.Event()
-            self.start_completed = False
             self.stopped = False
-            self.stop_after_start = False        # stop 必须晚于 start 完成
+            self.stop_after_start = False        # stop 必须晚于 start 退出
+            self.start_exited = False
 
         async def start(self):
             self.start_entered.set()
-            await asyncio.sleep(SLOW_START_SECONDS)   # 模拟首轮上游 IO
-            self.start_completed = True
+            try:
+                await asyncio.Future()   # 模拟尚未完成的首轮上游 IO
+            finally:
+                self.start_exited = True
 
         async def stop(self):
             self.stopped = True
-            self.stop_after_start = self.start_completed
+            self.stop_after_start = self.start_exited
 
     fake = FakeRunner()
     monkeypatch.setattr("src.main.build_runner", lambda *a, **k: fake)
@@ -644,10 +704,10 @@ def test_lifespan_starts_task_runner_in_background(monkeypatch, tmp_path):
         http.get("/health")
         # start 已被调度（create_task 执行过至少一次调度点），但仍在首轮探测中
         assert fake.start_entered.is_set(), "runner.start 未被调度"
-        assert not fake.start_completed, "startup 又变成了内联 await"
+        assert not fake.start_exited, "startup 又变成了内联 await"
 
-    # 关闭期：先等 start 收尾，再 stop（顺序即不产生孤儿循环）
-    assert fake.start_completed and fake.stopped and fake.stop_after_start
+    # 关闭期：先取消并收尾 start，再 stop（顺序即不产生孤儿循环）
+    assert fake.start_exited and fake.stopped and fake.stop_after_start
 
 
 def test_run_entry_point_exists_and_is_callable():

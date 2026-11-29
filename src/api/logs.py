@@ -44,6 +44,7 @@ CATEGORIES = {
     "backup": ("src.remote_backup.service", "src.db.backup", "src.api.admin_backups",
                "src.tasks.backup"),
     "miora-lifecycle": ("src.credentials.miora_lifecycle",),
+    "maintenance-queue": ("src.tasks.maintenance",),
 }
 
 _DISABLED = error_payload("log page disabled", "not_found", 404)

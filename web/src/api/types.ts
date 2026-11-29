@@ -940,7 +940,21 @@ export interface TaskStatus {
   last_error: string | null;
 }
 
+export interface MaintenanceQueueStatus {
+  waiting: number;
+  running: number;
+  concurrency: number;
+  per_channel: number;
+  capacity: number;
+  pending_probes: number;
+  released: number;
+  rejected: number;
+  cancelled: number;
+  by_kind: Record<string, { waiting: number; running: number }>;
+}
+
 export interface TasksResponse {
+  maintenance_queue?: MaintenanceQueueStatus;
   tasks: TaskStatus[];
   /** 任务业务分组（顺序即展示顺序）；空列表 = 无已装配任务 */
   groups: SettingsGroup[];

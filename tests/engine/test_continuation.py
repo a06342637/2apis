@@ -11,7 +11,7 @@ from src.engine.continuation import (
     continues,
     extend_payload,
 )
-from src.provider.base import Event, EventKind, Usage
+from src.provider.base import Event, EventKind, UpstreamTurnFailure, Usage
 
 
 def test_continues_only_on_length():
@@ -284,3 +284,71 @@ async def test_usage_accumulation_with_missing_fields():
     est = _add_usage(base, Usage(input_tokens=1, credit=0.2, credit_estimated=True))
     assert est.credit_estimated is True
     assert _add_usage(est, Usage(input_tokens=1, credit=0.1)).credit_estimated is True
+
+
+async def test_explicit_zero_usage_is_not_missing():
+    usage = Usage(input_tokens=0, output_tokens=0, cached_tokens=0, credit=0.0)
+    provider = _FakeProvider([[Event(kind=EventKind.CONTENT, content="answer"),
+                               Event(kind=EventKind.USAGE, usage=usage),
+                               Event(kind=EventKind.FINISH, finish_reason="stop")]])
+    events = await _collect(ContinuationStream(provider, {}, {}, "m", max_continues=3))
+    assert [event.usage for event in events if event.kind is EventKind.USAGE] == [usage]
+
+
+@pytest.mark.parametrize("second_terminal", [[], [Event(kind=EventKind.FINISH)]])
+async def test_continuation_without_explicit_finish_never_starts_another_round(second_terminal):
+    provider = _FakeProvider([
+        [Event(kind=EventKind.CONTENT, content="original"),
+         Event(kind=EventKind.USAGE, usage=Usage(input_tokens=10, output_tokens=5)),
+         Event(kind=EventKind.FINISH, finish_reason="length")],
+        [Event(kind=EventKind.CONTENT, content="partial"),
+         Event(kind=EventKind.USAGE, usage=Usage(input_tokens=3, output_tokens=2)),
+         *second_terminal],
+    ])
+    stream = ContinuationStream(provider, {}, {"messages": []}, "m", max_continues=3)
+    events = []
+    with pytest.raises(UpstreamTurnFailure) as caught:
+        async for event in stream:
+            events.append(event)
+    assert caught.value.error_code == "upstream_incomplete_response"
+    assert len(provider.payloads) == 2
+    assert stream.continues_done == 1
+    assert [event.content for event in events if event.kind is EventKind.CONTENT] == [
+        "original", "partial"]
+    assert [event.usage for event in events if event.kind is EventKind.USAGE][-1] == Usage(13, 7)
+    assert all(event.kind is not EventKind.FINISH for event in events)
+
+
+async def test_incomplete_continuation_without_usage_does_not_invent_accounting():
+    provider = _FakeProvider([
+        [Event(kind=EventKind.CONTENT, content="original"),
+         Event(kind=EventKind.FINISH, finish_reason="length")],
+        [Event(kind=EventKind.CONTENT, content="partial")],
+    ])
+    stream = ContinuationStream(provider, {}, {"messages": []}, "m", max_continues=3)
+    events = []
+    with pytest.raises(UpstreamTurnFailure, match="without a completion status"):
+        async for event in stream:
+            events.append(event)
+    assert len(provider.payloads) == 2
+    assert [event.kind for event in events] == [EventKind.CONTENT, EventKind.CONTENT]
+
+
+async def test_cumulative_usage_within_round_is_not_added_twice():
+    provider = _FakeProvider([
+        [Event(kind=EventKind.USAGE, usage=Usage(10, 1, cached_tokens=3)),
+         Event(kind=EventKind.CONTENT, content="first"),
+         Event(kind=EventKind.USAGE, usage=Usage(10, 5, cached_tokens=3)),
+         Event(kind=EventKind.FINISH, finish_reason="length")],
+        [Event(kind=EventKind.USAGE, usage=Usage(20, 2)),
+         Event(kind=EventKind.CONTENT, content="second"),
+         Event(kind=EventKind.USAGE, usage=Usage(20, 8)),
+         Event(kind=EventKind.USAGE, usage=Usage()),
+         Event(kind=EventKind.USAGE),
+         Event(kind=EventKind.FINISH, finish_reason="stop")],
+    ])
+    stream = ContinuationStream(provider, {}, {"messages": []}, "m", max_continues=3)
+    events = await _collect(stream)
+    assert [event.usage for event in events if event.kind is EventKind.USAGE] == [
+        Usage(10, 5, cached_tokens=3), Usage(30, 13, cached_tokens=3)]
+    assert len(provider.payloads) == 2

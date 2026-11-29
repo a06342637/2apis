@@ -18,11 +18,13 @@ import re
 import threading
 import time
 from collections.abc import Callable
+from contextlib import AsyncExitStack
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import httpx
-from fastapi import APIRouter, Depends
+from anyio import CancelScope, create_task_group
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, Response
 
 from ..audit.actions import (
@@ -55,6 +57,7 @@ from ..provider.tos import tos_for
 from ..request_context import credential_scope
 from ..sorting import sort_rows
 from ..tags import parse_tags
+from ..tasks.maintenance import MaintenanceBusy
 from .credential_export import encode_credential_export, validate_export_ids
 from .credential_login import DuplicateCredential, save_login_credential
 from .deps import Services, csrf_protected, principal_from_request
@@ -110,6 +113,9 @@ MAX_SQLITE_INTEGER = 2**63 - 1
 # 节流；批量端点由操作员手动触发，若完全串行则 50 个号要等几分钟才返回。
 # 折中：限制同时在途的凭证数，既不打爆上游，也不至于让请求长时间挂住。
 BATCH_CONCURRENCY = 4
+# Stop admitting new work before the browser's 10-minute timeout, leaving time
+# for the last wave's already-started upstream operations to finish.
+BATCH_ADMISSION_BUDGET_SECONDS = 8 * 60
 ZERO_RECHECK_BUDGET_SECONDS = 8 * 60
 
 
@@ -896,21 +902,25 @@ def create_router(services: Services) -> APIRouter:
                                _csrf: None = Depends(csrf_protected),
                                principal=Depends(principal_from_request)):
         require_operator(principal)
-        provider, data = provider_for(credential_id)
-        return await probe_credential_once(credentials, provider, data, credential_id)
+        async with services.maintenance.slot(
+                credentials.provider_of(credential_id) or "", credential_id, "quota_probe"):
+            provider, data = provider_for(credential_id)
+            return await probe_credential_once(credentials, provider, data, credential_id)
 
     @router.post("/api/credentials/{credential_id}/checkin")
     async def checkin_credential(credential_id: str,
                                  _csrf: None = Depends(csrf_protected),
                                  principal=Depends(principal_from_request)):
         require_operator(principal)
-        provider, data = provider_for(credential_id, "checkin")
-        return await checkin_credential_once(credentials, provider, data,
-                                             credential_id, schedule_probe,
-                                             services.checkin_events)
+        async with services.maintenance.slot(
+                credentials.provider_of(credential_id) or "", credential_id, "checkin"):
+            provider, data = provider_for(credential_id, "checkin")
+            return await checkin_credential_once(credentials, provider, data,
+                                                 credential_id, schedule_probe,
+                                                 services.checkin_events)
 
     @router.post("/api/credentials/batch")
-    async def batch_credentials(payload: dict,
+    async def batch_credentials(payload: dict, request: Request,
                                 _csrf: None = Depends(csrf_protected),
                                 principal=Depends(principal_from_request)):
         """批量运维：对多条凭证执行同一动作，返回逐条结果。
@@ -948,10 +958,28 @@ def create_router(services: Services) -> APIRouter:
         enabled = bool(payload.get("enabled", True))
         # force 只对 revive 有效：清掉「上游点名恢复时刻」的冷却（见 repo.revive）
         force_revive = bool(payload.get("force"))
-        semaphore = asyncio.Semaphore(BATCH_CONCURRENCY)
 
         # Deadline leaves time to return every skipped row before the browser's batch timeout.
-        deadline = asyncio.get_running_loop().time() + ZERO_RECHECK_BUDGET_SECONDS
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + ZERO_RECHECK_BUDGET_SECONDS
+        admission_deadline = loop.time() + BATCH_ADMISSION_BUDGET_SECONDS
+        disconnected = False
+        admission_waiters: set[CancelScope] = set()
+
+        def admission_stop_reason() -> str | None:
+            if disconnected:
+                return "客户端已断开，未执行"
+            if loop.time() >= admission_deadline:
+                return "本批维护等待超时，未执行"
+            return None
+
+        async def watch_disconnect() -> None:
+            nonlocal disconnected
+            # FastAPI already consumed the JSON body; the next ASGI message is disconnect.
+            await request.receive()
+            disconnected = True
+            for waiter in admission_waiters:
+                waiter.cancel()
 
         async def recheck_zero(cid: str) -> str | None:
             snapshot = credentials.zero_snapshot(cid)
@@ -963,20 +991,24 @@ def create_router(services: Services) -> APIRouter:
                     or snapshot["quota_remaining"] != 0 or snapshot["health"] is None
                     or snapshot["quota_zero_token"] != evidence.get(cid)):
                 return "没有已确认的零余额记录，或记录已变化"
-            if asyncio.get_running_loop().time() >= deadline:
+            if loop.time() >= deadline:
                 return "本批复查时间已到，未执行"
-            lock = credentials.edit_lock(cid)
-            if lock.locked():
-                return "账号正在更新"
-            async with lock:
-                provider, data = provider_for(cid)
-                try:
-                    async with asyncio.timeout_at(deadline):
-                        with credential_scope(cid):
-                            quota = await provider.probe_quota(data)
-                except Exception:  # noqa: BLE001 - 认证/超时绝不授权删除，不回显上游正文
-                    quota = None
-                return credentials.finish_zero_recheck(snapshot, quota)
+            try:
+                async with asyncio.timeout_at(deadline), services.maintenance.slot(
+                        snapshot["provider"], cid, "quota_probe"):
+                    lock = credentials.edit_lock(cid)
+                    if lock.locked():
+                        return "账号正在更新"
+                    async with lock:
+                        provider, data = provider_for(cid)
+                        try:
+                            with credential_scope(cid):
+                                quota = await provider.probe_quota(data)
+                        except Exception:  # noqa: BLE001 - 认证失败不授权删除
+                            quota = None
+                        return credentials.finish_zero_recheck(snapshot, quota)
+            except TimeoutError:
+                return "本批复查时间已到，未执行"
 
         async def run_one(credential_id: str) -> dict:
             try:
@@ -1004,9 +1036,23 @@ def create_router(services: Services) -> APIRouter:
                     if not credentials.revive(credential_id, force=force_revive):
                         return {"id": credential_id, "ok": False, "error": "credential not found"}
                     return {"id": credential_id, "ok": True}
-                # probe / checkin 会真的出网：在途上限只约束这两类动作。
-                # toggle / revive 是本地 DB 写，无上游压力，不受信号量限制。
-                async with semaphore:
+                kind = "quota_probe" if action == "probe" else "checkin"
+                async with AsyncExitStack() as slot:
+                    if not (reason := admission_stop_reason()):
+                        # Cancel only queue admission, not upstream work. Keep the slot
+                        # until the operation and its result recording have finished.
+                        with CancelScope(deadline=admission_deadline) as waiter:
+                            admission_waiters.add(waiter)
+                            try:
+                                await slot.enter_async_context(services.maintenance.slot(
+                                    credentials.provider_of(credential_id) or "",
+                                    credential_id, kind))
+                            finally:
+                                admission_waiters.remove(waiter)
+                        # A slot can become ready in the same turn as the stop signal.
+                        reason = admission_stop_reason()
+                    if reason:
+                        return {"id": credential_id, "ok": False, "error": reason}
                     if action == "probe":
                         provider, data = provider_for(credential_id)
                         detail = await probe_credential_once(
@@ -1018,7 +1064,7 @@ def create_router(services: Services) -> APIRouter:
                         credentials, provider, data, credential_id, schedule_probe,
                         services.checkin_events)
                     return {"id": credential_id, "ok": bool(detail["ok"]), "detail": detail}
-            except InvalidRequest as error:
+            except (InvalidRequest, MaintenanceBusy) as error:
                 # 凭证不存在 / 渠道不支持该能力：可预期的逐条失败，原因直接可读
                 return {"id": credential_id, "ok": False, "error": str(error)}
             except Exception as error:  # noqa: BLE001 - 单条失败不拖垮整批
@@ -1026,10 +1072,27 @@ def create_router(services: Services) -> APIRouter:
                 logger.info("批量 %s 失败 %s: %s", action, credential_id, str(error)[:200])
                 return {"id": credential_id, "ok": False, "error": "action_failed"}
 
+        async def run_waves(*, stop_on_disconnect_or_deadline: bool) -> list[dict]:
+            # Only a bounded wave per HTTP batch can wait on the shared queue.
+            rows = []
+            for offset in range(0, len(ids), BATCH_CONCURRENCY):
+                if stop_on_disconnect_or_deadline and (reason := admission_stop_reason()):
+                    rows.extend({"id": cid, "ok": False, "error": reason}
+                                for cid in ids[offset:])
+                    break
+                wave = ids[offset:offset + BATCH_CONCURRENCY]
+                rows.extend(await asyncio.gather(*(run_one(cid) for cid in wave)))
+            return rows
+
         if action == "delete_zero":
             results = [await run_one(cid) for cid in ids]
+        elif action in ("probe", "checkin"):
+            async with create_task_group() as group:
+                group.start_soon(watch_disconnect)
+                results = await run_waves(stop_on_disconnect_or_deadline=True)
+                group.cancel_scope.cancel()
         else:
-            results = await asyncio.gather(*(run_one(credential_id) for credential_id in ids))
+            results = await run_waves(stop_on_disconnect_or_deadline=False)
         succeeded = sum(1 for result in results if result["ok"])
         # 状态修改审计记一条汇总；删除另记逐条目标。批量暂停是一次操作、一个意图，
         # 50 行审计会把流水刷成噪声，反而更难定位「谁在什么时候批量做了什么」。
@@ -1058,10 +1121,12 @@ def create_router(services: Services) -> APIRouter:
                              principal=Depends(principal_from_request)):
         """只读查询签到状态（连续天数 / 今日是否已签）；不产生任何写入。"""
         require_operator(principal)
-        provider, data = provider_for(
-            credential_id, "checkin_status",
-            error="credential does not support checkin status")
-        return {"status": await provider.checkin_status(data)}
+        async with services.maintenance.slot(
+                credentials.provider_of(credential_id) or "", credential_id, "checkin_status"):
+            provider, data = provider_for(
+                credential_id, "checkin_status",
+                error="credential does not support checkin status")
+            return {"status": await provider.checkin_status(data)}
 
     @router.get("/api/credentials/{credential_id}/checkin-events")
     async def checkin_events_history(credential_id: str, limit: int = 20,
@@ -1178,22 +1243,24 @@ def create_router(services: Services) -> APIRouter:
         手动入口不另设开关，否则「保守部署」只挡得住定时任务。
         """
         require_operator(principal)
-        provider, data = provider_for(
-            credential_id, "growth",
-            error="credential does not support growth center")
-        growth = provider.growth
-        result = await growth(
-            data, allow_irreversible=services.settings.growth_irreversible_actions)
-        credentials.save_growth_result(credential_id, result.report)
-        services.growth_events.record(credential_id=credential_id, result=result,
-                                      trigger="manual")
-        logger.info("管理员 %s 手动执行成长中心 %s（ok=%s）", principal.username,
-                    credential_id, result.ok)
-        return {"ok": result.ok, "report": result.report, "credit": result.credit,
-                "energy": result.energy, "streak_days": result.streak_days,
-                "session_dead": result.session_dead,
-                "steps": [{"name": step.name, "status": step.status, "detail": step.detail,
-                           "credit": step.credit} for step in result.steps]}
+        async with services.maintenance.slot(
+                credentials.provider_of(credential_id) or "", credential_id, "growth"):
+            provider, data = provider_for(
+                credential_id, "growth",
+                error="credential does not support growth center")
+            growth = provider.growth
+            result = await growth(
+                data, allow_irreversible=services.settings.growth_irreversible_actions)
+            credentials.save_growth_result(credential_id, result.report)
+            services.growth_events.record(credential_id=credential_id, result=result,
+                                          trigger="manual")
+            logger.info("管理员 %s 手动执行成长中心 %s（ok=%s）", principal.username,
+                        credential_id, result.ok)
+            return {"ok": result.ok, "report": result.report, "credit": result.credit,
+                    "energy": result.energy, "streak_days": result.streak_days,
+                    "session_dead": result.session_dead,
+                    "steps": [{"name": step.name, "status": step.status, "detail": step.detail,
+                               "credit": step.credit} for step in result.steps]}
 
     @router.post("/api/credentials/{credential_id}/activity")
     async def run_activity(credential_id: str,
@@ -1205,31 +1272,35 @@ def create_router(services: Services) -> APIRouter:
         管理台手动补报一次（用途就是部署后验证闭环）。结果记一行 growth_events。
         """
         require_operator(principal)
-        provider, data = provider_for(
-            credential_id, "activity",
-            error="credential does not support activity report")
-        activity = provider.activity
-        result = await activity(data)
-        if result.ok:
-            detail = result.message or "已上报一条对话事件"
-            services.growth_events.record(
-                credential_id=credential_id, trigger="manual",
-                result=GrowthResult(
-                    report=f"活跃上报：{detail}",
-                    steps=[GrowthStep("活跃上报", StepStatus.DONE, detail)]))
-        logger.info("管理员 %s 手动活跃上报 %s（ok=%s）", principal.username,
-                    credential_id, result.ok)
-        return {"ok": result.ok, "message": result.message}
+        async with services.maintenance.slot(
+                credentials.provider_of(credential_id) or "", credential_id, "activity"):
+            provider, data = provider_for(
+                credential_id, "activity",
+                error="credential does not support activity report")
+            activity = provider.activity
+            result = await activity(data)
+            if result.ok:
+                detail = result.message or "已上报一条对话事件"
+                services.growth_events.record(
+                    credential_id=credential_id, trigger="manual",
+                    result=GrowthResult(
+                        report=f"活跃上报：{detail}",
+                        steps=[GrowthStep("活跃上报", StepStatus.DONE, detail)]))
+            logger.info("管理员 %s 手动活跃上报 %s（ok=%s）", principal.username,
+                        credential_id, result.ok)
+            return {"ok": result.ok, "message": result.message}
 
     @router.get("/api/credentials/{credential_id}/accounts")
     async def list_credential_accounts(credential_id: str, sort: str | None = None,
                                        order: str | None = None,
                                        principal=Depends(principal_from_request)):
         require_operator(principal)
-        provider, data = provider_for(
-            credential_id, "list_accounts",
-            error="credential does not support account switching")
-        accounts = await provider.list_accounts(data)
+        async with services.maintenance.slot(
+                credentials.provider_of(credential_id) or "", credential_id, "account_list"):
+            provider, data = provider_for(
+                credential_id, "list_accounts",
+                error="credential does not support account switching")
+            accounts = await provider.list_accounts(data)
         rows = [{"account_id": a.account_id, "nickname": a.nickname,
                  "type": a.account_type} for a in accounts]
         # 默认按昵称升序（上游返回序无意义）；缺失昵称排最后（见 src/sorting.py）
@@ -1242,18 +1313,20 @@ def create_router(services: Services) -> APIRouter:
                                         _csrf: None = Depends(csrf_protected),
                                         principal=Depends(principal_from_request)):
         require_operator(principal)
-        provider, _ = provider_for(
-            credential_id, "switch_account",
-            error="credential does not support account switching")
-        # 编辑锁：与 RefreshTask 的「读 → await → 整份覆写」互斥，否则
-        # 刷新会把刚切好的账号覆盖回旧值（反之亦然）。
-        async with credentials.edit_lock(credential_id):
-            data = credentials.credential_data(credential_id)
-            if data is None:
-                raise InvalidRequest("credential does not support account switching")
-            switched = await provider.switch_account(
-                data, str(payload.get("account_id") or ""))
-            credentials.save_credential_data(credential_id, switched)
+        async with services.maintenance.slot(
+                credentials.provider_of(credential_id) or "", credential_id, "account_switch"):
+            provider, _ = provider_for(
+                credential_id, "switch_account",
+                error="credential does not support account switching")
+            # 编辑锁：与 RefreshTask 的「读 → await → 整份覆写」互斥，否则
+            # 刷新会把刚切好的账号覆盖回旧值（反之亦然）。
+            async with credentials.edit_lock(credential_id):
+                data = credentials.credential_data(credential_id)
+                if data is None:
+                    raise InvalidRequest("credential does not support account switching")
+                switched = await provider.switch_account(
+                    data, str(payload.get("account_id") or ""))
+                credentials.save_credential_data(credential_id, switched)
         logger.info("管理员 %s 切换凭证 %s 账号 -> %s", principal.username, credential_id,
                     payload.get("account_id"))
         services.audit.record(actor=principal.username,

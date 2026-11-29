@@ -54,7 +54,6 @@ def test_classify(status, body, expected):
         [],
         "",
         {},
-        {"error": "bad"},
         {"result": {}},
         {"method": "other", "params": {}},
         {"method": "session/update", "params": None},
@@ -65,8 +64,10 @@ def test_empty_frames(frame):
     assert parse_update(frame) == []
 
 
-def test_errors_are_sanitized():
-    event = parse_update({"error": {"message": "Bearer private-token", "code": -32000}})[0]
+@pytest.mark.parametrize("error", [{"message": "Bearer private-token", "code": -32000},
+                                    "private-token", None])
+def test_errors_are_sanitized(error):
+    event = parse_update({"error": error})[0]
     assert event.kind == EventKind.ERROR
     assert event.error_kind == ErrKind.UPSTREAM_PROTOCOL
     assert "private-token" not in event.error_message
@@ -180,3 +181,39 @@ def test_live_camel_case_usage():
     assert event.usage.cached_tokens == 9216
     assert event.usage.reasoning_tokens == 3
     assert parse_update(update("usage_update", used=10, size=100)) == []
+
+
+@pytest.mark.parametrize("usage", [None, [], "invalid"])
+def test_usage_falls_back_to_top_level_when_nested_value_is_not_an_object(usage):
+    events = parse_update(update("usage_update", usage=usage, inputTokens=12, outputTokens=2))
+    assert len(events) == 1
+    assert events[0].usage.input_tokens == 12
+    assert events[0].usage.output_tokens == 2
+
+
+def test_invalid_preferred_usage_fields_do_not_hide_valid_aliases():
+    events = parse_update(update("usage_update", usage={
+        "inputTokens": "invalid", "input_tokens": 12,
+        "outputTokens": -1, "output_tokens": 2,
+        "cachedReadTokens": None, "cache_read_input_tokens": 3,
+        "reasoningTokens": False, "reasoning_tokens": 1,
+    }))
+    assert len(events) == 1
+    usage = events[0].usage
+    assert (usage.input_tokens, usage.output_tokens) == (12, 2)
+    assert (usage.cached_tokens, usage.reasoning_tokens) == (3, 1)
+
+
+@pytest.mark.parametrize("huge", [2**63, 10**400, float(2**63)])
+def test_oversized_usage_is_ignored_without_discarding_valid_fields(huge):
+    events = parse_update(update("usage_update", usage={"inputTokens": huge, "outputTokens": 3}))
+    assert len(events) == 1
+    assert events[0].usage.input_tokens is None
+    assert events[0].usage.output_tokens == 3
+
+
+def test_valid_primary_zero_has_priority_over_alias_and_top_level():
+    events = parse_update(update("usage_update", inputTokens=18,
+                                 usage={"inputTokens": 0, "input_tokens": 17}))
+    assert len(events) == 1
+    assert events[0].usage.input_tokens == 0

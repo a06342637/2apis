@@ -10,6 +10,7 @@ import type { RuntimeSetting, TaskRunResult, TaskStatus } from "../api/types";
 import { PageHeader } from "../components/PageHeader";
 import { PageSkeleton } from "../components/PageSkeleton";
 import { useSearchParams } from "react-router-dom";
+import { MaintenanceQueuePanel } from "../components/MaintenanceQueuePanel";
 import { RemoteBackupPanel } from "../components/RemoteBackupPanel";
 import { SystemUpdatePanel } from "../components/SystemUpdatePanel";
 import { Badge, Button, Card, EmptyState, Field, Input, Notice, Panel, QueryErrorState, Select, Tabs } from "../ui";
@@ -262,7 +263,6 @@ export function SettingsPage() {
   const session = useSessionContext();
   const { data, isLoading, isError, error: settingsError, refetch } =
     useSettings(session.username);
-  const tasksQuery = useTasks(session.username);
   const runTask = useRunTask(session.username);
   const client = useQueryClient();
   const [drafts, setDrafts] = useState<Record<string, string>>({});
@@ -275,6 +275,8 @@ export function SettingsPage() {
   const [section, setSection] = useState<"tasks" | "gateway" | "updates" | "remote-backup">(
     params.get("tab") === "remote-backup" ? "remote-backup" : "tasks");
   const [taskGroupKey, setTaskGroupKey] = useState<string | null>(null);
+  const tasksQuery = useTasks(session.username, section === "tasks" && taskGroupKey === "maintenance");
+  const maintenanceQueue = tasksQuery.data?.maintenance_queue;
   const [gatewayGroupKey, setGatewayGroupKey] = useState<string | null>(null);
   const [taskKey, setTaskKey] = useState<string | null>(null);
   // 手动触发：正在跑的 key + 最近一次结果（按 key 存，切 tab 回来还在）
@@ -311,6 +313,7 @@ export function SettingsPage() {
   const taskGroups = useMemo(() => tasksQuery.data?.groups ?? [], [tasksQuery.data]);
   const taskKeys = new Set(tasks.map((task) => task.key));
   const assignTab = (setting: RuntimeSetting) => {
+    if (maintenanceQueue && setting.group === "maintenance_queue") return "maintenance";
     if (setting.task && taskKeys.has(setting.task)) return setting.task;
     if (groups.some((group) => group.value === setting.group)) {
       return groupTabValue(setting.group as string);
@@ -319,8 +322,9 @@ export function SettingsPage() {
   };
 
   const taskGroupOptions = taskGroups.filter((group) =>
-    tasks.some((task) => task.group === group.value),
+    tasks.some((task) => task.group === group.value) || (group.value === "ops" && maintenanceQueue),
   );
+  if (maintenanceQueue) taskGroupOptions.push({ value: "maintenance", label: "队列设置" });
   const gatewayGroupOptions = groups
     // 只列出「确实有配置项」的组，避免点开是空页
     .filter((group) => settings.some((s) => assignTab(s) === groupTabValue(group.value)))
@@ -587,7 +591,11 @@ export function SettingsPage() {
                       </div>
                     )}
 
-                    {activeTask ? (
+                    {activeTaskGroup === "maintenance" && maintenanceQueue ? (
+                      <MaintenanceQueuePanel status={maintenanceQueue} stale={tasksQuery.isRefetchError}>
+                        {renderSettings(settings.filter((setting) => setting.group === "maintenance_queue"))}
+                      </MaintenanceQueuePanel>
+                    ) : activeTask ? (
                       <>
                         <TaskCard
                           task={activeTask}
