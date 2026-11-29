@@ -165,11 +165,11 @@ export function useUserMutation<TArgs, TResult>(
  * 任务状态是「随时间变化」的观测量（上次执行距现在多久、这一轮跑没跑），
  * 手动刷新会让人以为任务停了。settings 不刷：配置改动由用户自己触发。
  */
-export function useTasks(username?: string) {
+export function useTasks(username?: string, watchQueue = false) {
   return useQuery({
     queryKey: adminKey(username, "tasks"),
     queryFn: api.tasks,
-    refetchInterval: 30_000,
+    refetchInterval: watchQueue ? 5_000 : 30_000,
   });
 }
 

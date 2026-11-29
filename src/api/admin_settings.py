@@ -57,6 +57,7 @@ def create_router(services: Services) -> APIRouter:
             raise InvalidRequest("values must be an object")
         try:
             runtime.set_many(values)
+            services.maintenance.admit_waiters()
         except InvalidSetting as error:
             raise InvalidRequest(str(error)) from error
         keys = ", ".join(sorted(values)) or "(空)"
@@ -98,6 +99,7 @@ def create_router(services: Services) -> APIRouter:
             # 不在前端硬编码 key→分组映射（后端加任务/改归属不用动前端）。
             "groups": [{"value": key, "label": label} for key, label in TASK_GROUPS],
             "server_time": int(time.time()),
+            "maintenance_queue": services.maintenance.snapshot(),
         }
 
     @router.post("/api/tasks/{key}/run")

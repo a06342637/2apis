@@ -34,6 +34,7 @@ from ..engine.executor import (
 from ..engine.model_resolver import UnknownModelError
 from ..provider.base import UpstreamProtocolViolation, UpstreamTurnFailure
 from ..provider.proxy import EgressUnavailable
+from ..tasks.maintenance import MaintenanceBusy
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +55,11 @@ def register_exception_handlers(app: FastAPI) -> None:
     async def _invalid(_request, error: InvalidRequest):
         return JSONResponse(status_code=400,
                             content=error_payload(str(error), "invalid_request", 400))
+
+    @app.exception_handler(MaintenanceBusy)
+    async def _maintenance_busy(_request, error: MaintenanceBusy):
+        return JSONResponse(status_code=503, headers={"Retry-After": "30"},
+                            content=error_payload(str(error), "maintenance_queue_full", 503))
 
     @app.exception_handler(UnknownModelError)
     async def _unknown_model(_request, error: UnknownModelError):

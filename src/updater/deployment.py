@@ -255,9 +255,8 @@ class Deployment:
         readable_code(stage)
         if source.lower() == OFFICIAL_SOURCE:
             published_id = self._pull_published_image(commit)
-            if published_id:
-                self.progress(40, "官方镜像的提交已验证，跳过主机构建")
-                return published_id
+            self.progress(40, "官方镜像的提交已验证，跳过主机构建")
+            return published_id
         image = f"2apis-update:{commit}"
         builder = f"apis-update-{self.config.project}"
         failed = True
@@ -273,7 +272,7 @@ class Deployment:
             self._stop_builder(builder, failed=failed)
         return image
 
-    def _pull_published_image(self, commit: str) -> str | None:
+    def _pull_published_image(self, commit: str) -> str:
         # Only trust the fixed official package for its own source repo. No :latest or
         # version-tag fallback: a same-version or concurrent release may be a different commit.
         ref = f"{OFFICIAL_IMAGE}:sha-{commit}"
@@ -286,12 +285,15 @@ class Deployment:
             fields = self.run(["docker", "image", "inspect", "--format", inspect_format, ref],
                               timeout=60).split()
         except (RuntimeError, subprocess.TimeoutExpired):
-            self.progress(21, "官方镜像暂不可用，改用受限主机构建")
-            return None
+            raise RuntimeError(
+                "此提交的官方镜像暂不可用；请等 GitHub Publish 成功并检查 GHCR 连通性后重试。"
+                "未启动主机构建，旧服务继续运行。"
+            ) from None
         if (len(fields) != 3 or not re.fullmatch(r"sha256:[0-9a-f]{64}", fields[0])
                 or fields[1:] != [commit, f"https://github.com/{OFFICIAL_SOURCE}"]):
-            self.progress(21, "官方镜像与目标提交不匹配，改用受限主机构建")
-            return None
+            raise RuntimeError(
+                "官方镜像与目标提交不匹配，已停止更新；请重新检查并确认发布镜像。未启动主机构建。"
+            )
         # Compose uses the inspected local image ID, not the mutable registry tag.
         return fields[0]
 

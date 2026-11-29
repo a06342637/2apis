@@ -29,6 +29,7 @@ export function logMatchesCategory(line: LogLine, category: string) {
   if (category === "backup") return line.logger.startsWith("src.remote_backup.") ||
     ["src.db.backup", "src.api.admin_backups", "src.tasks.backup"].includes(line.logger);
   if (category === "miora-lifecycle") return line.logger === "src.credentials.miora_lifecycle";
+  if (category === "maintenance-queue") return line.logger === "src.tasks.maintenance";
   return true;
 }
 

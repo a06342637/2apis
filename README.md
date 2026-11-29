@@ -1,10 +1,19 @@
-# 2apis · v0.1.16
+# 2apis · v0.1.17
 
 基于 [RobbsLuo/coding2api](https://github.com/RobbsLuo/coding2api) 二次开发，保留原有渠道，新增 **Miora 多账号模型反代**。原项目作者与 MIT 许可证保留。
 
 ## 未发布
 
 - 添加凭证、完成 OAuth 登录或批量导入后，会自动查询额度。新增账号按顺序逐个查询，关闭导入窗口不影响后台查询。凭证页显示「额度查询中」，查到后自动显示余额；查询失败不按零余额处理，无额度接口的渠道仍显示「无探测」。账号标签可悬浮、聚焦或点击查看全文。
+
+## v0.1.17 账号维护限流与 Miora 容错
+
+- Miora 用量解析优先保留有效的标准、别名或顶层计数；忽略超出存储范围的字段，不补造用量。真实的零用量不是缺失值，续写同一轮的用量快照不重复累加。
+- Miora 回合失败或缺少终态时只返回一次 `upstream_incomplete_response`，保留已知用量，不误报凭证失效。续写缺少自身终态时不沿用上一轮的 `length`，避免再提交请求。云端工具拦截策略不变。
+
+- 全渠道账号维护统一进入有界队列：定时/即时/手动与批量额度探测、Token 预刷新、签到、成长中心和活跃上报等共享并发上限。默认全局 2、每渠道 1、同一凭证始终串行；等待容量默认 1024，导入后的即时探测只用一个协程消费有界待办，等待中的重复触发合并。「任务与配置 → 后台任务 → 队列设置」可热更上限和查看运行态，「服务端日志 → 账号维护队列」可筛选排队、清空与超限日志。队列满时手动操作可重试，周期任务超限项留待下次扫描，不将其记为凭证失效。周期扫描仍逐账号推进，因此并发上限不是并行执行保证；大量账号同时临期时，仍应给预刷新窗口留足时间。队列不持久化，不限制正常聊天请求。
+
+- 官方一键更新只接受与目标提交匹配的已发布镜像。GitHub Publish 尚未完成、GHCR 不可达或校验失败时保留旧服务并提示重试，不再回退到主机编译。其他仓库仍使用原先的受限 BuildKit。
 
 ## v0.1.16 Miora 回合失败与续写优化
 
@@ -328,7 +337,7 @@ docker compose up -d --build
 docker compose exec coding2api python scripts/create_user.py admin --role admin
 ```
 
-拉镜像：`docker compose pull`（或 `docker pull ghcr.io/a06342637/2apis:v0.1.16`，同时支持 Linux AMD64 / ARM64）。tag `v*` 推 main → `.github/workflows/publish.yml` → 发 `<tag>`、`:latest` 和 `:sha-<commit>`。有公网 IP 的 VPS 要 https → 见「[公网部署](#公网部署docker--caddy-自动-https)」。
+拉镜像：`docker compose pull`（或 `docker pull ghcr.io/a06342637/2apis:v0.1.17`，同时支持 Linux AMD64 / ARM64）。tag `v*` 推 main → `.github/workflows/publish.yml` → 发 `<tag>`、`:latest` 和 `:sha-<commit>`。有公网 IP 的 VPS 要 https → 见「[公网部署](#公网部署docker--caddy-自动-https)」。
 
 ## 用户与角色
 

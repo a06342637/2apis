@@ -77,6 +77,7 @@ GATEWAY_GROUPS: tuple[tuple[str, str], ...] = (
     ("codearts_throttle", "CodeArts 节流"),
     ("miora_throttle", "Miora 账号"),
     ("pacer", "后台任务节流"),
+    ("maintenance_queue", "队列设置"),
     ("observability", "可观测性"),
 )
 
@@ -202,6 +203,15 @@ HOT_SETTINGS: tuple[HotSetting, ...] = (
                "（CodeArts STS 2h）会把预刷新窗口封顶，此时该周期必须窄于窗口，"
                "否则窗口整轮漏过、凭证拖到到期才刷（上游 401 + 管理台标红）。",
                minimum=5, task="refresh", floor=5),
+    HotSetting("maintenance_concurrency", int, "全局并发",
+               "所有渠道共享的维护任务在途上限。调低时不打断已开始的任务。",
+               minimum=1, maximum=16, group="maintenance_queue"),
+    HotSetting("maintenance_per_channel", int, "单渠道并发",
+               "每个渠道独立上限，实际不会超过全局并发；同一凭证始终串行。",
+               minimum=1, maximum=8, group="maintenance_queue"),
+    HotSetting("maintenance_backlog", int, "等待容量",
+               "共享等待队列和即时探测待办各自使用此上限；超限不发送上游请求。",
+               minimum=16, maximum=4096, group="maintenance_queue"),
     HotSetting("quota_probe_minutes", int, "额度探测周期（分钟）",
                "后台额度探测的一轮间隔；下限 1 分钟。", minimum=1,
                task="quota_probe", floor=1),
@@ -963,6 +973,18 @@ class RuntimeSettings:
     @property
     def refresh_interval_minutes(self) -> int:
         return int(self.get("refresh_interval_minutes"))
+
+    @property
+    def maintenance_concurrency(self) -> int:
+        return int(self.get("maintenance_concurrency"))
+
+    @property
+    def maintenance_per_channel(self) -> int:
+        return int(self.get("maintenance_per_channel"))
+
+    @property
+    def maintenance_backlog(self) -> int:
+        return int(self.get("maintenance_backlog"))
 
     @property
     def quota_probe_minutes(self) -> int:

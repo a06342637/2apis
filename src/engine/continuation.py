@@ -24,7 +24,14 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from typing import Any
 
-from ..provider.base import Event, EventKind, UpstreamTurnFailure, Usage, aclose_stream
+from ..provider.base import (
+    Event,
+    EventKind,
+    UpstreamIncompleteResponse,
+    UpstreamTurnFailure,
+    Usage,
+    aclose_stream,
+)
 
 # 续写指令：要求直接接着写，不要复述或重来
 _CONTINUE_PROMPT = "Output limit reached. Continue exactly where you left off."
@@ -69,8 +76,9 @@ def _usage_is_empty(usage: Usage) -> bool:
     却会让出口侧把「未上报」误报成 total_tokens: 0——客户端看到 0 token
     与「上游没给数据」是两件事，后者必须透传为 null。
     """
-    return not any((usage.input_tokens, usage.output_tokens, usage.reasoning_tokens,
-                    usage.cached_tokens, usage.credit))
+    counts = (usage.input_tokens, usage.output_tokens, usage.reasoning_tokens,
+              usage.cached_tokens, usage.credit)
+    return all(value is None for value in counts)
 
 
 class ContinuationStream:
@@ -92,9 +100,8 @@ class ContinuationStream:
     async def __aiter__(self) -> AsyncIterator[Event]:
         content_parts: list[str] = []
         reasoning_parts: list[str] = []
-        usage = Usage()
-        finish_reason: str | None = None
-
+        completed_usage = Usage()
+        round_usage: Usage | None = None
         source = self._provider.stream_chat(
             self._credential_data, self._payload, self._model)
         # finally 覆盖「本生成器被提前关闭」的所有路径（executor 遇到流内错误
@@ -103,12 +110,16 @@ class ContinuationStream:
         # 推迟到 GC，在 max_concurrency 下等于永久泄漏。
         try:
             while True:
+                finish_reason: str | None = None
                 async for event in source:
                     if event.kind is EventKind.FINISH:
                         finish_reason = event.finish_reason
                         continue
                     if event.kind is EventKind.USAGE:
-                        usage = _add_usage(usage, event.usage)
+                        # Provider USAGE events are snapshots, as in the ordinary
+                        # translators. Only distinct upstream rounds are additive.
+                        if event.usage is not None and not _usage_is_empty(event.usage):
+                            round_usage = event.usage
                         continue
                     if event.kind is EventKind.CONTENT and event.content:
                         content_parts.append(event.content)
@@ -116,11 +127,18 @@ class ContinuationStream:
                         reasoning_parts.append(event.content)
                     yield event
 
+                if self.continues_done and not finish_reason:
+                    raise UpstreamIncompleteResponse(
+                        "Upstream continuation ended without a completion status")
+
+                completed_usage = _add_usage(completed_usage, round_usage)
+                round_usage = None
+
                 # 未截断 / 已达上限：按最后一轮的真实 finish_reason 收尾
                 if (not continues(finish_reason)
                         or self.continues_done >= self._max_continues):
-                    if not _usage_is_empty(usage):
-                        yield Event(kind=EventKind.USAGE, usage=usage)
+                    if not _usage_is_empty(completed_usage):
+                        yield Event(kind=EventKind.USAGE, usage=completed_usage)
                     yield Event(kind=EventKind.FINISH, finish_reason=finish_reason)
                     return
 
@@ -128,8 +146,8 @@ class ContinuationStream:
                 # 每轮结束先把**已完成轮次**的累计用量汇报一次（USAGE 事件不单独
                 # 成帧，只落进 translator.usage）：下一轮若客户端中途断开，记账
                 # 仍能拿到已跑完的用量，而不是退化成 0。
-                if not _usage_is_empty(usage):
-                    yield Event(kind=EventKind.USAGE, usage=usage)
+                if not _usage_is_empty(completed_usage):
+                    yield Event(kind=EventKind.USAGE, usage=completed_usage)
                 self._payload = extend_payload(
                     self._payload, "".join(content_parts), "".join(reasoning_parts))
                 content_parts, reasoning_parts = [], []
@@ -137,6 +155,7 @@ class ContinuationStream:
                     self._credential_data, self._payload, self._model)
         except UpstreamTurnFailure:
             # The submitted turn cannot be replayed, but its reported usage still counts.
+            usage = _add_usage(completed_usage, round_usage)
             if not _usage_is_empty(usage):
                 yield Event(kind=EventKind.USAGE, usage=usage)
             raise

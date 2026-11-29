@@ -8,6 +8,14 @@ export type ReleaseNote = {
 // Add one entry for every 2apis release. Grouping and ordering are derived from the version.
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: "0.1.17", title: "账号维护队列与 Miora 容错", categories: ["账号维护", "Miora", "系统更新"],
+    changes: [
+      "预刷新、签到和额度探测等共享有界队列，默认全局并发 2、每渠道 1，可热更并查看日志。",
+      "Miora 异常终态和未完成的续写明确报错，不自动重发；用量保留有效计数和零值，不累加同一轮的重复快照。",
+      "官方镜像未发布或校验失败时保留旧服务，不回退到主机编译。已有独立更新助手需单独同步。",
+    ],
+  },
+  {
     version: "0.1.16", title: "Miora 空回复与回合错误修复", categories: ["Miora", "网关"],
     changes: [
       "空白或只有思考的回复不再标记为成功；云端工具拦截有独立错误，不再误报账号池不可用。",

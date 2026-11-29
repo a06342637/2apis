@@ -1,4 +1,4 @@
-"""更新只能由受限专属BuildKit构建，校验/构建失败也释放其常驻内存。"""
+"""官方更新只用已校验镜像；其他仓库的主机构建始终受限并释放资源。"""
 
 from __future__ import annotations
 
@@ -182,7 +182,15 @@ def test_official_update_prefers_only_verified_commit_image(host, tmp_path, outc
         return fallback(argv, **kwargs)
 
     result = Deployment(host, run=run, progress=lambda pct, msg: progress.append((pct, msg)))
-    image = result.build("A06342637/2apis", SHA, stage)
+    if outcome == "verified":
+        assert result.build("A06342637/2apis", SHA, stage) == image_id
+    else:
+        unavailable = outcome in {"pull_failed", "pull_timeout", "inspect_failed"}
+        message = "官方镜像暂不可用" if unavailable else "官方镜像与目标提交不匹配"
+        with pytest.raises(RuntimeError, match=message) as caught:
+            result.build("A06342637/2apis", SHA, stage)
+        assert "未启动主机构建" in str(caught.value)
+        assert "not found" not in str(caught.value)
     argv = [call[0] for call in calls]
     assert argv[3][-2:] == ["--force", SHA]
     assert calls[4] == (["docker", "pull", image_ref], {"timeout": 300})
@@ -191,15 +199,12 @@ def test_official_update_prefers_only_verified_commit_image(host, tmp_path, outc
         assert 'org.opencontainers.image.revision' in argv[5][4]
         assert 'org.opencontainers.image.source' in argv[5][4]
         assert argv[5][-1] == image_ref
+    assert len(argv) == (5 if outcome in {"pull_failed", "pull_timeout"} else 6)
     if outcome == "verified":
-        assert image == image_id
-        assert len(argv) == 6
         assert progress[-1] == (40, "官方镜像的提交已验证，跳过主机构建")
     else:
-        assert image == f"2apis-update:{SHA}"
-        assert argv[-2][:3] == ["docker", "buildx", "build"]
-        assert argv[-1] == ["docker", "buildx", "stop", "apis-update-2apis"]
-        assert any(pct == 21 for pct, _ in progress)
+        assert progress[-1][0] == 20
+    assert not any(call[:2] == ["docker", "buildx"] for call in argv)
     assert not any(":latest" in arg for call in argv for arg in call)
 
 

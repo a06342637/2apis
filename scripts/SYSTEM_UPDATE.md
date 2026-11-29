@@ -70,9 +70,10 @@ systemd unit 必须保留 `RuntimeDirectoryPreserve=yes`：应用绑定挂载的
 
 事务先 clone/fetch 验证固定 Git SHA。官方仓库 `a06342637/2apis` 优先拉取 GHCR 的
 `sha-<完整提交>` 镜像，验证 OCI 来源、revision，并记录本地镜像 ID，而不是使用 `:latest`。
-未发布、不可拉取或标签不匹配时（其他来源同样如此），才构建 `2apis-update:<commit>`；
-整个阶段旧服务继续运行。Buildx 退出码 102 表示构建资源耗尽，请检查主机内存、交换空间和磁盘，
-不要回退到不受限构建。使用官方镜像需等相应版本的 GitHub Publish 成功。
+如果镜像未发布、不可拉取或标签不匹配，官方更新保持旧服务运行并提示重试，不回退到主机构建。
+`main` 的 CI 通过不代表镜像已就绪；请等待对应版本的 GitHub Publish 成功。
+只有其他来源才在主机上受限构建 `2apis-update:<commit>`。Buildx 退出码 102 表示构建资源耗尽，
+请检查主机内存、交换空间和磁盘，不要回退到不受限构建。
 镜像就绪后重新检查目标 main 与 CI，再停止并排空旧应用，备份代码、完整 data/secrets、
 `.env` 和全部 Compose 配置。主库用 VACUUM INTO 生成包含 WAL 已提交事务的独立快照，
 备份用 SHA-256 清单与 SQLite integrity_check 校验。

@@ -277,6 +277,9 @@ class Settings(BaseSettings):
     # 上游 401 + 管理台恒标红）。默认 30min 与封顶窗口同宽。
     refresh_interval_minutes: int = 30
     quota_probe_minutes: int = 60
+    maintenance_concurrency: int = Field(default=2, ge=1, le=16)
+    maintenance_per_channel: int = Field(default=1, ge=1, le=8)
+    maintenance_backlog: int = Field(default=1024, ge=16, le=4096)
     # 模型目录兜底刷新周期（分钟）：没有它，模型列表只在有人调 /v1/models /
     # Playground 时才按 TTL 刷新——纯 API 用法的部署（客户端自己缓存了模型
     # 列表）会让别名表与落盘快照一起变陈旧。取 30 分钟是跟着 zen 免费模型判活

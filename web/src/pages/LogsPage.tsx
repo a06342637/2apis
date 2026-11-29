@@ -229,6 +229,7 @@ export function LogsPage() {
               <Select id="logs-category" value={category} onChange={e => { if (!paused) setLines([]); setCategory(e.target.value); }}>
                 <option value="">全部</option><option value="backup">备份</option>
                 <option value="miora-lifecycle">Miora 账号维护</option>
+                <option value="maintenance-queue">账号维护队列</option>
               </Select>
             </Field>
             <div className="w-64">

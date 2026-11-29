@@ -162,6 +162,7 @@ from .stats.collector import StatsCollector
 from .stats.live import LiveEventHub
 from .stats.query import StatsQuery
 from .tasks.backup import BackupTask
+from .tasks.maintenance import MaintenanceBusy, MaintenanceQueue
 from .tasks.model_probe import ModelProbeTask
 from .tasks.otlp_export import OtlpExportTask
 from .tasks.pacer import Pacer
@@ -756,9 +757,14 @@ def build_app(settings: Settings | None = None, *, providers: dict | None = None
     # 即时额度探测：新增凭证 / OAuth 保存 / 账号切换 / 签到成功后重探测。
     # 定义在 lifespan 之前：签到任务要在装配时拿到它（签到=积分变化的那一刻，
     # 等下一轮周期探测会让「套餐明细」和额度合计最多旧一小时）。
-    # Lock 按等待顺序放行；队列只存 ID，轮到时才解密，排队期间换票/删号都能生效。
-    probe_lock = asyncio.Lock()
-    waiting_probes: set[str] = set()
+    # 一个有界待办 FIFO 和一个协程；队列只存 ID，不为每个账号创建 Task。
+    maintenance = MaintenanceQueue(
+        lambda: runtime.maintenance_concurrency,
+        lambda: runtime.maintenance_per_channel,
+        lambda: runtime.maintenance_backlog,
+    )
+    waiting_probes: dict[str, None] = {}
+    probe_worker: asyncio.Task | None = None
 
     async def run_probe(credential_id: str) -> None:
         provider_id = credentials.provider_of(credential_id)
@@ -773,7 +779,6 @@ def build_app(settings: Settings | None = None, *, providers: dict | None = None
             return
 
         try:
-            probe_data = data
             if provider_id == "miora":
                 runner = getattr(app.state, "task_runner", None)
                 if runner is None:
@@ -781,11 +786,16 @@ def build_app(settings: Settings | None = None, *, providers: dict | None = None
                 report = await runner.refresh_credential(credential_id)
                 if report.failed:
                     return
-                # 续期结果已经持久化，探测必须重新读取新票而非闭包里的旧快照。
+            # Refresh acquires its own slot first; never wait for it while holding quota capacity.
+            async with maintenance.slot(provider_id or "", credential_id, "quota_probe"):
                 probe_data = credentials.credential_data(credential_id)
-                if probe_data is None:
+                if probe_data is None or not credentials.maintenance_allowed(credential_id):
                     return
-            quota = await provider.probe_quota(probe_data)
+                quota = await provider.probe_quota(probe_data)
+                credentials.save_quota(credential_id, quota)
+        except MaintenanceBusy:
+            # Periodic probing will revisit this credential; overload is not an upstream failure.
+            return
         except Exception as error:  # noqa: BLE001 - 探测失败标记为未探测
             logger.warning("即时额度探测失败 %s: %s", credential_id, error)
             reason = relogin_reason(provider_id or "", error)
@@ -796,29 +806,38 @@ def build_app(settings: Settings | None = None, *, providers: dict | None = None
             else:
                 credentials.mark_probe_failed(credential_id)
             return
-        credentials.save_quota(credential_id, quota)
+
+    async def drain_probe_queue() -> None:
+        while waiting_probes:
+            credential_id = next(iter(waiting_probes))
+            del waiting_probes[credential_id]
+            maintenance.note_probe_backlog(len(waiting_probes))
+            try:
+                with credential_scope(credential_id):
+                    await run_probe(credential_id)
+            except Exception as error:  # noqa: BLE001 - a storage error must not strand the FIFO
+                logger.warning("即时探测任务异常，继续处理剩余待办：%s", type(error).__name__)
+            finally:
+                if credential_id not in waiting_probes:
+                    services.pending_quota_probes.discard(credential_id)
 
     def schedule_probe(credential_id: str) -> None:
         # 等待中的重复触发合并；正在执行时换票/签到仍可再排一次，读取最新数据。
+        nonlocal probe_worker
         if credential_id in waiting_probes:
             return
-        waiting_probes.add(credential_id)
+        if len(waiting_probes) >= maintenance.capacity:
+            maintenance.reject("即时额度探测")
+            return
+        waiting_probes[credential_id] = None
+        maintenance.note_probe_backlog(len(waiting_probes))
         services.pending_quota_probes.add(credential_id)
-
-        async def probe() -> None:
-            async with probe_lock:
-                waiting_probes.remove(credential_id)
-                try:
-                    with credential_scope(credential_id):
-                        await run_probe(credential_id)
-                finally:
-                    if credential_id not in waiting_probes:
-                        services.pending_quota_probes.discard(credential_id)
-
-        # 完成后从列表里摘除：否则长时间运行会无限累积已完成的 Task 对象
-        task = asyncio.create_task(probe())
-        app.state.pending_probes.append(task)
-        task.add_done_callback(lambda done: _forget_task(done, app.state.pending_probes))
+        if probe_worker is None or probe_worker.done():
+            probe_worker = asyncio.create_task(
+                drain_probe_queue(), name="maintenance:instant-quota")
+            pending = app.state.pending_probes
+            pending.append(probe_worker)
+            probe_worker.add_done_callback(lambda done: _forget_task(done, pending))
 
     @asynccontextmanager
     async def lifespan(app_: FastAPI):
@@ -911,6 +930,7 @@ def build_app(settings: Settings | None = None, *, providers: dict | None = None
                               model_catalog=_refresh_channel_models,
                               openrouter_catalog=_refresh_model_catalog,
                               on_checkin_success=schedule_probe,
+                              maintenance=maintenance,
                               openrouter_catalog_minutes=(
                                   lambda: runtime.openrouter_catalog_minutes))
         app_.state.task_runner = runner
@@ -940,14 +960,12 @@ def build_app(settings: Settings | None = None, *, providers: dict | None = None
         try:
             yield
         finally:
-            # **先等 start 收尾**：start 未完成时周期循环多半还没建出来，
-            # 先 stop 是 no-op，随后 start 把循环建出来 → 无人 cancel 的孤儿
-            # 任务带着事件循环跑。start 里的两个 run_once 均在 `_guarded`
-            # 内（异常已吞），这里即使抛 CancelledError 也要继续 stop。
-            start_task = getattr(app_.state, "task_runner_start_task", None)
-            if start_task is not None and not start_task.done():
-                with contextlib.suppress(Exception):
-                    await start_task
+            # 不等启动维护扫完 500 个账号；只等已经发出的 token 轮转安全落库。
+            # 先取消并收尾 start，再 stop，避免它在 stop 之后才创建周期循环。
+            start_task = app_.state.task_runner_start_task
+            start_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await start_task
             await remote_backups.close(remote_backup_scheduler)
             await runner.stop()
             warmup = getattr(app_.state, "model_warmup_task", None)
@@ -982,6 +1000,7 @@ def build_app(settings: Settings | None = None, *, providers: dict | None = None
             await asyncio.gather(*pending_probes, return_exceptions=True)
             app_.state.pending_probes.clear()
             waiting_probes.clear()
+            maintenance.pending_probes = 0
             services_.pending_quota_probes.clear()
             for provider in registry.values():
                 closer = getattr(provider, "aclose", None)
@@ -1088,6 +1107,7 @@ def build_app(settings: Settings | None = None, *, providers: dict | None = None
         # 聊天路径的倍率查询立即看到新数据
         model_list_cache=model_cache,
         schedule_probe=schedule_probe,
+        maintenance=maintenance,
         inflight=inflight_guard,
     )
     app.state.services = services
