@@ -1384,6 +1384,15 @@ def test_publish_workflow_checks_out_the_tag_itself():
         "checkout 必须检出该 tag 指向的 commit"
 
 
+def test_publish_workflow_tags_and_labels_the_checked_out_commit():
+    text = PUBLISH_WORKFLOW.read_text(encoding="utf-8")
+    assert 'echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"' in text
+    assert "ghcr.io/a06342637/2apis:sha-${{ steps.source.outputs.commit }}" in text
+    assert "org.opencontainers.image.revision=${{ steps.source.outputs.commit }}" in text
+    assert "org.opencontainers.image.source=https://github.com/a06342637/2apis" in text
+    assert "--cov-report=term --cov-fail-under=100" in text
+
+
 def test_ci_audits_dev_dependencies_too():
     """Dockerfile 构建阶段真的执行 devDeps（vite/esbuild），只扫 --prod 有盲区。"""
     text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")

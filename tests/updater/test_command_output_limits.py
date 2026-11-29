@@ -69,3 +69,21 @@ def test_timeout_terminates_process_and_cleans_output_file(output_files, monkeyp
 
 def test_invalid_utf8_stdout_decodes_without_unbounded_buffer(output_files):
     assert deployment.run_command([sys.executable, "-c", "import os; os.write(1, b'\\xff')"]) == "�"
+
+
+@pytest.mark.parametrize("args,code,resource_error", [
+    (["buildx", "build"], 102, True), (["buildx", "build"], 1, False),
+    (["compose", "ps"], 102, False),
+])
+def test_buildx_102_reports_resource_exhaustion_without_exposing_output(
+        monkeypatch, args, code, resource_error):
+    def run(argv, **kwargs):
+        assert argv == ["docker", *args]
+        kwargs["stdout"].write(b"APP_SECRET=private")
+        return subprocess.CompletedProcess(argv, code, stderr=b"TOKEN=private")
+
+    monkeypatch.setattr(deployment.subprocess, "run", run)
+    with pytest.raises(RuntimeError, match=f"退出码 {code}") as caught:
+        deployment.run_command(["docker", *args])
+    assert ("资源耗尽" in str(caught.value)) is resource_error
+    assert "private" not in str(caught.value)

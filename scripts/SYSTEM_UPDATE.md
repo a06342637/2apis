@@ -68,8 +68,12 @@ systemd unit 必须保留 `RuntimeDirectoryPreserve=yes`：应用绑定挂载的
 若此前已出现「更新助手不可用」且容器内该目录为空，需用现有 Compose 配置重建
 应用容器一次，让挂载重新指向当前目录；之后助手停止、启动和重启无需重建应用。
 
-事务先 clone/fetch 验证固定 Git SHA，然后构建 `2apis-update:<commit>`；旧服务继续运行。
-构建后重新检查目标 main 与 CI，再停止并排空旧应用，备份代码、完整 data/secrets、
+事务先 clone/fetch 验证固定 Git SHA。官方仓库 `a06342637/2apis` 优先拉取 GHCR 的
+`sha-<完整提交>` 镜像，验证 OCI 来源、revision，并记录本地镜像 ID，而不是使用 `:latest`。
+未发布、不可拉取或标签不匹配时（其他来源同样如此），才构建 `2apis-update:<commit>`；
+整个阶段旧服务继续运行。Buildx 退出码 102 表示构建资源耗尽，请检查主机内存、交换空间和磁盘，
+不要回退到不受限构建。使用官方镜像需等相应版本的 GitHub Publish 成功。
+镜像就绪后重新检查目标 main 与 CI，再停止并排空旧应用，备份代码、完整 data/secrets、
 `.env` 和全部 Compose 配置。主库用 VACUUM INTO 生成包含 WAL 已提交事务的独立快照，
 备份用 SHA-256 清单与 SQLite integrity_check 校验。
 只有校验成功才切换代码与镜像，等待新服务 healthy；过程中不会替换 Tunnel/Caddy 配置。
@@ -82,8 +86,14 @@ systemd unit 必须保留 `RuntimeDirectoryPreserve=yes`：应用绑定挂载的
 页面显示总耗时、当前步骤耗时、最近同步和活动时间，日志最多保留 300 条。
 只发布固定步骤说明，不展示 Docker/Git 原始输出或部署密钥。
 应用升级不会自动替换独立 `/opt/2apis-update-helper` 副本；需在没有运行中更新时，
-由主机管理员同步该副本的 `src/updater/` 并重启 `2apis-update.service`，保留原配置、
+由主机管理员从已验收的 Git 提交同步该副本的 `src/updater/` 并重启 `2apis-update.service`，
+保留原配置、
 状态、secret 和 socket 父目录。仅更新应用时，页面兼容旧助手并保留原有阶段日志。
+若旧助手已因退出码 102 卡在更新前，先等待该任务结束，再从已验收的 v0.1.14 源码
+安装 `src/updater/deployment.py` 到 `/opt/2apis-update-helper/src/updater/deployment.py`
+（root 所有，0644）并执行 `systemctl restart 2apis-update.service`；确认助手 active 后，
+回管理台重新检查、更新。仅重启助手不会停止当前应用。不要从未核对的地址下载并执行脚本。
+
 helper 重启时自动恢复未完成事务；若备份损坏或原服务无法 healthy，则锁定后续更新，
 保留全部备份与失败信息，等待主机管理员检查。不会自动清理历史备份或镜像。
 
