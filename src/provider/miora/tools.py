@@ -13,7 +13,7 @@ import re
 import uuid
 from typing import Any
 
-from ..base import ErrKind, Event, EventKind, UpstreamProtocolViolation
+from ..base import ErrKind, Event, EventKind, UpstreamTurnFailure
 
 _FENCED_JSON = re.compile(r"\A```(?:json)?\s*\n(.*)\n```\s*\Z", re.DOTALL)
 _STRUCTURED_REPLY = re.compile(r'\A(?:\{|```json\b|[^\n`{}]*\{\s*"tool_calls"\s*:)',
@@ -168,11 +168,14 @@ def prepare_prompt(payload: dict) -> list[dict]:
     return [{"type": "text", "text": prompt}]
 
 
-class MioraToolResponseError(UpstreamProtocolViolation):
+class MioraToolResponseError(UpstreamTurnFailure):
+    """A submitted turn returned an invalid client proposal; never replay it."""
+
+    error_code = "upstream_invalid_tool_response"
     summary = "Miora returned an invalid client tool response"
 
 
-def _response_error() -> UpstreamProtocolViolation:
+def _response_error() -> MioraToolResponseError:
     return MioraToolResponseError("Miora 客户端工具响应不符合约定的 JSON 格式")
 
 

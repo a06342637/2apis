@@ -8,6 +8,13 @@ export type ReleaseNote = {
 // Add one entry for every 2apis release. Grouping and ordering are derived from the version.
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: "0.1.18", title: "Miora 工具回合重发修复", categories: ["Miora", "工具调用"],
+    changes: [
+      "云端工具仍拒绝；拒绝回执失败时不换号、不重发已经提交的回合。",
+      "上游返回无效客户端工具时明确报错，不再误报凭证池不可用，并保留已知用量。",
+    ],
+  },
+  {
     version: "0.1.17", title: "账号维护队列与 Miora 容错", categories: ["账号维护", "Miora", "系统更新"],
     changes: [
       "预刷新、签到和额度探测等共享有界队列，默认全局并发 2、每渠道 1，可热更并查看日志。",

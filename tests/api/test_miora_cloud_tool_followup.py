@@ -1,0 +1,220 @@
+"""Wire-level Miora client-tool handoff and cloud-tool deny regressions (offline)."""
+
+import asyncio
+import json
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from src.auth.session import create_session_token
+from src.config import Settings
+from src.main import build_app
+from src.provider.miora import MioraProvider
+from src.provider.miora.client import PROJECT_TITLE, MioraClient
+from tests.api.test_miora_integration import api_headers, import_account, wait_for_probes
+from tests.helpers.constants import SECRET
+from tests.helpers.startup import wait_for_startup
+from tests.provider.miora.test_acp import QueueStream, packet
+from tests.provider.miora.test_client import LINK, RAW, TIERS, update
+
+BLOCKED = "Miora requested cloud tool execution; the gateway blocked it"
+PROGRESS = "synthetic follow-up progress"
+RESULT = "SYNTHETIC CLIENT TOOL RESULT"
+TOOL = "fixture_lookup"
+MODEL = "hy4flash-free@miora"
+
+
+class MockMiora:
+    def __init__(self):
+        self.prompts = []
+        self.methods = []
+        self.denials = []
+        self.denial_failure = None
+        self.cancel_failure = False
+        self.streams = {}
+        self.closed = 0
+        self.next_turn = "initial"
+
+    async def handle(self, request):
+        if str(request.url) != LINK["url"]:
+            return self.rest(request)
+        if request.method == "GET":
+            cid = str(len(self.streams) + self.closed + 1)
+            stream = self.streams[cid] = QueueStream()
+            return httpx.Response(200, headers={"Acp-Connection-Id": cid}, stream=stream)
+        cid = request.headers["Acp-Connection-Id"]
+        if request.method == "DELETE":
+            assert self.streams.pop(cid).closed
+            self.closed += 1
+            return httpx.Response(204)
+        frame = json.loads(request.content)
+        method = frame.get("method")
+        self.methods.append(method)
+        stream = self.streams[cid]
+        if method is None:
+            self.denials.append(frame)
+            if self.denial_failure == "http429":
+                return httpx.Response(429, text="private mock response")
+            if self.denial_failure == "disconnect":
+                raise httpx.ReadError("private mock connection error", request=request)
+            if self.denial_failure == "timeout":
+                await asyncio.Future()
+            # Model a native-tool notification only after the mock receives the rejection.
+            await stream.queue.put(packet(update("tool_call")))
+            return httpx.Response(202)
+        if method == "session/cancel":
+            if self.cancel_failure:
+                raise httpx.ReadError("private mock cancel error", request=request)
+            return httpx.Response(202)
+        if method != "session/prompt":
+            result = RAW if method == "session/load" else {}
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": frame["id"], "result": result})
+        prompt = frame["params"]["prompt"][0]["text"]
+        self.prompts.append(prompt)
+        if self.next_turn == "initial":
+            text = json.dumps({"content": None, "tool_calls": [{"name": TOOL, "arguments": {}}]})
+        elif self.next_turn in ("malformed", "malformed-progress"):
+            assert RESULT in prompt
+            if self.next_turn == "malformed-progress":
+                await stream.queue.put(packet(update("agent_thought_chunk", PROGRESS)))
+            usage = update("usage_update")
+            usage["params"]["update"]["usage"] = {"inputTokens": 12, "outputTokens": 0}
+            await stream.queue.put(packet(usage))
+            text = '{"content":null,"tool_calls":[{"name":"not_declared","arguments":{}}]}'
+        elif self.next_turn == "success":
+            text = json.dumps({"content": "fixture complete", "tool_calls": []})
+        else:
+            assert RESULT in prompt
+            if self.next_turn == "progress":
+                await stream.queue.put(packet(update("agent_thought_chunk", PROGRESS)))
+            # History is not a live cloud request and must not interrupt the turn.
+            history = update("tool_call", meta={"codebuddy.ai": {"mode": "history"}})
+            await stream.queue.put(packet(history))
+            await stream.queue.put(packet(update("usage_update") | {"params": {
+                "sessionId": "session", "update": {"sessionUpdate": "usage_update",
+                    "usage": {"inputTokens": 12, "outputTokens": 0}}}}))
+            # A buffered client proposal must not be emitted if the same turn later fails.
+            await stream.queue.put(packet(update("agent_message_chunk", json.dumps({
+                "content": None, "tool_calls": [{"name": TOOL, "arguments": {}}]}))))
+            await stream.queue.put(packet({"jsonrpc": "2.0", "id": "mock-permission",
+                "method": "session/request_permission", "params": {"sessionId": "session"}}))
+            return httpx.Response(202)
+        await stream.queue.put(packet(update("agent_message_chunk", text)))
+        await stream.queue.put(packet({"jsonrpc": "2.0", "method": "session/endTurn",
+            "params": {"sessionId": "session", "stopReason": "end_turn"}}))
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": frame["id"],
+                                        "result": {"stopReason": "end_turn"}})
+
+    @staticmethod
+    def rest(request):
+        assert request.url.host == "miora.design", request.url
+        path = request.url.path
+        if path.endswith("/tiers"):
+            data = TIERS
+        elif path.endswith("/workflow/list"):
+            data = {"list": [{"title": PROJECT_TITLE, "id": "project"}]}
+        elif "/runtimes/by-project/" in path:
+            data = {"runtimeId": "runtime"}
+        elif path.endswith("/runtimes/runtime"):
+            data = {"links": {"acpLink": LINK}}
+        elif path.endswith("/sessions"):
+            data = {"sessionId": "session"}
+        elif path.endswith("/credit"):
+            data = {"totalAmount": 100, "usedAmount": 0}
+        else:
+            data = {}
+        return httpx.Response(200, json={"code": 0, "data": data})
+
+
+@pytest.fixture()
+def wire_app(tmp_path, monkeypatch):
+    async def assert_mock_runtime(host):
+        assert host == "test.sandbox.cloudstudio.club"
+
+    monkeypatch.setattr("src.provider.miora.client.ensure_public_host", assert_mock_runtime)
+    wire = MockMiora()
+    transport = httpx.AsyncClient(transport=httpx.MockTransport(wire.handle))
+    provider = MioraProvider(client=MioraClient(short_client=transport, stream_client=transport))
+    settings = Settings(_env_file=None, APP_SECRET=SECRET, DATA_DIR=str(tmp_path),
+                        ADMIN_USERNAMES="root", MIORA_CHAT_MIN_INTERVAL=0,
+                        MIORA_MAX_REQUESTS_PER_WINDOW=0, MEDIA_ENABLED=False)
+    app = build_app(settings, providers={"miora": provider})
+    with TestClient(app) as client:
+        wait_for_startup(app, client)
+        client.cookies.set("coding2api_session", create_session_token("root", SECRET))
+        yield app, client, wire
+
+
+def conversation(anthropic):
+    schema = {"type": "object", "properties": {}, "additionalProperties": False}
+    tools = ([{"name": TOOL, "input_schema": schema}] if anthropic else
+             [{"type": "function", "function": {"name": TOOL, "parameters": schema}}])
+    return {"model": MODEL, "max_tokens": 64, "tools": tools,
+            "messages": [{"role": "user", "content": "Use the fixture function."}]}
+
+
+def tool_result(body, answer, anthropic):
+    if anthropic:
+        call = answer["content"][0]
+        assert call["type"] == "tool_use" and call["name"] == TOOL and call["input"] == {}
+        body["messages"] += [{"role": "assistant", "content": [call]}, {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": call["id"], "content": RESULT}]}]
+    else:
+        message = answer["choices"][0]["message"]
+        call = message["tool_calls"][0]
+        assert call["function"]["name"] == TOOL and json.loads(call["function"]["arguments"]) == {}
+        body["messages"] += [{"role": "assistant", "tool_calls": [call]},
+                              {"role": "tool", "tool_call_id": call["id"], "content": RESULT}]
+
+
+@pytest.mark.parametrize("anthropic", [False, True], ids=["openai", "anthropic"])
+@pytest.mark.parametrize(("turn", "stream", "status"), [
+    ("success", False, 200), ("blocked", False, 422), ("blocked", True, 422),
+    ("progress", True, 200),
+])
+def test_client_tool_followup_with_native_cloud_attempt(wire_app, anthropic, turn, stream, status):
+    app, client, wire = wire_app
+    for name in ("fixture-account-a", "fixture-account-b"):
+        import_account(client, uid=name)
+    wait_for_probes(app, client)
+    path = "/v1/messages" if anthropic else "/v1/chat/completions"
+    headers = api_headers(app)
+    body = conversation(anthropic)
+    first = client.post(path, json=body, headers=headers)
+    assert first.status_code == 200, first.text
+    tool_result(body, first.json(), anthropic)
+    wire.next_turn = turn
+    response = client.post(path, headers=headers, json=body | {"stream": stream})
+    assert response.status_code == status, response.text
+    assert len(wire.prompts) == 2 and RESULT in wire.prompts[-1]
+    assert not wire.streams
+    if turn == "success":
+        assert "fixture complete" in response.text and not wire.denials
+        assert wire.methods.count("session/cancel") == 0
+        return
+    assert wire.denials == [{"jsonrpc": "2.0", "id": "mock-permission",
+                            "result": {"outcome": {"outcome": "cancelled"}}}]
+    assert wire.methods.count("session/cancel") == 1
+    assert response.text.count(BLOCKED) == 1
+    assert TOOL not in response.text and "mock-permission" not in response.text
+    if status == 422:
+        assert response.json()["error"]["code"] == "upstream_tool_blocked"
+    else:
+        assert response.headers["content-type"].startswith("text/event-stream")
+        assert PROGRESS in response.text
+        if anthropic:
+            assert response.text.count("event: error") == 1
+            assert "event: message_stop" not in response.text
+        else:
+            assert '"code": "upstream_tool_blocked"' in response.text
+            assert response.text.count("data: [DONE]") == 1
+    candidates = app.state.credentials.candidates(["miora"])
+    assert len(candidates) == 2
+    assert all(not c.disabled and c.err_count == 0 and not c.cooling_until
+               and not c.model_cooldowns for c in candidates)
+    app.state.stats_collector.flush()
+    recorded = client.get("/api/stats/events", params={"provider": "miora", "ok": 0}).json()
+    assert len(recorded["events"]) == 1
+    assert recorded["events"][0]["input_tokens"] == 12
+    assert recorded["events"][0]["output_tokens"] == 0

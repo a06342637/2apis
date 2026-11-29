@@ -35,6 +35,7 @@ _FAILED_STOP_REASONS = ("error", "failed", "cancelled", "canceled", "refusal")
 # Prompt 与控制 RPC 用不同预算：有真实模型输出时可持续 20 分钟，
 # 但空闲、噪声心跳及异常上游不能无限占用同一个账号。
 PROMPT_MAX_SECONDS = 1200.0
+PERMISSION_REPLY_TIMEOUT_SECONDS = 5.0
 
 
 class AcpHTTPError(UpstreamHTTPError):
@@ -245,8 +246,22 @@ class AcpConnection:
                         post_eof = True
                 else:
                     if "method" in frame and "id" in frame:
-                        async with asyncio.timeout_at(deadline):
-                            await self._reject_request(frame)
+                        if is_prompt and frame["method"] == "session/request_permission":
+                            # A failed denial ACK is not permission to replay this submitted turn.
+                            try:
+                                async with asyncio.timeout_at(min(
+                                        deadline, now() + PERMISSION_REPLY_TIMEOUT_SECONDS)):
+                                    await self._reject_request(frame)
+                            except (httpx.HTTPError, UpstreamHTTPError,
+                                    UpstreamProtocolViolation, TimeoutError) as error:
+                                logger.warning("Miora ACP permission denial not acknowledged: %s",
+                                               type(error).__name__)
+                                raise UpstreamIncompleteResponse(
+                                    "Miora could not confirm delivery of the cloud-tool denial"
+                                ) from None
+                        else:
+                            async with asyncio.timeout_at(deadline):
+                                await self._reject_request(frame)
                     elif frame.get("id") == request_id:
                         result = frame
                         if "error" in frame:

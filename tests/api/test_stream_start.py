@@ -54,7 +54,7 @@ async def test_first_frame_request_error_becomes_400():
 
 @pytest.mark.parametrize("code,status", [
     ("upstream_empty_response", 502), ("upstream_tool_blocked", 422),
-    ("upstream_incomplete_response", 502),
+    ("upstream_incomplete_response", 502), ("upstream_invalid_tool_response", 502),
 ])
 async def test_submitted_upstream_failure_before_headers_uses_specific_status(code, status):
     closed = []
