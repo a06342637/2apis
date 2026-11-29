@@ -37,6 +37,16 @@ describe("SystemUpdatePanel", () => {
   });
   afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); });
 
+  it("更新助手未启用时也能查看版本历史，位置在更新面板下方", async () => {
+    vi.mocked(systemUpdates.status).mockResolvedValue(status({ enabled: false }));
+    setup();
+    await screen.findByText("此部署尚未启用主机更新助手。");
+    const panel = screen.getByTestId("system-update-panel");
+    const history = screen.getByRole("heading", { name: "版本历史" });
+    expect(panel.nextElementSibling).toContainElement(history);
+    expect(screen.getByText("0.1 系列").closest("details")).not.toHaveAttribute("open");
+  });
+
   it("同版本不同commit可更新，提交完整SHA与force，不重复启动", async () => {
     const { user } = setup();
     const button = await screen.findByRole("button", { name: "更新并重启" });
