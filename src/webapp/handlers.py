@@ -32,7 +32,7 @@ from ..engine.executor import (
     ProviderAccessFrozen,
 )
 from ..engine.model_resolver import UnknownModelError
-from ..provider.base import UpstreamProtocolViolation
+from ..provider.base import UpstreamProtocolViolation, UpstreamTurnFailure
 from ..provider.proxy import EgressUnavailable
 
 logger = logging.getLogger(__name__)
@@ -66,6 +66,11 @@ def register_exception_handlers(app: FastAPI) -> None:
         return JSONResponse(status_code=400,
                             content=error_payload(error.public_message,
                                                   "invalid_credential", 400))
+
+    @app.exception_handler(UpstreamTurnFailure)
+    async def _failed_turn(_request, error: UpstreamTurnFailure):
+        return JSONResponse(status_code=error.status_code, content=error_payload(
+            error.public_message, error.error_code, error.status_code))
 
     @app.exception_handler(NoHealthyCredential)
     async def _no_health(_request, error: NoHealthyCredential):

@@ -24,7 +24,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from typing import Any
 
-from ..provider.base import Event, EventKind, Usage, aclose_stream
+from ..provider.base import Event, EventKind, UpstreamTurnFailure, Usage, aclose_stream
 
 # 续写指令：要求直接接着写，不要复述或重来
 _CONTINUE_PROMPT = "Output limit reached. Continue exactly where you left off."
@@ -135,6 +135,11 @@ class ContinuationStream:
                 content_parts, reasoning_parts = [], []
                 source = self._provider.stream_chat(
                     self._credential_data, self._payload, self._model)
+        except UpstreamTurnFailure:
+            # The submitted turn cannot be replayed, but its reported usage still counts.
+            if not _usage_is_empty(usage):
+                yield Event(kind=EventKind.USAGE, usage=usage)
+            raise
         finally:
             await aclose_stream(source)
 

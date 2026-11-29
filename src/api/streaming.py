@@ -14,7 +14,7 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 from ..compat.openai.errors import error_payload
 from ..engine.context_stream import ContextBoundIterator
 from ..engine.sse import SSE_COMMENT
-from ..provider.base import aclose_stream
+from ..provider.base import UpstreamTurnFailure, aclose_stream
 
 logger = logging.getLogger(__name__)
 
@@ -208,7 +208,8 @@ async def respond_with_stream_start(frames: AsyncIterator[bytes],
     时写入 `{"code": ..., "message": ...}`。此前 200 头先发出，随后只能吐错误帧，
     SDK 把「内容风控 / 上下文超限 / 坏图 / 工具 schema 拒收」当成成功响应继续重试。
 
-    改判 `invalid_request` 为 400、`service_paused` 为 503；
+    改判 `invalid_request` 为 400、`service_paused` 为 503，已提交的上游回合明确失败时
+    按原因返回 422（云端工具被拦截）或 502（上游空回复）；
     其余终态（`no_healthy_credential` 等）维持 200 错误帧，
     避免改掉既有 503 / 排队语义。宽限内无首帧 → 照旧发头，取帧任务保留。
     """
@@ -236,7 +237,8 @@ async def respond_with_stream_start(frames: AsyncIterator[bytes],
             await owner.aclose()                  # 空流：保持原有 200 空 body
             return StreamingResponse(b"", media_type=media_type)
         code = terminal.get("code", "")
-        status = {"invalid_request": 400, "service_paused": 503}.get(code)
+        status = {"invalid_request": 400, "service_paused": 503,
+                  "upstream_tool_blocked": 422, "upstream_empty_response": 502}.get(code)
         if status is not None:
             await owner.aclose()
             return JSONResponse(
@@ -338,6 +340,9 @@ async def _json_frames(task: asyncio.Task[dict[str, Any]], interval: float,
             completion = task.result()
         except asyncio.CancelledError:
             raise
+        except UpstreamTurnFailure as error:
+            yield _dumps(error_payload(error.public_message, error.error_code, error.status_code))
+            return
         except Exception:  # noqa: BLE001 - 已提交 200，只能写进正文
             logger.warning("非流式保活：200 已提交后上游才失败，正文降级为错误体",
                            exc_info=True)

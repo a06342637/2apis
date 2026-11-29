@@ -41,6 +41,7 @@ from src.provider.base import (
 )
 from src.provider.codearts.client import _WebCookieExpired
 from src.provider.lingxi.client import RunExpired
+from src.provider.miora.client import MioraCloudToolBlocked, MioraEmptyResponse
 from src.stats.collector import StatsCollector
 from tests.helpers.events import TRAE_GOOD
 
@@ -299,3 +300,61 @@ async def test_complete_unknown_error_after_dead_does_not_double_record(repo):
     assert [(row["ok"], row["error_type"]) for row in rows] == [
         (0, "credential_unavailable")]
     db.close()
+
+
+@pytest.mark.parametrize("failure", [MioraEmptyResponse, MioraCloudToolBlocked])
+@pytest.mark.parametrize("path", ["complete", "early", "partial", "no_callback", "no_usage"])
+async def test_submitted_turn_failure_is_not_replayed_or_treated_as_account_failure(
+        repo, failure, path):
+    credentials, db = repo
+    ids = [_add(credentials, token) for token in ("a", "b")]
+    upstream = []
+    if path != "no_usage":
+        upstream.append(Event(kind=EventKind.USAGE, usage=Usage(7, 3)))
+    if path == "partial":
+        upstream.append(Event(kind=EventKind.CONTENT, content="partial"))
+    upstream.append(failure("private upstream body", public="safe description"))
+    executor, provider = _build(credentials, [upstream, TRAE_GOOD], stats=StatsCollector(db),
+                                max_auto_continues=10)
+    if path == "complete":
+        with pytest.raises(failure, match="private upstream body"):
+            await executor.complete(_complete_request(), username="alice")
+    else:
+        terminals = []
+        callback = None if path == "no_callback" else lambda *args: terminals.append(args)
+        joined = b"".join([frame async for frame in executor.stream_guarded(
+            _stream_request(), username="alice", on_terminal=callback)])
+        assert failure.error_code.encode() in joined
+        assert b"safe description" in joined
+        assert b"no_healthy_credential" not in joined and b"private upstream body" not in joined
+        assert b'"finish_reason": "stop"' not in joined
+        assert (b'"content": "partial"' in joined) == (path == "partial")
+        expected = [(failure.error_code, "safe description")]
+        assert terminals == ([] if path in {"partial", "no_callback"} else expected)
+    assert provider.calls == 1
+    rows = _rows(db)
+    assert len(rows) == 1 and rows[0]["ok"] == 0
+    assert rows[0]["error_type"] == "upstream_protocol"
+    if path != "no_usage":
+        assert (rows[0]["input_tokens"], rows[0]["output_tokens"]) == (7, 3)
+    for cid in ids:
+        entry = _credential(credentials, cid)
+        assert entry.cooling_until is None and entry.err_count == 0
+
+
+@pytest.mark.parametrize("model,expected_calls", [
+    ("gpt-6-astra", 1), ("gemini-3.8-flash", 2), ("deepseek-v4.1-flash", 2),
+])
+async def test_miora_astra_does_not_repay_for_length_continuation(repo, model, expected_calls):
+    credentials, _ = repo
+    credentials.add(provider="miora", credential_data={"accessToken": "stub"})
+    provider = _ProtocolProvider([
+        [Event(kind=EventKind.CONTENT, content="part"),
+         Event(kind=EventKind.FINISH, finish_reason="length")], TRAE_GOOD,
+    ])
+    executor = Executor(ExecutorDeps(
+        providers={"miora": provider}, credentials=credentials, scheduler=Scheduler(),
+        default_model=model, max_auto_continues=10))
+    response = await executor.complete(_complete_request(), provider_binding="miora")
+    assert provider.calls == expected_calls
+    assert response["choices"][0]["finish_reason"] == ("length" if expected_calls == 1 else "stop")

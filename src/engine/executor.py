@@ -43,6 +43,7 @@ from ..provider.base import (
     UpstreamProtocolViolation,
     UpstreamReloginRequired,
     UpstreamTransportError,
+    UpstreamTurnFailure,
     Usage,
     aclose_stream,
     business_codes,
@@ -1307,6 +1308,11 @@ class Executor:
                 except _ModelExhausted as error:
                     exhausted = error
                     continue
+                except UpstreamTurnFailure as error:
+                    if state.ttfb_ms() is None and on_terminal is not None:
+                        on_terminal(error.error_code, error.public_message)
+                    yield state.translator.error_frame(error.public_message, error.error_code)
+                    return
                 except ContentRejected as error:
                     # 内容拒绝：循环里已记过归因/冻结命中，这里只收尾。不换号、
                     # 不转回退模型（那等于换渠道重试同一份违规内容）。
@@ -1585,6 +1591,14 @@ class Executor:
                         emitted = True
                         yield frame
                     return
+            except UpstreamTurnFailure as error:
+                self._record_unclassified_failure(
+                    username=state.username, provider_id=provider_id, credential_id=credential_id,
+                    model=target.model, started=state.started, error=error,
+                    usage=state.translator.usage)
+                # Do not record a successful turn if the client closes on the error frame.
+                state.recorded = True
+                raise
             except Exception as error:  # noqa: BLE001 - 统一转为冷却或上抛
                 reason = _content_rejection_reason(error)
                 if reason is not None:
@@ -1610,7 +1624,7 @@ class Executor:
                             self._record_unclassified_failure(
                                 username=state.username, provider_id=provider_id,
                                 credential_id=credential_id, model=target.model,
-                                started=state.started, error=error, state=state)
+                                started=state.started, error=error, usage=state.translator.usage)
                         raise
                     if kind is ErrKind.QUEUE:
                         # 排队也可能以 HTTP 403 + 排队 body 的形式抛出（见
@@ -1914,7 +1928,8 @@ class Executor:
             credential_data, payload, upstream_model)
         # 续写上限可热更：0 表示关闭，每次请求读当前值
         max_continues = int(live(self._deps.max_auto_continues)())
-        if max_continues <= 0:
+        # Astra is expensive: keep the length terminal instead of starting another paid turn.
+        if max_continues <= 0 or (provider_id == "miora" and upstream_model == "gpt-6-astra"):
             return stream
         return ContinuationStream(
             self._deps.providers[provider_id], credential_data, payload,
@@ -2230,6 +2245,11 @@ class Executor:
                         if event.kind is EventKind.ERROR:
                             # 错误已经终结本轮；不能继续等上游EOF，把失败请求占号到超时。
                             break
+            except UpstreamTurnFailure as error:
+                self._record_unclassified_failure(
+                    username=username, provider_id=provider_id, credential_id=credential_id,
+                    model=target.model, started=started, error=error, usage=_last_usage(events))
+                raise
             except ContentRejected:
                 # 已记账；直接交给上层（不进入冷却/换号/回退）
                 raise
@@ -3127,8 +3147,8 @@ class Executor:
     def _record_unclassified_failure(self, *, username: str, provider_id: str,
                                      credential_id: str, model: str,
                                      started: float, error: Exception,
-                                     state: _StreamState | None = None) -> None:
-        """未归类异常（`_classify` 返回 None）的**留痕**行。
+                                     usage: Usage | None = None) -> None:
+        """未归类异常或已提交、不可重发的上游失败的留痕行。
 
         未知故障在 `stream_guarded` 中成为 `internal_error`；本地暂停和请求拒绝
         则使用各自受控类型。无法归类的故障不应猜测责任方，所以**不冷却凭证**（惩罚一个
@@ -3136,7 +3156,6 @@ class Executor:
         记录——归因面板看不到，已出帧的 token（上游可能已真实计费）全部漏记。
         字段口径与 `_record_success` / 收尾行保持一致。
         """
-        usage = state.translator.usage if state is not None else None
         self._deps.record(
             username=username, provider=provider_id, credential_id=credential_id,
             model=model, ok=False,
