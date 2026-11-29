@@ -203,17 +203,24 @@ def test_static_cache_headers_keep_entry_fresh_and_assets_immutable(
 # ---------------------------------------------------- #15 凭证恢复入口
 
 
+def _seed_revive_credential(client):
+    # The import endpoint starts a quota probe. Seed directly so an upstream
+    # result cannot race the revive request and rewrite this test's fixture.
+    return client.app.state.credentials.add(
+        provider="codebuddy", credential_data={"bearer_token": "synthetic"})
+
+
 def test_revive_credential_endpoint(client):
-    created = client.post("/api/credentials", json={
-        "provider": "codebuddy", "credential": {"token": "t"}}).json()["id"]
+    created = _seed_revive_credential(client)
     db = client.app.state.credentials._db
-    db.connect().execute("UPDATE credentials SET disabled = 1, disabled_reason = 'x' "
-                         "WHERE id = ?", (created,))
-    db.connect().commit()
+    with db.transaction() as conn:
+        conn.execute("UPDATE credentials SET disabled = 1, disabled_reason = 'x' "
+                     "WHERE id = ?", (created,))
     assert client.post(f"/api/credentials/{created}/revive").status_code == 200
     row = db.connect().execute("SELECT disabled, disabled_reason FROM credentials "
                                "WHERE id = ?", (created,)).fetchone()
     assert row["disabled"] == 0 and row["disabled_reason"] is None
+
 
 def test_revive_unknown_credential_is_400(client):
     assert client.post("/api/credentials/cred_missing/revive").status_code == 400
@@ -221,21 +228,21 @@ def test_revive_unknown_credential_is_400(client):
 
 def test_revive_keeps_upstream_cooldown_unless_forced(client):
     """默认「恢复」保留上游点名的冷却；`force=true` 才清除（见 repo.revive）。"""
-    created = client.post("/api/credentials", json={
-        "provider": "codebuddy", "credential": {"token": "t"}}).json()["id"]
+    created = _seed_revive_credential(client)
     db = client.app.state.credentials._db
     future = int(time.time()) + 3600
-    db.connect().execute(
-        "UPDATE credentials SET disabled = 1, cooling_until = ?, cooling_kind = 'soft' "
-        "WHERE id = ?", (future, created))
-    db.connect().commit()
+    with db.transaction() as conn:
+        conn.execute(
+            "UPDATE credentials SET disabled = 1, cooling_until = ?, cooling_kind = 'soft' "
+            "WHERE id = ?", (future, created))
 
-    client.post(f"/api/credentials/{created}/revive")
+    assert client.post(f"/api/credentials/{created}/revive").status_code == 200
     row = db.connect().execute("SELECT disabled, cooling_until FROM credentials "
                                "WHERE id = ?", (created,)).fetchone()
     assert row["disabled"] == 0 and row["cooling_until"] == future
 
-    client.post(f"/api/credentials/{created}/revive", json={"force": True})
+    response = client.post(f"/api/credentials/{created}/revive", json={"force": True})
+    assert response.status_code == 200
     row = db.connect().execute("SELECT cooling_until FROM credentials "
                                "WHERE id = ?", (created,)).fetchone()
     assert row["cooling_until"] is None
@@ -273,7 +280,8 @@ def test_transport_error_maps_to_502(client, monkeypatch):
     executor = client.app.state.executor
 
     async def boom(request, *, username="unknown", provider_binding=None,
-                   is_disconnected=None):
+                   credential_model_policy, is_disconnected=None):
+        assert credential_model_policy == ("", "")
         raise httpx.ConnectError("no route to host")
 
     monkeypatch.setattr(executor, "complete", boom)

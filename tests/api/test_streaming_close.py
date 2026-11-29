@@ -1,6 +1,6 @@
 """流包装器收尾必须关闭内层迭代器（否则上游节流名额等 GC 才归还）。
 
-`_first_then` / `_after_pending` 与 Playground 的 `_release_when_done` 都是
+`_first_then` / `_after_pending` 与聊天出口的 `_release_when_done` 都是
 「包一层再把帧转发出去」的生成器。消费方提前 `break` / `aclose()` 时
 `async for` **不会**关闭被包装的迭代器：不显式 `aclose_stream` 的话，客户端
 中途断连只能靠 GC 归还，突发断连会把上游并发槽占满。
@@ -13,7 +13,7 @@ import asyncio
 import pytest
 
 from src.api import streaming as streaming_module
-from src.api.playground import _release_when_done
+from src.api.endpoints import _release_when_done
 from src.api.streaming import respond_with_stream_start
 
 

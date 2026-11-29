@@ -51,6 +51,7 @@ from ..db.repo import (
 )
 from ..engine.executor import Executor
 from ..engine.limits import LimitGuard
+from ..json_depth import JsonNestingTooDeep, check_json_depth
 from ..key_quota import KeyQuota, KeyQuotaGuard, load_key_quota
 from ..media.context import set_media_principal
 from ..request_context import set_api_key_group_scope, set_api_key_id
@@ -270,12 +271,12 @@ class ApiKeyPrincipal:
 
 
 def _ensure_not_paused(services: Services) -> None:
-    """暂停期拦掉 /v1：放在鉴权依赖里而不是各端点，避免新端点漏拦。"""
+    """暂停 Key 接口和会话推理，保留管理台的登录、目录和配置。"""
     settings = services.settings
     if not getattr(settings, "gateway_paused", False):
         return
     reason = str(getattr(settings, "gateway_pause_reason", "") or "")
-    logger.warning("网关暂停中（kill switch），拒绝 /v1 请求：%s",
+    logger.warning("网关暂停中（kill switch），拒绝请求：%s",
                    reason or "(未填原因)")
     raise ServicePaused(reason)
 
@@ -404,15 +405,17 @@ async def read_json_body(request: Request) -> Any:
         return value
 
     try:
-        return json.loads(await request.body(), parse_constant=_reject_constant,
-                          parse_float=_reject_non_finite)
+        raw = await request.body()
+        # Keep the byte encodings accepted by json.loads(bytes), but bound the
+        # container depth before the native parser can consume thread stack.
+        text = raw.decode(json.detect_encoding(raw), "surrogatepass")
+        check_json_depth(text, max_depth=64)
+        return json.loads(text, parse_constant=_reject_constant, parse_float=_reject_non_finite)
     except (json.JSONDecodeError, UnicodeDecodeError) as error:
         raise InvalidRequest("request body is not valid JSON") from error
+    except (JsonNestingTooDeep, RecursionError) as error:
+        raise InvalidRequest("JSON nesting is too deep") from error
     except ValueError as error:
         # >4300 位的整数字面量：CPython 的 int 转换上限抛普通 ValueError
         # （不是 JSONDecodeError），不拦就冒泡成 500。
         raise InvalidRequest("JSON number is too large") from error
-    except RecursionError as error:
-        # 极深嵌套（如 10 万层数组）在解析器里爆栈。这是客户端输入问题，
-        # 不是服务端故障，必须归 400 而不是 500。
-        raise InvalidRequest("JSON nesting is too deep") from error

@@ -130,15 +130,16 @@ async def server():
         await listener.wait_closed()
 
 
-def client():
+def client(*, pool_timeout=2):
     # 容量1是正式池容量100被100条GET占满的最小等价复现，使用真实HTTPTransport。
     return httpx.AsyncClient(limits=httpx.Limits(max_connections=1, max_keepalive_connections=1),
-                             timeout=httpx.Timeout(connect=1, read=None, write=1, pool=.05),
+                             timeout=httpx.Timeout(connect=2, read=None, write=2,
+                                                   pool=pool_timeout),
                              trust_env=False)
 
 
 async def test_shared_pool_is_starved_by_one_long_notification_connection(server):
-    async with client() as shared:
+    async with client(pool_timeout=.05) as shared:
         async with AcpConnection(shared, server.url, "synthetic", timeout=1) as connection:
             with pytest.raises(httpx.PoolTimeout):
                 await connection.call("initialize", {})
@@ -196,7 +197,9 @@ async def test_rpc_error_closes_get_and_next_connection_recovers_without_replayi
 async def test_prompt_sse_at_rpc_capacity_needs_independent_permission_ack_pool(server,
                                                                              separate_control):
     server.stream_prompt = True
-    async with client() as notifications, client() as rpc, client() as control:
+    async with (client() as notifications,
+                client(pool_timeout=2 if separate_control else .05) as rpc,
+                client() as control):
         async with AcpConnection(notifications, server.url, "synthetic", timeout=1,
             post_client=rpc, control_client=control if separate_control else None) as connection:
             if not separate_control:
@@ -214,20 +217,33 @@ async def test_prompt_sse_at_rpc_capacity_needs_independent_permission_ack_pool(
     assert server.requests.count("permission_ack") == int(separate_control)
 
 
-async def test_control_cancel_and_delete_are_not_starved_by_active_get_and_prompt_sse(server):
+async def test_control_cancel_and_delete_are_not_starved_by_active_get_and_prompt_sse(
+    server, monkeypatch,
+):
     server.stream_prompt = True
     server.resume_prompt.clear()
     async with client() as notifications, client() as rpc, client() as control:
-        async with AcpConnection(notifications, server.url, "synthetic", timeout=2,
+        async with AcpConnection(notifications, server.url, "synthetic", timeout=10,
                                  post_client=rpc, control_client=control) as connection:
+            ack_released = asyncio.Event()
+            reject_request = connection._reject_request
+
+            async def reject_and_signal(frame):
+                await reject_request(frame)
+                ack_released.set()
+
+            monkeypatch.setattr(connection, "_reject_request", reject_and_signal)
+
             async def collect():
                 return [frame async for frame in connection.rpc_frames(
                     "session/prompt", {"sessionId": "s"})]
 
             pending = asyncio.create_task(collect())
             try:
-                await asyncio.wait_for(server.callback_ack.wait(), 1)
-                assert server.prompt_stream_open
+                # The server observes the ACK before the client returns its pool slot.
+                # Keep GET and prompt SSE open, but don't race another control request.
+                await asyncio.wait_for(ack_released.wait(), 5)
+                assert server.callback_ack.is_set() and server.prompt_stream_open
                 await connection.notify("session/cancel", {"sessionId": "s"})
                 response = await connection.control_client.delete(server.url)
                 assert response.status_code == 204 and server.prompt_stream_open

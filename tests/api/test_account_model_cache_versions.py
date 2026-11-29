@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import time
+from functools import partial
+from types import SimpleNamespace
 
 import pytest
 
+from src.api import account_models
 from src.api.account_models import MAX_ACCOUNT_MODEL_CACHES, account_model_tables
 from src.provider.base import Model
 from src.provider.miora.client import MioraHTTPError
@@ -220,3 +223,73 @@ def test_parallel_miora_catalog_is_bounded_and_skips_stalled_account(miora_app, 
     assert active == 0 and peak == 2
     assert client.portal.call(account_model_tables, services, tuple(ids)) == tables
     assert len(attempted) == 3
+
+
+@pytest.mark.parametrize("warm", [False, True], ids=["cold", "stale"])
+def test_miora_catalog_timeout_retries_early_without_expanding_permissions(
+    miora_app, monkeypatch, warm,
+):
+    app, client, network = miora_app
+    services = app.state.services
+    cid, = add_accounts(services, 1)
+    now = 1_000.0
+    monkeypatch.setattr(account_models, "time", SimpleNamespace(
+        monotonic=lambda: now, time=time.time,
+    ))
+    old = Model(id="old")
+    blocked = Model(id="locked", account_available=False)
+    refreshed = Model(id="refreshed")
+    attempts = []
+
+    async def catalog(_credential):
+        attempts.append(outcome)
+        if outcome == "timeout":
+            raise TimeoutError
+        return [old, blocked] if outcome == "initial" else [refreshed]
+
+    network.fetch_models = catalog
+    fetch = partial(client.portal.call, account_model_tables, services, (cid,))
+    if warm:
+        outcome = "initial"
+        assert fetch() == {cid: {"old": old}}
+        now += account_models.ACCOUNT_MODEL_TTL_SECONDS
+    outcome = "timeout"
+    expected = {cid: {"old": old} if warm else {}}
+    assert fetch() == expected
+    previous_version = services.credential_model_versions[cid]
+    outcome = "recovered"
+    now += 14
+    assert fetch() == expected
+    assert attempts == (["initial"] if warm else []) + ["timeout"]
+    now += 1
+    assert fetch() == {cid: {"refreshed": refreshed}}
+    assert attempts[-1] == "recovered"
+    assert services.credential_model_versions[cid] == previous_version
+
+
+
+def test_other_channel_catalog_timeout_keeps_original_cache_interval(miora_app, monkeypatch):
+    app, client, _network = miora_app
+    services = app.state.services
+    cid = services.credentials.add(provider="trae", credential_data={"accessToken": "fixture"})
+    now = 1_000.0
+    monkeypatch.setattr(account_models, "time", SimpleNamespace(
+        monotonic=lambda: now, time=time.time,
+    ))
+    attempts = 0
+    refreshed = Model(id="refreshed")
+
+    async def catalog(_credential):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise TimeoutError
+        return [refreshed]
+
+    monkeypatch.setitem(services.registry, "trae", SimpleNamespace(list_models=catalog))
+    fetch = partial(client.portal.call, account_model_tables, services, (cid,))
+    assert fetch() == {cid: {}}
+    now += account_models.MIORA_CATALOG_TIMEOUT_RETRY_SECONDS
+    assert fetch() == {cid: {}} and attempts == 1
+    now = 1_000.0 + account_models.ACCOUNT_MODEL_TTL_SECONDS
+    assert fetch() == {cid: {"refreshed": refreshed}} and attempts == 2

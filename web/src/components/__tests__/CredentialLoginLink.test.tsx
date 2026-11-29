@@ -1,4 +1,4 @@
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api, ApiError } from "../../api/client";
@@ -166,11 +166,16 @@ describe("CredentialLoginLink", () => {
   });
 
   it("复制失败只显示局部错误", async () => {
-    vi.mocked(copyText).mockResolvedValue(false);
-    const { props, user, prefix } = setup();
-    await user.click(screen.getByTestId(`${prefix}-summary`));
-    await user.click(screen.getByTestId(`${prefix}-refresh`));
-    await user.click(screen.getByTestId(`${prefix}-copy`));
+    let finishCopy!: (success: boolean) => void;
+    vi.mocked(copyText).mockImplementationOnce(() => new Promise(resolve => { finishCopy = resolve; }));
+    const { props, prefix } = setup();
+    fireEvent.click(screen.getByTestId(`${prefix}-summary`));
+    await act(async () => { fireEvent.click(screen.getByTestId(`${prefix}-refresh`)); });
+    const button = screen.getByTestId(`${prefix}-copy`);
+    expect(button).toBeEnabled();
+    fireEvent.click(button);
+    expect(copyText).toHaveBeenCalledWith("https://login.example/?state=first");
+    await act(async () => { finishCopy(false); });
     expect(screen.getByTestId(`${prefix}-hint`)).toHaveTextContent("手动选择链接复制");
     expect(props.onNotice).not.toHaveBeenCalled();
   });

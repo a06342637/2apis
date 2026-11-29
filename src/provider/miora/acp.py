@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import AsyncIterator
-from contextlib import suppress
+from contextlib import aclosing, suppress
 from dataclasses import dataclass
 from typing import Any
 
@@ -26,6 +27,9 @@ from ..base import (
     retry_hints,
 )
 from .events import SUCCESS_STOP_REASONS, classify_status, parse_update
+
+logger = logging.getLogger(__name__)
+_FAILED_STOP_REASONS = ("error", "failed", "cancelled", "canceled", "refusal")
 
 # Prompt 与控制 RPC 用不同预算：有真实模型输出时可持续 20 分钟，
 # 但空闲、噪声心跳及异常上游不能无限占用同一个账号。
@@ -242,13 +246,22 @@ class AcpConnection:
                     if "method" in frame and "id" in frame:
                         async with asyncio.timeout_at(deadline):
                             await self._reject_request(frame)
-                        continue
-                    if frame.get("id") == request_id:
+                    elif frame.get("id") == request_id:
                         result = frame
+                        if "error" in frame:
+                            fault = frame["error"]
+                            code = fault.get("code") if isinstance(fault, dict) else None
+                            # Upstream error strings/data may contain request content or secrets.
+                            safe_code = (
+                                code if type(code) is int and -(2**31) <= code < 2**31 else None
+                            )
+                            logger.warning("Miora ACP RPC failed: method=%s code=%s",
+                                           method, safe_code)
                         if not is_prompt or "error" in frame:
                             yield frame
                             return
-                    else:
+                    elif "id" not in frame:
+                        # 迟到的上一轮 RPC 响应不是当前轮的内容或终态。
                         if is_prompt and self._prompt_progress(frame, session_id):
                             idle_deadline = now() + self.timeout
                         if frame.get("method") == "session/endTurn":
@@ -260,6 +273,8 @@ class AcpConnection:
                                 if reason is not None and reason not in SUCCESS_STOP_REASONS:
                                     # GET 明确宣告失败时立即结束；不能等待或借用
                                     # POST 的成功 result 将本轮部分回答收成成功。
+                                    label = reason if reason in _FAILED_STOP_REASONS else "unknown"
+                                    logger.warning("Miora ACP turn failed: stop_reason=%s", label)
                                     raise UpstreamProtocolViolation("Miora ACP 对话未成功结束")
                         yield frame
                 # GET endTurn 是内容已全部送达的栅栏；POST result 先到也不丢尾帧。
@@ -271,11 +286,14 @@ class AcpConnection:
                     # 先消费已有队列，确保不吞掉已抵达的 RPC error。
                     reason = end_params.get("stopReason")
                     if reason is None:
+                        logger.warning("Miora ACP turn failed: stop_reason=missing")
                         raise UpstreamProtocolViolation("Miora ACP 对话未成功结束")
                     yield {"jsonrpc": "2.0", "id": request_id,
                            "result": {"stopReason": reason}}
                     return
         except TimeoutError as error:
+            logger.warning("Miora ACP RPC timed out: method=%s elapsed=%.1fs",
+                           method, now() - started)
             raise UpstreamProtocolViolation("Miora ACP 请求超时") from error
         finally:
             self._active_method = ""
@@ -285,12 +303,13 @@ class AcpConnection:
 
     async def call(self, method: str, params: dict) -> dict:
         result: dict | None = None
-        async for frame in self.rpc_frames(method, params):
-            if "error" in frame:
-                raise UpstreamProtocolViolation("Miora ACP 控制请求失败")
-            value = frame.get("result")
-            if isinstance(value, dict):
-                result = value
+        async with aclosing(self.rpc_frames(method, params)) as frames:
+            async for frame in frames:
+                if "error" in frame:
+                    raise UpstreamProtocolViolation("Miora ACP 控制请求失败")
+                value = frame.get("result")
+                if isinstance(value, dict):
+                    result = value
         if result is not None:
             return result
         # rpc_frames 只会返回包含 result/error 的终态；按协议约束不可达。

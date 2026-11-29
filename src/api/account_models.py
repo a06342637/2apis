@@ -24,7 +24,9 @@ from .model_merge import _build_aliases, _merge_provider, _model_label, _sort_ke
 logger = logging.getLogger(__name__)
 ACCOUNT_MODEL_TTL_SECONDS = 300
 MAX_ACCOUNT_MODEL_CACHES = 128
-MIORA_ACCOUNT_CATALOG_SECONDS = 8.0
+# A cold session/load can exceed 8s. Keep it bounded beneath the HTTP deadline.
+MIORA_ACCOUNT_CATALOG_SECONDS = 20.0
+MIORA_CATALOG_TIMEOUT_RETRY_SECONDS = 15.0
 
 
 def _forget(services: Services, account_id: str) -> None:
@@ -111,6 +113,10 @@ async def account_model_tables(
                 logger.warning("绑定账号目录拉取失败 %s: %s", account_id, type(error).__name__)
                 table = previous[1] if previous is not None and same else {}
                 display = previous_display if previous is not None and same else {}
+                if candidate.provider == "miora" and isinstance(error, TimeoutError):
+                    # Do not mark a timed-out refresh (including stale fallback) fresh for 5 min.
+                    now = (time.monotonic() + MIORA_CATALOG_TIMEOUT_RETRY_SECONDS
+                           - ACCOUNT_MODEL_TTL_SECONDS)
             _remember(services, account_id, (now, table), version, display)
             return display if include_unavailable else table
 

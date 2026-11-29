@@ -246,3 +246,39 @@ def test_fallback_allowed_without_catalog(repo):
     executor = _executor({}, credentials, {})
     assert executor._fallback_allowed(ModelTarget(model="anything", providers=("trae",)))
     db.close()
+
+
+@pytest.mark.parametrize("policy", [("glm-5.2", ""), ("", "glm-5.2")])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_unbound_request_keeps_its_model_policy_during_fallback(repo, policy, stream):
+    credentials, _ = repo
+    _add(credentials, "codebuddy", "cb")
+    _add(credentials, "trae", "tr")
+    cb = ScriptedProvider("codebuddy", [INVALID])
+    tr = ScriptedProvider("trae", [GOOD])
+    executor = _executor({"codebuddy": cb, "trae": tr}, credentials,
+                         {"chat": ("glm-5.2", "glm-4.6")},
+                         _aliases("glm-5.2", "glm-4.6"))
+    if stream:
+        frames = [frame async for frame in executor.stream_guarded(
+            _request("glm-5.2"), credential_model_policy=policy)]
+        assert b'"error"' in b"".join(frames)
+    else:
+        with pytest.raises(InvalidRequest):
+            await executor.complete(_request("glm-5.2"), credential_model_policy=policy)
+    assert cb.calls == 1 and tr.calls == 0
+
+
+async def test_fallback_group_alias_requires_authorized_members(repo):
+    credentials, _ = repo
+    _add(credentials, "trae", "tr")
+    tr = ScriptedProvider("trae", [GOOD])
+    executor = _executor({"trae": tr}, credentials,
+                         {"fast": ("glm-4.6@trae",)}, {"trae": {"glm-4.6": "glm-4.6"}})
+    with pytest.raises(InvalidRequest, match="no fallback model is allowed"):
+        executor.preflight(_request("fast"), credential_model_policy=("fast", "fast,glm-*"))
+    assert tr.calls == 0
+    completion = await executor.complete(
+        _request("fast"), credential_model_policy=("fast,glm-4.6@trae", "fast,glm-*"))
+    assert completion["choices"][0]["message"]["content"] == "ok"
+    assert tr.models_seen == ["glm-4.6"]

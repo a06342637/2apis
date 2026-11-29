@@ -26,7 +26,7 @@ from ..provider.base import aclose_stream
 from ..runtime_settings import RuntimeSettings
 from .account_models import account_model_tables
 from .chat_media_gate import chat_account_tables, ensure_chat_endpoint, force_image_request
-from .deps import ApiKeyPrincipal, get_services, read_json_body
+from .deps import ApiKeyPrincipal, Services, _ensure_not_paused, get_services, read_json_body
 from .miora_preflight import miora_account_scope, preflight_miora
 from .streaming import respond_with_keepalive, respond_with_stream_start, with_keepalive
 
@@ -120,13 +120,33 @@ async def dispatch_compat(
     body = await read_json_body(request)
     if on_body is not None:
         on_body(body)
-    chat_request = parse(body)
-    chat_request, binding = force_image_request(get_services(request), chat_request, principal)
-    ensure_model_allowed(chat_request, principal, settings)
-    execution_scope: dict[str, Any] = {}
+    return await dispatch_chat(
+        get_services(request), executor, settings, request, principal, parse(body),
+        translator_for=translator_for, convert=convert,
+    )
+
+
+async def dispatch_chat(
+        services: Services, executor: Executor, settings: Settings | RuntimeSettings,
+        request: Request, principal: ApiKeyPrincipal, chat_request: ChatRequest, *,
+        admit_user_only: bool = False,
+        translator_for: Callable[[str], StreamSink | None] | None = None,
+        convert: Callable[[dict[str, Any]], Any] | None = None,
+) -> JSONResponse | StreamingResponse:
+    """External and session requests share model, pause and streaming policy."""
+    _ensure_not_paused(services)
+    chat_request, binding = force_image_request(services, chat_request, principal)
+    if admit_user_only:
+        ensure_model_allowed_for(chat_request, principal.user_allowed_models, settings,
+                                 subject="this user")
+    else:
+        ensure_model_allowed(chat_request, principal, settings)
+    execution_scope: dict[str, Any] = {
+        "credential_model_policy": (principal.allowed_models, principal.user_allowed_models),
+    }
     tables = None
-    miora_ids = miora_account_scope(get_services(request), chat_request, binding)
-    await preflight_miora(get_services(request), chat_request, principal,
+    miora_ids = miora_account_scope(services, chat_request, binding)
+    await preflight_miora(services, chat_request, principal,
                           provider_binding=binding or ("miora" if miora_ids else None),
                           validate_only=True)
     account_ids = principal.credential_ids or miora_ids
@@ -134,57 +154,49 @@ async def dispatch_compat(
         if miora_ids:
             try:
                 async with asyncio.timeout(MIORA_CATALOG_PREFLIGHT_SECONDS):
-                    tables = await account_model_tables(get_services(request), account_ids, binding)
+                    tables = await account_model_tables(services, account_ids, binding)
             except TimeoutError as error:
                 # 尚未推理或占用 Key 配额；不能回退到全池目录放宽账号权限。
                 raise NoHealthyCredential(
                     "Miora account model catalog timed out", retry_after=5,
                 ) from error
         else:
-            tables = await account_model_tables(get_services(request), account_ids, binding)
-        execution_scope = {"credential_ids": account_ids,
-                           "credential_models": tables,
-                           "credential_model_policy": (
-                               principal.allowed_models, principal.user_allowed_models)}
-    ensure_chat_endpoint(get_services(request), chat_request, principal, tables)
+            tables = await account_model_tables(services, account_ids, binding)
+        execution_scope["credential_ids"] = account_ids
+    ensure_chat_endpoint(services, chat_request, principal, tables)
     if tables is not None:
         execution_scope["credential_models"] = chat_account_tables(tables)
-    await preflight_miora(get_services(request), chat_request, principal,
+    await preflight_miora(services, chat_request, principal,
                           account_tables=tables, provider_binding=binding)
     # 配额准入：读体 + 白名单之后、executor 之前。放在这里而不是鉴权依赖里，
     # 是因为 TPM 需要预估 token（要解析后的请求体）；放在 executor 里则会让
     # 三个出口各写一遍。超限返回 429，**不消耗**任何上游调用。
     try:
-        lease = _admit_quota(request, principal, chat_request)
+        lease = (services.user_quota.admit(
+            principal.username, principal.user_quota,
+            tokens=estimated_tokens(chat_request), subject="user",
+        ) if admit_user_only else _admit_quota(request, principal, chat_request))
     except QuotaExceeded as error:
         return quota_exceeded_response(error)
     if chat_request.stream:
-        # 前置校验：在 200 响应头发出前拒绝不可能成功的请求（否则只能断流）
+        # 响应拥有者尚未接管租约；前置校验、翻译器构造失败或取消都必须归还。
         try:
             target = executor.preflight(chat_request, binding,
                                         username=principal.username, **execution_scope)
-        except Exception:
-            lease.release()          # 400 不该占着并发名额
+            translator = translator_for(target.model) if translator_for else None
+            # Anthropic 用具名 ping；chat / Responses 使用 SSE 注释心跳。
+            keepalive_frame = translator.keepalive() if translator is not None else SSE_COMMENT
+            terminal: dict[str, str] = {}
+            frames = with_keepalive(
+                executor.stream_guarded(
+                    chat_request, username=principal.username, translator=translator,
+                    provider_binding=binding, **execution_scope,
+                    on_terminal=lambda code, message: terminal.update(code=code, message=message),
+                ), keepalive_frame=keepalive_frame,
+            )
+        except BaseException:
+            lease.release()
             raise
-        translator = translator_for(target.model) if translator_for else None
-        # 心跳帧随出口协议走：Anthropic 要 `event: ping` 具名事件（只解析
-        # `event:` 行的客户端会忽略注释帧），chat / Responses 保持注释帧
-        # （Responses 无 ping 事件，未知事件类型会让严格解析器报错）。
-        keepalive_frame = (translator.keepalive() if translator is not None
-                           else SSE_COMMENT)
-        # 首帧探测：整条链未出帧就用尽时，`on_terminal` 记下错误码；
-        # 出口据此在发 200 头之前把请求级错误改判 400（见 streaming.py）。
-        terminal: dict[str, str] = {}
-        frames = with_keepalive(executor.stream_guarded(chat_request,
-                                                        username=principal.username,
-                                                        translator=translator,
-                                                        provider_binding=binding,
-                                                        **execution_scope,
-                                                        on_terminal=(
-                                                            lambda code, message:
-                                                            terminal.update(code=code,
-                                                                            message=message))),
-                                keepalive_frame=keepalive_frame)
         return await respond_with_stream_start(
             _release_when_done(frames, lease), terminal,
             media_type="text/event-stream", release=lease.release)
