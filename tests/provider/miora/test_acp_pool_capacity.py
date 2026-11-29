@@ -9,6 +9,7 @@ from contextlib import suppress
 import httpx
 import pytest
 
+from src.provider.base import UpstreamIncompleteResponse
 from src.provider.miora.acp import AcpConnection, AcpHTTPError
 from tests.provider.miora.test_acp import packet
 
@@ -203,7 +204,8 @@ async def test_prompt_sse_at_rpc_capacity_needs_independent_permission_ack_pool(
         async with AcpConnection(notifications, server.url, "synthetic", timeout=1,
             post_client=rpc, control_client=control if separate_control else None) as connection:
             if not separate_control:
-                with pytest.raises(httpx.PoolTimeout):
+                # A saturated denial pool must not turn into a retriable transport error.
+                with pytest.raises(UpstreamIncompleteResponse, match="cloud-tool denial"):
                     _ = [frame async for frame in connection.rpc_frames(
                         "session/prompt", {"sessionId": "s"})]
                 assert not server.callback_ack.is_set()
