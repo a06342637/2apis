@@ -1,0 +1,124 @@
+export type ReleaseNote = {
+  version: string;
+  title: string;
+  categories: readonly string[];
+  changes: readonly string[];
+};
+
+// Add one entry for every 2apis release. Grouping and ordering are derived from the version.
+export const RELEASE_NOTES: readonly ReleaseNote[] = [
+  {
+    version: "0.1.15", title: "管理台版本历史", categories: ["管理台"],
+    changes: ["「更新系统」下方新增版本历史，按版本系列分组，可展开查看每次发布的简介和原始发布说明。"],
+  },
+  {
+    version: "0.1.14", title: "一键更新不再重复构建官方镜像", categories: ["系统更新", "部署"],
+    changes: [
+      "更新助手优先拉取与目标提交匹配的官方 AMD64 / ARM64 镜像，避免主机编译触发 Docker Buildx 退出码 102。",
+      "保留备份、健康检查和自动回滚；镜像不可用或校验失败时才走原来的受限构建。",
+    ],
+  },
+  {
+    version: "0.1.13", title: "Miora 目录超时与网关稳定性", categories: ["Miora", "网关"],
+    changes: [
+      "Miora 单账号目录加载时限由 8 秒提高到 20 秒，超时后 15 秒可重试；旧缓存仅可在同账号、同权限版本下复用。",
+      "处理迟到的 ACP 响应并改善超时诊断；不自动重发已提交的推理，未宣称修复上游偶发推理超时。",
+      "Playground 与兼容 API 统一暂停、媒体端点校验和响应保活；失败或取消时释放并发名额，回退模型仍遵守白名单。",
+      "限制请求与旧库凭证的 JSON 嵌套深度，避免异常数据中断处理。",
+    ],
+  },
+  {
+    version: "0.1.12", title: "Miora 工具模型清理与媒体标记", categories: ["Miora", "模型"],
+    changes: [
+      "下架未通过文件工具测试的 Miora gpt-6-sol，不影响其他渠道的同名模型。",
+      "保留图片、视频模型，在账号模型弹窗和模型目录标记为「媒体专用」。",
+    ],
+  },
+  {
+    version: "0.1.11", title: "远端备份与凭证维护", categories: ["备份", "凭证", "Miora"],
+    changes: [
+      "新增阿里云 OSS / SFTP 数据库备份，支持计划、手动备份、保留份数，以及下载和暂存恢复。",
+      "批量导入跳过已有账号并显示原因；删除、探测和签到结束后不再等列表刷新才能操作。",
+      "Miora 确认为零积分时先暂停，48 小时后成功复查仍为零才删除；积分恢复则自动启用。",
+    ],
+  },
+  {
+    version: "0.1.10", title: "换用 Miora 官方头像", categories: ["Miora", "界面"],
+    changes: ["凭证列表、统计等入口统一显示本地打包的 Miora 官方头像，不依赖外部 CDN。"],
+  },
+  {
+    version: "0.1.9", title: "导入元数据、分组与请求归属", categories: ["凭证", "分组", "统计"],
+    changes: [
+      "单条导入保留原标签和备注，手工填写的昵称优先；批量导入可为账号选择或新建分组。",
+      "分组编辑显示已有分组；请求历史、实时明细和 CSV 新增「分组」列，记录调用当时的归属。",
+    ],
+  },
+  {
+    version: "0.1.8", title: "ARM64 镜像与项目入口", categories: ["部署", "界面"],
+    changes: [
+      "正式镜像同时支持 Linux AMD64 与 ARM64，可用于 ARM VPS。",
+      "管理台右上角仓库入口指向本项目 a06342637/2apis。",
+    ],
+  },
+  {
+    version: "0.1.7", title: "更新活动日志与国际版登录", categories: ["系统更新", "登录"],
+    changes: [
+      "一键更新分阶段记录活动，显示耗时和等待报告；刷新页面可以继续查看。",
+      "CodeBuddy 国际版获取登录链接支持连接入口切换、计时、取消及超时重试。",
+    ],
+  },
+  {
+    version: "0.1.6", title: "Miora 并发和流式修复、凭证管理增强", categories: ["Miora", "凭证"],
+    changes: [
+      "改善多账号并发调度、流式超时和取消清理；通知、推理和控制分用连接池，避免满载时互相阻塞。",
+      "凭证支持下载 JSON 或复制到剪贴板；新增批量删除、二次确认与逐项失败提示。",
+      "完善多行邮箱 Cookie 导入、会员剩余时间与积分包到期展示。",
+    ],
+  },
+  {
+    version: "0.1.5", title: "批量导出选中凭证", categories: ["凭证"],
+    changes: ["可按账号、分组或渠道勾选，去重后导出一个可重新导入的 JSON；沿用原权限和审计规则。"],
+  },
+  {
+    version: "0.1.4", title: "Miora 会员权限与账号列表改进", categories: ["Miora", "凭证", "界面"],
+    changes: [
+      "账号显示会员状态，模型按账号实际权限调度，并标注套餐要求和不可用原因。",
+      "Miora 可批量粘贴 JSON、Cookie 或 token，并使用邮箱作为昵称；凭证页支持折叠账号组。",
+      "改善 Key 列表及短屏弹窗，并修复限额和模型策略保存问题。",
+    ],
+  },
+  {
+    version: "0.1.3", title: "凭证、设置及统计异常修复", categories: ["凭证", "统计", "系统更新"],
+    changes: [
+      "修复 CodeArts / OfficeAce 异常到期时间引发的导入错误，并防止上游提示缩短已有冷却。",
+      "修复设置保存、无效统计时间触发全量查询，以及更新助手的非 ASCII 密钥兼容。",
+    ],
+  },
+  {
+    version: "0.1.2", title: "Miora 认证与并发修复", categories: ["Miora", "凭证"],
+    changes: [
+      "刷新票据时验证账号身份，拒绝不同账号或无法识别的新票据；修复异常元数据导致的导入失败。",
+      "改善媒体任务和文本模型的并发锁处理；支持识别 Miora accessToken JSON 和 Bearer JWT。",
+    ],
+  },
+  {
+    version: "0.1.1", title: "Miora 与系统稳定性修复", categories: ["Miora", "网关", "系统更新"],
+    changes: [
+      "排队后重读 token 并复核暂停状态，修复暂停/无效请求的统计分类，以及自动登录与刷新并发覆盖。",
+      "改善媒体任务取消和防重复提交、固定图片尺寸、Key 到期校验与页面迟到响应处理。",
+      "更新助手重启时保留 socket 目录，避免应用容器失联。",
+    ],
+  },
+];
+
+export function groupReleaseNotes(notes: readonly ReleaseNote[]) {
+  const ordered = [...notes].sort((a, b) => b.version.localeCompare(a.version, "en", { numeric: true }));
+  const groups = new Map<string, ReleaseNote[]>();
+  for (const note of ordered) {
+    const series = note.version.split(".").slice(0, 2).join(".");
+    const releases = groups.get(series);
+    if (releases) releases.push(note);
+    else groups.set(series, [note]);
+  }
+  return [...groups].map(([series, releases]) => ({ series, releases }));
+}
