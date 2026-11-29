@@ -112,6 +112,38 @@ def test_stale_observation_edit_inflight_and_deadline_skip_without_probing(batch
     assert repo.zero_snapshot(cid) is not None
 
 
+def test_zero_recheck_times_out_while_queued_without_probing_or_deleting(batch_app, monkeypatch):
+    from tests.helpers.startup import wait_for_startup
+
+    app, client = batch_app
+    wait_for_startup(app, client)
+    repo = app.state.credentials
+    queue = app.state.services.maintenance
+    cid = _add(app)
+    repo.save_quota(cid, observed())
+    monkeypatch.setattr(admin_credentials, "ZERO_RECHECK_BUDGET_SECONDS", 0.2)
+    ready, release = asyncio.Event(), asyncio.Event()
+
+    async def occupy():
+        async with queue.slot("codebuddy", cid, "refresh"):
+            ready.set()
+            await release.wait()
+
+    occupying = client.portal.start_task_soon(occupy)
+    try:
+        client.portal.call(ready.wait)
+        response = client.post("/api/credentials/batch", json=payload(repo, [cid]))
+        assert response.is_success
+        row = response.json()["results"][0]
+        assert row["skipped"] and "时间已到" in row["error"]
+        assert queue.snapshot()["waiting"] == 0 and queue.snapshot()["cancelled"] == 1
+        assert app.state.executor._deps.providers["codebuddy"].probed == []
+        assert repo.zero_snapshot(cid) is not None
+    finally:
+        client.portal.call(release.set)
+        occupying.result(timeout=5)
+
+
 def test_schema_upgrade_does_not_promote_legacy_zero(repo):
     credentials, db = repo
     cid = credentials.add(provider="miora", credential_data={"uid": "synthetic"})

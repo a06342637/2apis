@@ -75,6 +75,10 @@ services:
       # 选中必回 1005，故拉取时按它过滤；留空 = 不过滤。
       TRAE_ACCOUNT_IDENTITIES: ${TRAE_ACCOUNT_IDENTITIES:-0}
       QUOTA_PROBE_MINUTES: ${QUOTA_PROBE_MINUTES:-60}
+      # 账号维护的全局并发、同渠道并发与等待容量（聊天请求独立限流）。
+      MAINTENANCE_CONCURRENCY: ${MAINTENANCE_CONCURRENCY:-2}
+      MAINTENANCE_PER_CHANNEL: ${MAINTENANCE_PER_CHANNEL:-1}
+      MAINTENANCE_BACKLOG: ${MAINTENANCE_BACKLOG:-1024}
       # token 预刷新轮询周期（分钟）：短寿命渠道（CodeArts STS 2h）的预刷新
       # 窗口会被封顶，窗口必须窄于该周期才不会整轮漏过、拖到到期才刷
       REFRESH_INTERVAL_MINUTES: ${REFRESH_INTERVAL_MINUTES:-30}

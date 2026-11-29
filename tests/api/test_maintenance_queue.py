@@ -106,9 +106,48 @@ def test_instant_probe_backlog_has_one_worker_and_defers_overflow(batch_app, mon
     assert completed == [str(n) for n in range(16) if n != 2]
 
 
+def test_instant_probe_defers_when_shared_queue_is_full(batch_app, monkeypatch):
+    app, client = batch_app
+    wait_for_startup(app, client)
+    service = app.state.services
+    queue = service.maintenance
+    cid = _add(app)
+    provider = service.registry["codebuddy"]
+    assert client.put("/api/settings", json={"values": {"maintenance_backlog": 16}}).is_success
+
+    async def exercise():
+        async def waiting_job(index):
+            async with queue.slot("codebuddy", f"queued-{index}", "checkin"):
+                pass
+
+        async with queue.slot("codebuddy", "first", "refresh"):
+            jobs = [asyncio.create_task(waiting_job(i)) for i in range(queue.capacity)]
+            try:
+                await asyncio.sleep(0)
+                assert queue.snapshot()["waiting"] == 16
+                service.schedule_probe(cid)
+                await asyncio.wait_for(app.state.pending_probes[0], timeout=5)
+                assert queue.snapshot()["rejected"] == 1
+                assert cid not in service.pending_quota_probes
+            finally:
+                for job in jobs:
+                    job.cancel()
+                await asyncio.gather(*jobs, return_exceptions=True)
+
+    def unexpected_failure(_cid):
+        pytest.fail("maintenance overload must not mark the credential probe as failed")
+
+    monkeypatch.setattr(service.credentials, "mark_probe_failed", unexpected_failure)
+    client.portal.call(exercise)
+    assert provider.probed == []
+    row = service.credentials.candidates()[0]
+    assert row.health is None and not row.disabled and row.err_count == 0
+
+
 @pytest.mark.parametrize(("action", "stop", "reason"), [
     ("probe", "deadline", "本批维护等待超时，未执行"),
     ("checkin", "disconnect", "客户端已断开，未执行"),
+    ("probe", "before_admission", "客户端已断开，未执行"),
 ])
 def test_batch_stops_waiters_and_later_waves_without_cancelling_active(
         batch_app, monkeypatch, action, stop, reason):
@@ -162,9 +201,26 @@ def test_batch_stops_waiters_and_later_waves_without_cancelling_active(
         async def send(message):
             messages.append(message)
 
+        if stop == "before_admission":
+            # Make the already-observed disconnect immediately available to the
+            # watcher, before the first wave's scheduled child tasks are polled.
+            async def already_disconnected():
+                return {"type": "http.disconnect"}
+
+            monkeypatch.setattr(admin_credentials.Request, "receive",
+                                property(lambda _request: already_disconnected))
         task = asyncio.create_task(app(scope, receive, send))
         try:
             async with asyncio.timeout(5):
+                if stop == "before_admission":
+                    await task
+                    assert not called and not completed
+                    result = json.loads(b"".join(m["body"] for m in messages[1:]))
+                    assert result["results"] == [
+                        {"id": cid, "ok": False, "error": reason} for cid in ids
+                    ]
+                    assert queue.snapshot()["released"] == 0
+                    return
                 await started.wait()
                 while queue.snapshot()["waiting"] != admin_credentials.BATCH_CONCURRENCY - 1:
                     await asyncio.sleep(0)
