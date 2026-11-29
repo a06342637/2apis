@@ -73,7 +73,7 @@ def test_dedicated_builder_enforces_limits_before_build_and_stops_without_prunin
     assert argv[-1] == ["docker", "buildx", "stop", builder]
     assert calls[-1][1]["timeout"] == 60
     assert not any(call[:2] == ["docker", "build"] or "rm" in call or "prune" in call
-                   for call in argv)
+                   or call[:2] == ["docker", "pull"] for call in argv)
     bootstrap = ["docker", "buildx", "inspect", builder, "--bootstrap"]
     inspect = ["docker", "inspect", "--format", "{{json .HostConfig}}",
                f"buildx_buildkit_{builder}0"]
@@ -149,6 +149,58 @@ def test_failed_build_always_stops_builder_and_retains_primary_failure(
             else str(caught.value) == f"{failure} failed")
     assert calls[-1][0] == ["docker", "buildx", "stop", "apis-update-2apis"]
     assert not any(argv[:2] == ["docker", "build"] for argv, _kwargs in calls)
+
+
+@pytest.mark.parametrize("outcome", ["verified", "pull_failed", "pull_timeout", "inspect_failed",
+                                     "missing", "id", "revision", "source", "extra"])
+def test_official_update_prefers_only_verified_commit_image(host, tmp_path, outcome):
+    stage = tmp_path / "stage"
+    fallback, calls = runner(stage)
+    image_id = f"sha256:{'a' * 64}"
+    github = "https://github.com/a06342637/2apis"
+    image_ref = f"ghcr.io/a06342637/2apis:sha-{SHA}"
+    progress = []
+
+    def run(argv, **kwargs):
+        if argv[:2] == ["docker", "pull"]:
+            calls.append((argv, kwargs))
+            if outcome == "pull_failed":
+                raise RuntimeError("not found")
+            if outcome == "pull_timeout":
+                raise subprocess.TimeoutExpired(argv, 300)
+            return ""
+        if argv[:3] == ["docker", "image", "inspect"]:
+            calls.append((argv, kwargs))
+            if outcome == "inspect_failed":
+                raise RuntimeError("not found")
+            return {
+                "missing": "", "id": f"mutable:tag {SHA} {github}",
+                "revision": f"{image_id} {'d' * 40} {github}",
+                "source": f"{image_id} {SHA} https://github.com/another/2apis",
+                "extra": f"{image_id} {SHA} {github} unexpected",
+            }.get(outcome, f"{image_id} {SHA} {github}")
+        return fallback(argv, **kwargs)
+
+    result = Deployment(host, run=run, progress=lambda pct, msg: progress.append((pct, msg)))
+    image = result.build("A06342637/2apis", SHA, stage)
+    argv = [call[0] for call in calls]
+    assert argv[3][-2:] == ["--force", SHA]
+    assert calls[4] == (["docker", "pull", image_ref], {"timeout": 300})
+    if outcome not in {"pull_failed", "pull_timeout"}:
+        assert argv[5][:4] == ["docker", "image", "inspect", "--format"]
+        assert 'org.opencontainers.image.revision' in argv[5][4]
+        assert 'org.opencontainers.image.source' in argv[5][4]
+        assert argv[5][-1] == image_ref
+    if outcome == "verified":
+        assert image == image_id
+        assert len(argv) == 6
+        assert progress[-1] == (40, "官方镜像的提交已验证，跳过主机构建")
+    else:
+        assert image == f"2apis-update:{SHA}"
+        assert argv[-2][:3] == ["docker", "buildx", "build"]
+        assert argv[-1] == ["docker", "buildx", "stop", "apis-update-2apis"]
+        assert any(pct == 21 for pct, _ in progress)
+    assert not any(":latest" in arg for call in argv for arg in call)
 
 
 def test_successful_build_with_failed_stop_is_not_reported_as_complete(host, tmp_path):

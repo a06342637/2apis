@@ -24,6 +24,8 @@ CODE_ROOTS = ("src", "scripts", "web", "tests", "docs", ".github", "Dockerfile",
               "pyproject.toml", "uv.lock", "README.md", "PROPOSAL.md", "AGENTS.md",
               ".dockerignore", ".gitignore")
 IGNORED = {".venv", "node_modules", "__pycache__", ".pytest_cache", "dist", ".ruff_cache"}
+OFFICIAL_SOURCE = "a06342637/2apis"
+OFFICIAL_IMAGE = f"ghcr.io/{OFFICIAL_SOURCE}"
 BUILDKIT_IMAGE = (
     "moby/buildkit:buildx-stable-1@sha256:"
     "baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c"
@@ -49,7 +51,7 @@ class HostConfig:
     secret_file: Path
     project: str = "2apis"
     service: str = "coding2api"
-    source: str = "a06342637/2apis"
+    source: str = OFFICIAL_SOURCE
     current_version: str = "0.1.2"
     current_commit: str = ""
     health_timeout: int = 180
@@ -194,6 +196,9 @@ def run_command(argv: list[str], *, cwd: Path | None = None, timeout: int = 1800
                                 stderr=subprocess.DEVNULL, check=False)  # nosec B603
         if result.returncode:
             # 不把命令输出发给管理台，Compose/构建输出可能含环境变量和私密配置。
+            if argv[:2] == ["docker", "buildx"] and result.returncode == 102:
+                raise RuntimeError("Docker Buildx 资源耗尽（退出码 102）；"
+                                   "请检查构建器内存、交换空间和磁盘")
             raise RuntimeError(f"{argv[0]} 命令失败（退出码 {result.returncode}）")
         output.seek(0)
         captured = output.read(MAX_COMMAND_STDOUT_BYTES + 1)
@@ -248,6 +253,11 @@ class Deployment:
         # 不跟随仓库里的符号链接；Docker build 的上下文来自固定提交。
         code_manifest(stage)
         readable_code(stage)
+        if source.lower() == OFFICIAL_SOURCE:
+            published_id = self._pull_published_image(commit)
+            if published_id:
+                self.progress(40, "官方镜像的提交已验证，跳过主机构建")
+                return published_id
         image = f"2apis-update:{commit}"
         builder = f"apis-update-{self.config.project}"
         failed = True
@@ -262,6 +272,28 @@ class Deployment:
         finally:
             self._stop_builder(builder, failed=failed)
         return image
+
+    def _pull_published_image(self, commit: str) -> str | None:
+        # Only trust the fixed official package for its own source repo. No :latest or
+        # version-tag fallback: a same-version or concurrent release may be a different commit.
+        ref = f"{OFFICIAL_IMAGE}:sha-{commit}"
+        self.progress(20, "正在拉取与本次提交对应的官方镜像")
+        try:
+            self.run(["docker", "pull", ref], timeout=300)
+            inspect_format = ('{{.Id}} '
+                              '{{index .Config.Labels "org.opencontainers.image.revision"}} '
+                              '{{index .Config.Labels "org.opencontainers.image.source"}}')
+            fields = self.run(["docker", "image", "inspect", "--format", inspect_format, ref],
+                              timeout=60).split()
+        except (RuntimeError, subprocess.TimeoutExpired):
+            self.progress(21, "官方镜像暂不可用，改用受限主机构建")
+            return None
+        if (len(fields) != 3 or not re.fullmatch(r"sha256:[0-9a-f]{64}", fields[0])
+                or fields[1:] != [commit, f"https://github.com/{OFFICIAL_SOURCE}"]):
+            self.progress(21, "官方镜像与目标提交不匹配，改用受限主机构建")
+            return None
+        # Compose uses the inspected local image ID, not the mutable registry tag.
+        return fields[0]
 
     def _stop_builder(self, builder: str, *, failed: bool) -> None:
         try:

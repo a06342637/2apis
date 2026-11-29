@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: '要打的版本号（如 v0.1.13，留空则跳过）'
+        description: '要打的版本号（如 v0.1.14，留空则跳过）'
         required: false
         default: ''
 
@@ -49,7 +49,7 @@ jobs:
           # （"v1.2.3\n恶意命令"）的第一行就能命中、整体放行；bash 正则对
           # 整个字符串做锚定匹配，$ 后面多一个换行也判不合法。
           if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::tag 格式非法: $TAG（应为 vX.Y.Z，例如 v0.1.13）"
+            echo "::error::tag 格式非法: $TAG（应为 vX.Y.Z，例如 v0.1.14）"
             exit 1
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
@@ -74,6 +74,7 @@ jobs:
       # tag 与 pyproject.toml 的 project.version 必须一致，否则镜像 tag 会与
       # /healthz 自报版本自相矛盾（v0.12.0、v0.13.0 就漏 bump 过）。
       - name: 校验 tag 与版本号一致
+        id: source
         if: steps.meta.outputs.tag != 'skip'
         shell: bash
         env:
@@ -89,6 +90,7 @@ jobs:
             exit 1
           fi
           echo "版本一致：$TAG"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       # 发版前必跑后端测试：手动触发的正式发版同样不能跳过，否则坏代码
       # 会绕过 CI 直接进 GHCR。前端由 Dockerfile 的 vite build 兜底，这里不重复。
@@ -97,7 +99,7 @@ jobs:
         run: |
           uv sync --frozen
           uv run ruff check src tests scripts
-          uv run pytest -q --cov=src --cov-report=term --cov-fail-under=100
+          uv run pytest -q -n 3 --dist=loadfile --cov=src --cov-report=term --cov-fail-under=100
 
       - name: Setup QEMU
         if: steps.meta.outputs.tag != 'skip'
@@ -124,10 +126,14 @@ jobs:
           context: .
           push: true
           # 发布到二次开发仓库自己的镜像，不覆盖原作者制品。
-          # 两个 tag：语义版本 + latest（compose 里引用的是 :latest）
+          # SHA tag 供主机更新助手按固定提交拉取；不依赖可变化的 latest 或版本 tag。
           tags: |
             ghcr.io/a06342637/2apis:${{ steps.meta.outputs.tag }}
             ghcr.io/a06342637/2apis:latest
+            ghcr.io/a06342637/2apis:sha-${{ steps.source.outputs.commit }}
+          labels: |
+            org.opencontainers.image.revision=${{ steps.source.outputs.commit }}
+            org.opencontainers.image.source=https://github.com/a06342637/2apis
           # 层缓存：同 commit 反复 push 直接命中，冷启动也能复用远端 cache
           cache-from: type=gha,scope=build
           cache-to: type=gha,scope=build,mode=max
