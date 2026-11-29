@@ -7,7 +7,7 @@ import httpx
 import pytest
 
 from src.engine.executor import _TimedReader
-from src.provider.base import ErrKind, UpstreamProtocolViolation
+from src.provider.base import ErrKind, UpstreamIncompleteResponse, UpstreamProtocolViolation
 from src.provider.miora.acp import AcpConnection, AcpHTTPError, _PromptPostEOF, jsonrpc_frames
 
 URL = "https://unit.sandbox.cloudstudio.club/acp"
@@ -658,6 +658,51 @@ async def test_rejected_callback_is_last_frame_after_successful_post_eof(monkeyp
             "session/prompt", {"sessionId": "s"})]
         assert denied == ["permission"]
         assert frames[-1]["result"] == {"stopReason": "end_turn"}
+
+
+@pytest.mark.parametrize("outcome", ["success", "transport", "unexpected"])
+async def test_prompt_after_multiple_denials_preserves_success_or_classifies_failure(
+        monkeypatch, outcome):
+    async with httpx.AsyncClient() as client:
+        connection = AcpConnection(client, URL, "synthetic", timeout=2)
+        denied = []
+        terminal = {"id": 1, "result": {"stopReason": "end_turn"}}
+        get_end = {"method": "session/endTurn", "params": {"sessionId": "s",
+                                  "stopReason": "end_turn"}}
+        error = (httpx.ReadError("sensitive upstream detail") if outcome == "transport"
+                 else RuntimeError("unexpected local failure"))
+
+        async def post(_request):
+            for index in range(9):
+                await connection._queue.put({"id": f"fixture-{index}",
+                                             "method": "session/request_permission"})
+            if outcome == "success":
+                await connection._queue.put(get_end)
+                await connection._queue.put(terminal)
+            else:
+                await connection._queue.put(error)
+
+        async def reject(frame):
+            denied.append(frame["id"])
+
+        async def collect():
+            return [item async for item in connection.rpc_frames(
+                "session/prompt", {"sessionId": "s"})]
+
+        monkeypatch.setattr(connection, "_post", post)
+        monkeypatch.setattr(connection, "_reject_request", reject)
+        if outcome == "success":
+            assert await collect() == [get_end, terminal]
+        elif outcome == "transport":
+            with pytest.raises(UpstreamIncompleteResponse, match="after denying") as caught:
+                await collect()
+            assert "sensitive" not in caught.value.public_message
+        else:
+            with pytest.raises(RuntimeError, match="unexpected local failure") as caught:
+                await collect()
+            assert caught.value is error
+        assert denied == [f"fixture-{i}" for i in range(9)]
+        assert connection._active_method == "" and connection._queue.empty()
 
 
 async def test_control_rpc_error_synchronously_cancels_its_post_producer(monkeypatch):

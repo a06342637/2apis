@@ -10,7 +10,7 @@ from tests.api.test_miora_cloud_tool_followup import wire_app as wire_app
 from tests.api.test_miora_integration import api_headers, import_account, wait_for_probes
 
 
-@pytest.mark.parametrize("failure", ["http429", "disconnect", "timeout"])
+@pytest.mark.parametrize("failure", ["http429", "disconnect", "timeout", "rpc-json", "rpc-sse"])
 @pytest.mark.parametrize("anthropic,stream,progress", [
     (False, False, False), (True, True, False), (False, True, True), (True, True, True),
 ], ids=["chat-json", "messages-early-sse", "chat-late-sse", "messages-late-sse"])

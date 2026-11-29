@@ -8,6 +8,13 @@ export type ReleaseNote = {
 // Add one entry for every 2apis release. Grouping and ordering are derived from the version.
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: "0.1.19", title: "Miora 云工具拒绝异常收尾", categories: ["Miora", "工具调用"],
+    changes: [
+      "云工具权限被拒绝后，如果上游断流或超时，不换号重发已提交的回合，保留已上报用量。",
+      "拒绝回执的 HTTP 200 正文若含 JSON-RPC 错误，不再当成确认成功。云工具拦截规则不变。",
+    ],
+  },
+  {
     version: "0.1.18", title: "Miora 工具回合重发修复", categories: ["Miora", "工具调用"],
     changes: [
       "云端工具仍拒绝；拒绝回执失败时不换号、不重发已经提交的回合。",
