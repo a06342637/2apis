@@ -204,18 +204,23 @@ def gateway(tmp_path, monkeypatch):
     {"tools": [{"type": "function", "function": {
         "name": "tool", "parameters": {"type": "invalid"}}}]},
 ])
-def test_real_http_with_15_second_keepalive_and_full_pacer_rejects_before_post(gateway, invalid):
+def test_real_http_with_15_second_keepalive_and_full_pacer_rejects_before_post(
+        gateway, monkeypatch, invalid):
     app, client, boundary, provider, headers, key = gateway
     identity = provider.credential_from(
         {"access_token": token("preflight-account", "initial")}).identity()
     client.portal.call(provider.pacer.wait_turn, identity)
-    started = time.monotonic()
+    # Assert the actual boundary is never entered, not a wall-clock duration on this host.
+    async def unexpected_wait(*_args, **_kwargs):
+        pytest.fail("invalid requests must not enter pacing or keepalive")
+
+    monkeypatch.setattr(provider.pacer, "wait_turn", unexpected_wait)
+    monkeypatch.setattr("src.api.endpoints.respond_with_keepalive", unexpected_wait)
     try:
         response = client.post("/v1/chat/completions", headers=headers,
             json={"model": "glm-5.3@miora", "messages": [{"role": "user", "content": "hi"}],
                   **invalid})
         assert response.status_code == 400, response.text
-        assert time.monotonic() - started < 5
         assert "upstream request failed after" not in response.text
         assert not boundary.posts
         assert app.state.services.key_quota.inflight(key["id"]) == 0
@@ -297,19 +302,24 @@ async def test_valid_builtin_media_options_are_not_rejected(marker):
 
 
 @pytest.mark.parametrize("options", [{"quality": "high"}, {"size": "999x999"}])
-def test_responses_builtin_media_options_fail_before_full_pacer_and_keepalive(gateway, options):
+def test_responses_builtin_media_options_fail_before_full_pacer_and_keepalive(
+        gateway, monkeypatch, options):
     app, client, boundary, provider, headers, key = gateway
     identity = provider.credential_from(
         {"access_token": token("preflight-account", "initial")}).identity()
     client.portal.call(provider.pacer.wait_turn, identity)
-    started = time.monotonic()
+    # Assert the actual boundary is never entered, not a wall-clock duration on this host.
+    async def unexpected_wait(*_args, **_kwargs):
+        pytest.fail("invalid requests must not enter pacing or keepalive")
+
+    monkeypatch.setattr(provider.pacer, "wait_turn", unexpected_wait)
+    monkeypatch.setattr("src.api.endpoints.respond_with_keepalive", unexpected_wait)
     try:
         response = client.post("/v1/responses", headers=headers, json={
             "model": "glm-5.3@miora", "input": "Draw a cup",
             "tools": [{"type": "image_generation", **options}],
         })
         assert response.status_code == 400, response.text
-        assert time.monotonic() - started < 5
         assert "upstream request failed after" not in response.text
         assert not boundary.posts
         assert app.state.services.key_quota.inflight(key["id"]) == 0
@@ -453,6 +463,14 @@ def test_retirement_ignores_old_probe_rows_and_blocks_manual_probes(gateway):
     assert not boundary.posts
 
 
+def test_executor_resolver_directly_rejects_retired_miora_model(gateway):
+    app, _, boundary, _, _, _ = gateway
+    executor = app.state.services.executor
+    with pytest.raises(InvalidRequest, match="retired"):
+        executor.resolve_target(chat("gpt-6-sol@miora"))
+    assert not boundary.posts
+
+
 def test_executor_filters_removed_miora_route_in_unbound_and_stale_account_scope(gateway):
     app, _client, _, _, _, _ = gateway
     services = app.state.services
@@ -482,3 +500,61 @@ def test_local_count_ignores_unrelated_routes_but_blocks_explicit_retired_alias(
             reject_retired_miora(services, chat(model), binding)
     else:
         reject_retired_miora(services, chat(model), binding)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_playground_pause_blocks_inference_but_keeps_model_directory(gateway, stream):
+    app, client, boundary, _, _, _ = gateway
+    set_session_cookie(client)
+    app.state.services.settings.set("gateway_paused", True)
+    response = client.post("/api/playground/chat/completions", json={
+        "model": "glm-5.3@miora", "stream": stream,
+        "messages": [{"role": "user", "content": "hi"}],
+    })
+    assert response.status_code == 503, response.text
+    assert response.json()["error"]["code"] == "service_paused"
+    assert client.get("/api/playground/models").status_code == 200
+    assert not boundary.posts
+
+
+@pytest.mark.parametrize("route", ["/api/playground/chat/completions", "/v1/chat/completions"])
+def test_chat_uses_fresh_account_media_catalog_before_upstream(gateway, route):
+    app, client, boundary, provider, _, _ = gateway
+    services = app.state.services
+    services.credential_model_cache.clear()
+    services.model_list_cache.clear()
+
+    async def catalog(_credential, *, include_unavailable=False):
+        return [Model("fixture-image", gateway_endpoints=("/v1/images/generations",),
+                      output_modalities=("image",))]
+
+    provider.media_client.catalog = catalog
+    set_session_cookie(client)
+    unbound = app.state.api_keys.create("root", "unbound")
+    response = client.post(route, headers={"Authorization": f"Bearer {unbound['api_key']}"}, json={
+        "model": "fixture-image@miora", "messages": [{"role": "user", "content": "hi"}],
+    })
+    assert response.status_code == 400, response.text
+    assert "/v1/images/generations" in response.json()["error"]["message"]
+    assert not boundary.posts
+
+
+def test_playground_nonstream_uses_gateway_keepalive(gateway, monkeypatch):
+    app, client, boundary, _, _, _ = gateway
+    app.state.services.settings.set("nonstream_keepalive_seconds", 0.005)
+    set_session_cookie(client)
+    original_stream_chat = boundary.stream_chat
+
+    async def slow_stream(*args):
+        await asyncio.sleep(0.05)
+        async for event in original_stream_chat(*args):
+            yield event
+
+    monkeypatch.setattr(boundary, "stream_chat", slow_stream)
+    response = client.post("/api/playground/chat/completions", json={
+        "model": "glm-5.3@miora", "messages": [{"role": "user", "content": "hi"}],
+    })
+    assert response.status_code == 200, response.text
+    assert response.content.startswith(b"\n")
+    assert response.json()["choices"][0]["message"]["content"] == "OK"
+    assert boundary.posts == ["/mock-inference"]

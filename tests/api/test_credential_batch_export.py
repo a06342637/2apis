@@ -234,6 +234,21 @@ def test_later_decryption_or_storage_corruption_aborts_and_sanitizes(
     assert audit.query() == [] and probes == []
 
 
+def test_single_export_rejects_deep_legacy_storage_without_sending_file(export_app, db, caplog):
+    _app, client, repository, audit, _ = export_app
+    cid = repository.add(provider="miora", credential_data={"authToken": "fixture"})
+    blob = b'{"token":' + b'[' * 128 + b'"private"' + b']' * 128 + b'}'
+    with db.transaction() as conn:
+        conn.execute("UPDATE credentials SET data_enc = ? WHERE id = ?",
+                     (CredentialCipher(SECRET).encrypt(blob), cid))
+    response = client.get(f"/api/credentials/{cid}/export")
+    assert response.status_code == 500
+    assert response.json()["error"]["code"] == "credential_decrypt_failed"
+    assert "Content-Disposition" not in response.headers
+    assert "private" not in response.text + caplog.text
+    assert audit.query() == []
+
+
 def test_deep_encoding_recursion_is_controlled_without_partial_export(
         export_app, monkeypatch, caplog):
     _app, client, repository, audit, probes = export_app

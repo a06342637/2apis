@@ -453,8 +453,8 @@ HOT_SETTINGS: tuple[HotSetting, ...] = (
                group="observability"),
     HotSetting("gateway_paused", bool, "网关暂停（kill switch）",
                "开启后所有 API Key 鉴权的 `/v1` 端点（chat / messages / responses /"
-               " models / usage / balance）立即返 503（`type=service_paused`），"
-               "管理台与登录照常可用——异常消耗或上游事故时一键止血。暂停原因"
+               " models / usage / balance）和 Playground 推理立即返 503（`type=service_paused`），"
+               "管理台目录、设置与登录照常可用——异常消耗或上游事故时一键止血。暂停原因"
                "写进日志与审计，不回显给调用方。默认关。",
                group="gateway_control"),
     HotSetting("gateway_pause_reason", str, "暂停原因",

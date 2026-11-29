@@ -182,7 +182,7 @@ async def test_get_stream_failure(raw):
             await connection.call("initialize", {})
 
 
-async def test_timeout():
+async def test_timeout(caplog):
     incoming = QueueStream()
 
     def handle(request):
@@ -194,6 +194,7 @@ async def test_timeout():
                 AcpConnection(client, URL, "private", timeout=.01) as connection):
         with pytest.raises(UpstreamProtocolViolation, match="超时"):
             await connection.call("initialize", {})
+    assert "Miora ACP RPC timed out: method=initialize elapsed=" in caplog.text
 
 
 async def test_prompt_deadline_survives_timed_reader_task_switch():
@@ -292,8 +293,9 @@ async def test_post_sse_eof_recovers_only_after_complete_get_end_turn(post_last,
 
 
 @pytest.mark.parametrize("mode", ["failed", "missing", "wrong_session", "post_error", "get_error"])
-async def test_post_eof_does_not_hide_failed_missing_or_rpc_error_end_turn(mode):
+async def test_post_eof_does_not_hide_failed_missing_or_rpc_error_end_turn(mode, monkeypatch):
     incoming = QueueStream()
+    get_error_published = asyncio.Event()
 
     async def handle(request):
         if request.method == "GET":
@@ -307,11 +309,23 @@ async def test_post_eof_does_not_hide_failed_missing_or_rpc_error_end_turn(mode)
         error = {"jsonrpc": "2.0", "id": 1, "error": {"code": -32001, "message": "failed"}}
         if mode == "get_error":
             await incoming.queue.put(packet(error))
+            # Make the terminal error available before POST advertises EOF.
+            await get_error_published.wait()
         body = packet(error) if mode == "post_error" else b": EOF\n\n"
         return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=body)
 
+    timeout = .03 if mode in ("missing", "wrong_session") else 5
     async with (httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client,
-                AcpConnection(client, URL, "private", timeout=.03) as connection):
+                AcpConnection(client, URL, "private", timeout=timeout) as connection):
+        publish = connection._publish
+
+        async def publish_with_barrier(frame):
+            await publish(frame)
+            if "error" in frame:
+                get_error_published.set()
+
+        if mode == "get_error":
+            monkeypatch.setattr(connection, "_publish", publish_with_barrier)
         if mode in ("get_error", "post_error"):
             frames = [frame async for frame in connection.rpc_frames(
                 "session/prompt", {"sessionId": "s"})]
@@ -604,3 +618,100 @@ async def test_queued_nonprogress_never_resets_prompt_idle_deadline(monkeypatch)
         with pytest.raises(UpstreamProtocolViolation, match="请求超时"):
             await anext(frames)
         assert connection._queue.qsize() == 1
+
+
+@pytest.mark.parametrize("stale", [{"result": {"stopReason": "end_turn"}}, {"error": {}}])
+async def test_late_rpc_result_or_error_is_not_delivered_to_current_prompt(monkeypatch, stale):
+    async with httpx.AsyncClient() as client:
+        connection = AcpConnection(client, URL, "synthetic", timeout=.25)
+        frame = {"method": "session/endTurn", "params": {"sessionId": "s"}}
+
+        async def post(request):
+            await connection._queue.put({"id": request["id"] - 1, **stale})
+            await connection._queue.put(frame)
+            await connection._queue.put({"id": request["id"], "result": {"stopReason": "length"}})
+
+        monkeypatch.setattr(connection, "_post", post)
+        frames = [item async for item in connection.rpc_frames(
+            "session/prompt", {"sessionId": "s"})]
+        assert frames == [frame, {"id": 1, "result": {"stopReason": "length"}}]
+
+
+async def test_rejected_callback_is_last_frame_after_successful_post_eof(monkeypatch):
+    async with httpx.AsyncClient() as client:
+        connection = AcpConnection(client, URL, "synthetic", timeout=.25)
+        denied = []
+
+        async def post(request):
+            await connection._queue.put({"method": "session/endTurn", "params": {
+                "sessionId": "s", "stopReason": "end_turn"}})
+            await connection._queue.put(_PromptPostEOF(request["id"]))
+            await connection._queue.put({
+                "id": "permission", "method": "session/request_permission"})
+
+        async def reject(frame):
+            denied.append(frame["id"])
+
+        monkeypatch.setattr(connection, "_post", post)
+        monkeypatch.setattr(connection, "_reject_request", reject)
+        frames = [item async for item in connection.rpc_frames(
+            "session/prompt", {"sessionId": "s"})]
+        assert denied == ["permission"]
+        assert frames[-1]["result"] == {"stopReason": "end_turn"}
+
+
+async def test_control_rpc_error_synchronously_cancels_its_post_producer(monkeypatch):
+    async with httpx.AsyncClient() as client:
+        connection = AcpConnection(client, URL, "synthetic")
+        finished = asyncio.Event()
+
+        async def post(request):
+            try:
+                await connection._queue.put({"id": request["id"], "error": {}})
+                await asyncio.Future()
+            finally:
+                finished.set()
+
+        monkeypatch.setattr(connection, "_post", post)
+        with pytest.raises(UpstreamProtocolViolation, match="控制请求失败"):
+            await connection.call("initialize", {})
+        assert finished.is_set()
+        assert connection._active_method == ""
+
+
+@pytest.mark.parametrize(("fault", "label"), [
+    ({"code": -32001, "message": "sensitive-upstream-detail"}, "-32001"),
+    ({"code": "sensitive-upstream-detail", "data": "sensitive-upstream-detail"}, "None"),
+    ({"code": True}, "None"),
+    ({"code": 2**31}, "None"),
+    ("sensitive-upstream-detail", "None"),
+])
+async def test_rpc_failure_logs_only_sanitized_diagnostic_fields(monkeypatch, caplog, fault, label):
+    async with httpx.AsyncClient() as client:
+        connection = AcpConnection(client, URL, "synthetic")
+
+        async def post(request):
+            connection._queue.put_nowait({"id": request["id"], "error": fault})
+
+        monkeypatch.setattr(connection, "_post", post)
+        with pytest.raises(UpstreamProtocolViolation, match="控制请求失败"):
+            await connection.call("session/load", {})
+    assert f"Miora ACP RPC failed: method=session/load code={label}" in caplog.text
+    assert "sensitive-upstream-detail" not in caplog.text
+
+
+async def test_unknown_terminal_reason_is_not_written_to_logs(monkeypatch, caplog):
+    async with httpx.AsyncClient() as client:
+        connection = AcpConnection(client, URL, "synthetic")
+
+        async def post(_request):
+            connection._queue.put_nowait({"method": "session/endTurn", "params": {
+                "sessionId": "s", "stopReason": "sensitive-upstream-detail",
+            }})
+
+        monkeypatch.setattr(connection, "_post", post)
+        with pytest.raises(UpstreamProtocolViolation, match="未成功结束"):
+            _ = [frame async for frame in connection.rpc_frames(
+                "session/prompt", {"sessionId": "s"})]
+    assert "Miora ACP turn failed: stop_reason=unknown" in caplog.text
+    assert "sensitive-upstream-detail" not in caplog.text

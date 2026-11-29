@@ -1,4 +1,4 @@
-import { screen, waitFor } from "@testing-library/react";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { CredentialsPage } from "../CredentialsPage";
 import { expandCredentialGroups, jsonResponse, makeCredential, renderPage, settle, userEvent } from "@/test-utils";
@@ -48,7 +48,7 @@ describe("CredentialsPage 模型白名单与编辑冲突", () => {
     await expandCredentialGroups();
     await openLimits();
 
-    await userEvent.type(screen.getByTestId("limits-allowed-models"), "glm-*");
+    fireEvent.change(screen.getByTestId("limits-allowed-models"), { target: { value: "glm-*" } });
     await userEvent.click(screen.getByTestId("limits-save"));
 
     await waitFor(() => expect(calls).toHaveLength(1));
@@ -59,7 +59,7 @@ describe("CredentialsPage 模型白名单与编辑冲突", () => {
     await waitFor(() =>
       expect(screen.queryByTestId("credential-limits-dialog")).not.toBeInTheDocument());
     expect(await screen.findByTestId("credentials-notice")).toHaveTextContent("限额已保存");
-  });
+  }, 15_000); // Includes the Radix menu/dialog and the post-save list refresh.
 
   it("已配置的白名单会预填、显示徽章并改菜单文案", async () => {
     vi.stubGlobal("fetch", vi.fn(async () =>

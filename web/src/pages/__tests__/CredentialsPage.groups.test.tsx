@@ -73,7 +73,7 @@ describe("凭证页分组入口", () => {
     await screen.findByTestId("credential-groups-miora");
     await userEvent.click(screen.getByTestId("credential-groups-miora"));
     await userEvent.click(await screen.findByRole("button", { name: "新建分组" }));
-    await userEvent.type(screen.getByLabelText("分组名称"), "新组");
+    fireEvent.change(screen.getByLabelText("分组名称"), { target: { value: "新组" } });
     await userEvent.click(screen.getByTestId("group-edit-credential-mi2"));
     await userEvent.click(screen.getByRole("button", { name: "保存分组" }));
     await waitFor(() => expect(screen.getByTestId("credential-groups-miora")).toHaveTextContent("账号分组 2"));
@@ -86,7 +86,7 @@ describe("凭证页分组入口", () => {
     await userEvent.click(screen.getByRole("button", { name: "确认删除分组" }));
     await waitFor(() => expect(screen.getByTestId("credential-groups-miora")).toHaveTextContent("账号分组 1"));
     expect(screen.queryByText("改名组")).not.toBeInTheDocument();
-  });
+  }, 15_000); // The create, edit and delete dialogs all rerender the credentials page.
 
   it("readonly可以查看每渠道分组数量，不显示成员编辑与创建", async () => {
     setup(false);

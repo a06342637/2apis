@@ -971,8 +971,8 @@ class Executor:
             raise InvalidRequest(MIORA_RETIRED_MESSAGE)
         return target
 
-    def _fallback_chain(self, target: ModelTarget, *, account_bound: bool = False
-                        ) -> tuple[ModelTarget, ...]:
+    def _fallback_chain(self, target: ModelTarget, *, account_bound: bool = False,
+                        model_policy: tuple[str, str] = ("", "")) -> tuple[ModelTarget, ...]:
         """请求模型的回退链；未配置或未命中任何组时只有它自己。
 
         兼容组 `fast=glm-4.6,glm-5`：组名只是入口别名（不进链），成员
@@ -1017,8 +1017,23 @@ class Executor:
         rest = resolved[1:] if head_is_requested else resolved
         filtered = [member for member in rest if account_bound or self._fallback_allowed(member)]
         if head is not None:
-            return (head, *filtered)
-        return tuple(filtered) or (target,)
+            return (head, *self._permitted_fallbacks(filtered, model_policy))
+        if not filtered:
+            return (target,)
+        permitted = self._permitted_fallbacks(filtered, model_policy)
+        if not permitted:
+            raise InvalidRequest("no fallback model is allowed by this request's model policy")
+        return permitted
+
+    @staticmethod
+    def _permitted_fallbacks(members: list[ModelTarget], model_policy: tuple[str, str]
+                             ) -> tuple[ModelTarget, ...]:
+        """An allowed entry point must not grant access to disallowed fallback models."""
+        return tuple(member for member in members
+                     if all(model_allowed(
+                         f"{member.model}@{member.providers[0]}" if member.forced else member.model,
+                         spec,
+                     ) for spec in model_policy))
 
     @staticmethod
     def _with_model(request: ChatRequest, model: str) -> ChatRequest:
@@ -1090,7 +1105,8 @@ class Executor:
         必须在建流之前给 403，而不是等上游再拒一次才报错。
         """
         target = self.resolve_target(request, provider_binding, account_bound=bool(credential_ids))
-        chain = self._fallback_chain(target, account_bound=bool(credential_ids))
+        chain = self._fallback_chain(target, account_bound=bool(credential_ids),
+                                     model_policy=credential_model_policy)
         self._ensure_access_allowed(chain, username, credential_ids=credential_ids,
                                     credential_models=credential_models,
                                     credential_model_policy=credential_model_policy)
@@ -1262,7 +1278,8 @@ class Executor:
         more_body=False 之间有一拍竞态，框架会把它当断开），按成功记账。
         """
         target = self.resolve_target(request, provider_binding, account_bound=bool(credential_ids))
-        chain = self._fallback_chain(target, account_bound=bool(credential_ids))
+        chain = self._fallback_chain(target, account_bound=bool(credential_ids),
+                                     model_policy=credential_model_policy)
         state = _StreamState(translator=translator or StreamTranslator(target.model),
                              started=time.monotonic(), username=username)
         exhausted: _ModelExhausted | None = None
@@ -2027,7 +2044,8 @@ class Executor:
         口径记 `client_disconnect`（能拿到多少用量记多少）且绝不冷却凭证。
         """
         target = self.resolve_target(request, provider_binding, account_bound=bool(credential_ids))
-        chain = self._fallback_chain(target, account_bound=bool(credential_ids))
+        chain = self._fallback_chain(target, account_bound=bool(credential_ids),
+                                     model_policy=credential_model_policy)
         self._ensure_access_allowed(chain, username, credential_ids=credential_ids,
                                     credential_models=credential_models,
                                     credential_model_policy=credential_model_policy)

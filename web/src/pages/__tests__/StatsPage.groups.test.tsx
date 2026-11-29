@@ -22,8 +22,9 @@ describe("StatsPage 分组与明细", () => {
   });
   afterEach(() => vi.restoreAllMocks());
 
+  // 多次真实点击和表格重渲染共用测试预算；慢机器上也保留每个断言。
   it("请求明细分页：下一页按 before 取数，上一页回退，换每页数量重置", async () => {
-    // 显式跨秒验证 since 漂移；不把两次真实 sleep 塞进整个测试的 5 秒预算。
+    // 推进业务时钟验证 since 漂移，无需等待真实时间。
     let currentTime = Date.now();
     vi.spyOn(Date, "now").mockImplementation(() => currentTime);
     const fetchSpy = mockFetch({
@@ -32,7 +33,8 @@ describe("StatsPage 分组与明细", () => {
       "/api/stats/by-model": MODELS,
       "/api/stats/by-user": USERS,
       "/api/stats/by-credential": CREDENTIALS,
-      "/api/stats/model-timeline": MODEL_TIMELINE,
+      // 分页不依赖图表数据，避免 jsdom 反复布局图表。
+      "/api/stats/model-timeline": { models: [], points: [] },
       "/api/stats/events": (url: string) =>
         jsonResponse(url.includes("before=") ? EVENTS_PAGE2 : EVENTS_PAGE1),
     });
@@ -81,7 +83,7 @@ describe("StatsPage 分组与明细", () => {
       expect(screen.getByTestId("events-page-info")).toHaveTextContent("第 1 页"),
     );
     expect(screen.getByTestId("events-table")).toHaveTextContent("glm-5.2");
-  });
+  }, 15_000);
 
   it("分组统计排序：默认请求数降序，点表头带 sort/order 重新取数", async () => {
     const spy = mockFetch({

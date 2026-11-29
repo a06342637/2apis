@@ -419,7 +419,9 @@ async def test_playground_unstarted_prefetch_releases_admitted_user_quota(monkey
             preflight=lambda *_args, **_kwargs: preflight.append("checked"),
             stream_guarded=source),
         user_repo=SimpleNamespace(get=lambda _username: {"quota": '{"max_concurrency":1}'}),
-        user_quota=guard, settings=SimpleNamespace(default_model="chat"))
+        user_quota=guard, settings=SimpleNamespace(default_model="chat"),
+        model_aliases={}, model_list_cache={},
+        credentials=SimpleNamespace(candidates=lambda **_kwargs: []))
     route = next(route for route in playground.create_router(services).routes
                  if route.path == "/api/playground/chat/completions")
 
@@ -492,18 +494,16 @@ async def test_prefetch_and_close_failures_still_return_admitted_quota(monkeypat
     assert guard.inflight("test-key") == 0
 
 
-@pytest.mark.parametrize("wrapper", ["endpoints", "playground"])
-async def test_normal_stream_wrapper_and_response_release_only_its_lease(wrapper):
-    from src.api import endpoints, playground
+async def test_normal_stream_wrapper_and_response_release_only_its_lease():
+    from src.api.endpoints import _release_when_done
 
     guard = KeyQuotaGuard()
     quota = KeyQuota(max_concurrency=2)
     lease = guard.admit("test-key", quota)
     other = guard.admit("test-key", quota)
     frames = _Frames()
-    module = endpoints if wrapper == "endpoints" else playground
     response = await streaming.respond_with_stream_start(
-        module._release_when_done(frames, lease), {}, release=lease.release)
+        _release_when_done(frames, lease), {}, release=lease.release)
     sent = []
 
     async def send(message):
@@ -539,3 +539,38 @@ async def test_cancellation_during_grace_cleanup_closes_owner_and_returns_quota(
     assert frames.closed.is_set()
     assert frames.close_calls == 1
     assert guard.inflight("test-key") == 0
+
+
+@pytest.mark.parametrize("stage", ["preflight_cancel", "translator"])
+async def test_setup_failure_releases_both_leases_before_response_ownership(monkeypatch, stage):
+    from types import SimpleNamespace
+
+    from src.api import endpoints
+    from src.api.deps import ApiKeyPrincipal
+    from src.compat.openai.request import parse_chat_request
+
+    user_quota, key_quota = KeyQuotaGuard(), KeyQuotaGuard()
+    services = SimpleNamespace(
+        settings=SimpleNamespace(default_model="chat"), user_quota=user_quota, key_quota=key_quota,
+        model_aliases={}, model_list_cache={},
+        credentials=SimpleNamespace(candidates=lambda **_kwargs: []),
+    )
+    monkeypatch.setattr(endpoints, "get_services", lambda _request: services)
+    principal = ApiKeyPrincipal("user", key_id="key", quota=KeyQuota(max_concurrency=1),
+                               user_quota=KeyQuota(max_concurrency=1))
+
+    def preflight(*_args, **_kwargs):
+        if stage == "preflight_cancel":
+            raise asyncio.CancelledError
+        return SimpleNamespace(model="chat")
+
+    def translator(_model):
+        raise RuntimeError("translator setup failed")
+
+    chat = parse_chat_request({"model": "chat", "stream": True,
+                               "messages": [{"role": "user", "content": "hi"}]})
+    with pytest.raises(asyncio.CancelledError if stage == "preflight_cancel" else RuntimeError):
+        await endpoints.dispatch_chat(services, SimpleNamespace(preflight=preflight),
+                                     services.settings, None, principal, chat,
+                                     translator_for=translator)
+    assert user_quota.inflight("user") == key_quota.inflight("key") == 0

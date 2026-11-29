@@ -253,3 +253,26 @@ def test_playground_preflight_failure_releases_lease(tmp_path, monkeypatch):
         assert bad.status_code == 400
         monkeypatch.undo()
         assert _post_chat(client, "glm-5.3").status_code == 200
+
+
+@pytest.mark.parametrize("session", [True, False], ids=["playground", "api-key"])
+def test_model_group_applies_policy_to_unbound_requests(tmp_path, session):
+    app = _playground_app(tmp_path, [GOOD_EVENTS])
+    app.state.services.settings.set("model_fallback_groups", "group=glm-5.3,trae-only")
+    app.state.user_repo.set_policy("root", allowed_models="group", quota="")
+    key = app.state.api_keys.create("root", allowed_models="group,glm-5.3")
+    with TestClient(app) as client:
+        client.cookies.set("coding2api_session", create_session_token("root", SECRET))
+        headers = {"Authorization": f"Bearer {key['api_key']}"}
+        # Populate the catalog before deciding which members of the group are routable.
+        assert client.get("/api/playground/models").status_code == 200
+        path = "/api/playground/chat/completions" if session else "/v1/chat/completions"
+        payload = {"model": "group", "messages": [{"role": "user", "content": "hi"}]}
+        denied = client.post(path, headers=headers, json=payload)
+        assert denied.status_code == 400, denied.text
+        assert "no fallback model is allowed" in denied.json()["error"]["message"]
+        assert app.state.services.registry["trae"].calls == 0
+        app.state.user_repo.set_policy("root", allowed_models="group,glm-5.3", quota="")
+        permitted = client.post(path, headers=headers, json=payload)
+        assert permitted.status_code == 200, permitted.text
+        assert app.state.services.registry["trae"].requested_models == ["glm-5.3"]

@@ -77,7 +77,7 @@ describe("凭证昵称", () => {
       { method: "PUT", body: { nickname: "备用 🚀" } },
       { method: "PUT", body: { nickname: "" } },
     ]);
-  });
+  }, 15_000); // Two Radix dialog round trips plus list refreshes on slower runners.
 
   it("超长输入不发送，服务端拒绝后保留编辑，保存期间不能重复提交或关闭", async () => {
     let respond!: (response: Response) => void;

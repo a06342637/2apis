@@ -73,3 +73,26 @@ def test_has_same_credential_skips_undecryptable_rows(repo):
 
     assert credentials.has_same_credential("trae", {"accessToken": "good"}) is True
     assert credentials.has_same_credential("trae", {"accessToken": "nope"}) is False
+
+
+@pytest.mark.parametrize("closing", [b"}", b"]"])
+def test_decode_rejects_unmatched_closing_delimiter(repo, closing):
+    credentials, db = repo
+    cid = credentials.add(provider="trae", credential_data={"accessToken": "a"})
+    with db.transaction() as conn:
+        conn.execute("UPDATE credentials SET data_enc = ? WHERE id = ?",
+                     (credentials._cipher.encrypt(closing), cid))
+    with pytest.raises(ValueError, match="Unmatched closing delimiter"):
+        credentials.credential_data(cid)
+
+
+def test_credential_depth_bound_ignores_punctuation_and_escapes_in_strings(repo):
+    credentials, _ = repo
+    text = ('[{\"' * 100) + '\\' + '}]'
+    value = text
+    for _ in range(63):
+        value = [value]
+    data = {"accessToken": "plain", "details": value}
+    cid = credentials.add(provider="trae", credential_data=data)
+    assert credentials.credential_data(cid) == data
+    assert credentials.export_entry(cid)["credential"] == data

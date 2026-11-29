@@ -57,7 +57,8 @@ def ensure_chat_endpoint(services: Services, request: ChatRequest, principal: Ap
                          account_tables: dict[str, dict[str, Model]] | None = None) -> None:
     """只据当前允许账号的目录判断；None 和未知目录继续交给原执行路径。"""
     cache = services.model_list_cache
-    if not principal.credential_ids and not cache:
+    scoped_ids = principal.credential_ids or tuple(account_tables or ())
+    if not scoped_ids and not cache:
         return
     target = resolve(request.model, services.settings.default_model)
     binding = principal.provider_binding
@@ -67,10 +68,10 @@ def ensure_chat_endpoint(services: Services, request: ChatRequest, principal: Ap
     rows = services.credentials.candidates(providers, selectable_only=True, model=target.model)
     matches: list[Model] = []
     unknown = False
-    if principal.credential_ids:
+    if scoped_ids:
         tables = account_tables or {}
         for row in rows:
-            if row.credential_id not in principal.credential_ids:
+            if row.credential_id not in scoped_ids:
                 continue
             entry = _lookup(services, row.provider, target.model,
                             tables.get(row.credential_id, {}))

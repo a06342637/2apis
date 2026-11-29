@@ -1,10 +1,17 @@
-# 2apis · v0.1.12
+# 2apis · v0.1.13
 
 基于 [RobbsLuo/coding2api](https://github.com/RobbsLuo/coding2api) 二次开发，保留原有渠道，新增 **Miora 多账号模型反代**。原项目作者与 MIT 许可证保留。
 
 ## 未发布
 
 - 添加凭证、完成 OAuth 登录或批量导入后，会自动查询额度。新增账号按顺序逐个查询，关闭导入窗口不影响后台查询。凭证页显示「额度查询中」，查到后自动显示余额；查询失败不按零余额处理，无额度接口的渠道仍显示「无探测」。账号标签可悬浮、聚焦或点击查看全文。
+
+## v0.1.13 网关与 Miora 稳定性修复
+
+- Playground 会话推理和兼容 API 共用暂停、媒体模型校验与响应保活。暂停时仍可登录、浏览目录和修改设置；尝试用图片模型发起聊天会提示正确端点。响应建立失败会归还并发名额。模型回退同样遵守 Key 和用户白名单，包括未绑定账号的请求。
+- Miora ACP 忽略其他 RPC 的迟到响应；控制请求失败会及时关闭对应 POST。拒绝末尾的云端工具回调后，仍可按已确认的对话终态收尾。
+- Miora ACP 失败日志记录 RPC 阶段、受控错误码或终态类别，以及超时耗时；不记录上游错误正文，不自动重发已提交的推理。
+- 读取旧库凭证和兼容接口请求时，在 JSON 解码前检查嵌套深度。异常深层请求返回 400；异常深层凭证不会拖垮导出线程，批量导出失败仍不会发送部分文件。
 
 ## v0.1.12 Miora 工具模型清理
 
@@ -196,7 +203,7 @@ copy(JSON.stringify({authToken: localStorage.getItem("authToken"), refreshToken:
 
 ### OpenAI 客户端接入
 
-明确选择 Miora 的请求会在账号排队和响应保活前校验参数、文本输入、工具定义及可信目录中的模型。错误请求返回 400；Miora 账号目录预检累计等待超过 35 秒时返回可重试的 503，不借用其他账号的权限。 冷目录按 Miora 账号有界并发拉取；单账号超过 8 秒按暂不可用处理，仅可回退同账号同权限版本的缓存。`/v1/models` 及单模型查询同样在目录等待超过 35 秒时返回可重试的 503。慢请求已开始保活后的真实上游失败仍以 JSON 错误正文返回。
+明确选择 Miora 的请求会在账号排队和响应保活前校验参数、文本输入、工具定义及可信目录中的模型。错误请求返回 400；Miora 账号目录预检累计等待超过 35 秒时返回可重试的 503，不借用其他账号的权限。 冷目录按 Miora 账号有界并发拉取；单账号目录加载预算为 20 秒；超时仅可回退同账号同权限版本的缓存，15 秒后允许重试，不把空目录或旧缓存当成 5 分钟内的新结果。`/v1/models` 及单模型查询同样在目录等待超过 35 秒时返回可重试的 503。慢请求已开始保活后的真实上游失败仍以 JSON 错误正文返回。
 
 Base URL：`http://127.0.0.1:8000/v1`，API Key 使用本服务「API Key」页创建的 `sk-…`，模型选择 `glm-5.3@miora` 等目录条目。
 
@@ -309,7 +316,7 @@ docker compose up -d --build
 docker compose exec coding2api python scripts/create_user.py admin --role admin
 ```
 
-拉镜像：`docker compose pull`（或 `docker pull ghcr.io/a06342637/2apis:v0.1.12`，同时支持 Linux AMD64 / ARM64）。tag `v*` 推 main → `.github/workflows/publish.yml` → 发 `<tag>` + `:latest`。有公网 IP 的 VPS 要 https → 见「[公网部署](#公网部署docker--caddy-自动-https)」。
+拉镜像：`docker compose pull`（或 `docker pull ghcr.io/a06342637/2apis:v0.1.13`，同时支持 Linux AMD64 / ARM64）。tag `v*` 推 main → `.github/workflows/publish.yml` → 发 `<tag>` + `:latest`。有公网 IP 的 VPS 要 https → 见「[公网部署](#公网部署docker--caddy-自动-https)」。
 
 ## 用户与角色
 
@@ -847,7 +854,7 @@ python3 scripts/restore_db.py data/backups/coding2api-20261014-030000.sqlite3 --
 | `REQUIRE_TRUSTED_PROXIES` | `false` | 置 `true` 后「`TRUST_PROXY=true` 且名单为空/写坏」直接启动失败。默认 `false` 是为了不打断存量「名单留空」的部署，只由 doctor 给 WARN 提示 |
 | `ENABLE_DOCS` | `false` | 暴露 `/docs` 与 `/openapi.json` |
 | `DUMP_REQUEST_BODIES` | `false` | `/v1` 原始请求体落盘（含对话，仅排查）。可热更，目录 0700 / 文件 0600 / ≤200 份且不超 24h；改动进审计 |
-| `GATEWAY_PAUSED` | `false` | 全站暂停（kill switch）：所有 Key 鉴权的 `/v1` 端点返 503（`code=service_paused`），管理台照常。可热更，改动进审计并记 WARNING |
+| `GATEWAY_PAUSED` | `false` | 全站暂停（kill switch）：Key 鉴权的 `/v1` 端点与 Playground 推理返 503（`code=service_paused`）；管理台登录、目录和设置照常。可热更，改动进审计并记 WARNING |
 | `GATEWAY_PAUSE_REASON` | 空 | 暂停原因，只进日志与审计（不回显给调用方） |
 | `LOG_LEVEL` | `INFO` | 日志级别；审计日志是 INFO，调到 WARNING 一并关 |
 | `HOST` / `PORT` | `127.0.0.1` / `8000` | 监听地址与端口（compose 默认 `0.0.0.0`）；`PORT` 同时决定宿主映射 |

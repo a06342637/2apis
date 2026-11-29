@@ -26,6 +26,7 @@ from ..engine.scheduler import (
     expiring_credits,
     expiry_windows,
 )
+from ..json_depth import JsonNestingTooDeep, check_json_depth
 from ..provider.base import ErrKind, Quota, health_score
 from ..provider.token_expiry import credential_token_times
 from ..request_context import get_request_id
@@ -266,6 +267,19 @@ CREDIT_EVENT_SORT_COLUMNS: dict[str, str] = {
 CREDIT_EVENT_LEDGERS: frozenset[str] = frozenset({"pool", "credits"})
 
 
+# Bound native JSON decoder stack usage even when called from a small worker thread.
+_CREDENTIAL_JSON_MAX_DEPTH = 64
+
+
+def _decode_credential_blob(data_enc: bytes, cipher: CredentialCipher) -> Any:
+    text = cipher.decrypt(data_enc).decode("utf-8")
+    try:
+        check_json_depth(text, max_depth=_CREDENTIAL_JSON_MAX_DEPTH)
+    except JsonNestingTooDeep as error:
+        raise CredentialDecryptError("stored credential JSON is nested too deeply") from error
+    return json.loads(text)
+
+
 def _token_times_from_blob(
     data_enc: bytes | None, cipher: CredentialCipher,
 ) -> tuple[int, int]:
@@ -278,7 +292,7 @@ def _token_times_from_blob(
     if not data_enc:
         return 0, 0
     try:
-        data = json.loads(cipher.decrypt(data_enc).decode("utf-8"))
+        data = _decode_credential_blob(data_enc, cipher)
     except (CredentialDecryptError, ValueError, UnicodeDecodeError):
         return 0, 0
     return credential_token_times(data) if isinstance(data, dict) else (0, 0)
@@ -831,7 +845,7 @@ class CredentialRepository:
             # 解密与身份解析放在同一个 try：两者都是「这一行坏了」，处置一致
             # ——跳过这一行，不能让一条坏数据挡住登录。
             try:
-                existing = json.loads(self._cipher.decrypt(row["data_enc"]).decode("utf-8"))
+                existing = _decode_credential_blob(row["data_enc"], self._cipher)
                 if identity(existing) & target:
                     matches.append(row)
             except Exception:  # noqa: BLE001 - 坏行跳过：一条坏数据不该挡住登录
@@ -1122,7 +1136,7 @@ class CredentialRepository:
             "SELECT data_enc FROM credentials WHERE provider = ?", (provider,)).fetchall()
         for row in rows:
             try:
-                existing = json.loads(self._cipher.decrypt(row["data_enc"]).decode("utf-8"))
+                existing = _decode_credential_blob(row["data_enc"], self._cipher)
             except Exception:  # noqa: BLE001 - 坏行跳过，见 docstring
                 continue
             if existing == credential_data:
@@ -1182,8 +1196,7 @@ class CredentialRepository:
             "SELECT data_enc FROM credentials WHERE id = ?", (credential_id,)).fetchone()
         if row is None:
             return None
-        plaintext = self._cipher.decrypt(row["data_enc"])
-        return json.loads(plaintext.decode("utf-8"))
+        return _decode_credential_blob(row["data_enc"], self._cipher)
 
     def export_entry(self, credential_id: str) -> dict[str, Any] | None:
         """单条凭证导出：与 `POST /api/credentials` 的导入项同形，可原样再导入。
@@ -1197,8 +1210,7 @@ class CredentialRepository:
             (credential_id,)).fetchone()
         if row is None:
             return None
-        plaintext = self._cipher.decrypt(row["data_enc"])
-        credential = json.loads(plaintext.decode("utf-8"))
+        credential = _decode_credential_blob(row["data_enc"], self._cipher)
         # 网页 Cookie 是浏览器会话凭据（能读账号页全部数据，权限比推理 token
         # 更宽），导出件默认不带：少一处明文泄漏面，重装后重新粘贴即可。
         if row["provider"] in ("qoder", "codearts"):

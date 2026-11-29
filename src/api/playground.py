@@ -5,41 +5,26 @@
 把 Key 的模型白名单与配额整体绕过——管理台是「人能进门」的地方，进门之后的
 出站策略必须落在人身上（`users.allowed_models` / `users.quota`）。
 
-判定与 `/v1` 共用同一份实现与口径：白名单走
-`endpoints.ensure_model_allowed_for`（与 Key 白名单同一判据，含「省略模型名
-即默认模型」的绕过口子），配额走独立的 `services.user_quota`（用量按**用户名**
-聚合，该用户经任何入口的流量都算）。顺序也与 `/v1` 一致：先白名单（400），
-再配额（429，不消耗任何上游调用）。
+会话推理与 `/v1` 使用同一套模型校验、暂停与流式生命周期，只保留用户级配额，
+不生成 API Key 身份。模型目录和其他管理台功能不受推理暂停开关影响。
 """
 
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Request
-from fastapi.responses import JSONResponse
 
 from ..compat.openai.request import parse_chat_request
-from ..key_quota import Lease, QuotaExceeded, load_key_quota
-from ..provider.base import aclose_stream
-from .deps import Services, csrf_protected, principal_from_request, read_json_body
-from .endpoints import (
-    ensure_model_allowed_for,
-    estimated_tokens,
-    quota_exceeded_response,
+from ..key_quota import load_key_quota
+from .deps import (
+    ApiKeyPrincipal,
+    Services,
+    _ensure_not_paused,
+    csrf_protected,
+    principal_from_request,
+    read_json_body,
 )
+from .endpoints import dispatch_chat
 from .models import serve_display_models, serve_models
-from .streaming import respond_with_stream_start, with_keepalive
-
-
-async def _release_when_done(frames, lease: Lease):
-    """流式收尾归还并发名额：正常结束 / 客户端断开 / 异常都要释放。"""
-    try:
-        async for frame in frames:
-            yield frame
-    finally:
-        lease.release()
-        # 断开时 `async for` 不会关闭被包装的迭代器；不显式关闭会让上游流的
-        # 节流名额等 GC 才归还，突发断连会把上游并发槽占满。
-        await aclose_stream(frames)
 
 
 def create_router(services: Services) -> APIRouter:
@@ -78,36 +63,17 @@ def create_router(services: Services) -> APIRouter:
         取不到策略行时按「不限制」放行，与 Key 配额的宽容读路径一致——脏数据
         不该把调试入口锁死。
         """
-        body = await read_json_body(request)
-        chat_request = parse_chat_request(body)
+        _ensure_not_paused(services)
+        chat_request = parse_chat_request(await read_json_body(request))
         record = services.user_repo.get(principal.username) or {}
-        ensure_model_allowed_for(chat_request,
-                                 str(record.get("allowed_models") or ""),
-                                 services.settings, subject="this user")
-        try:
-            lease = services.user_quota.admit(
-                principal.username, load_key_quota(record.get("quota")),
-                tokens=estimated_tokens(chat_request), subject="user")
-        except QuotaExceeded as error:
-            return quota_exceeded_response(error)
-        if chat_request.stream:
-            # 前置校验：在 200 响应头发出前拒绝不可能成功的请求（否则只能断流）
-            try:
-                executor.preflight(chat_request, username=principal.username)
-            except Exception:
-                lease.release()      # 400 不该占着并发名额
-                raise
-            return await respond_with_stream_start(
-                with_keepalive(_release_when_done(
-                    executor.stream_guarded(chat_request,
-                                            username=principal.username), lease)), {},
-                media_type="text/event-stream", release=lease.release)
-        try:
-            completion = await executor.complete(chat_request,
-                                                 username=principal.username,
-                                                 is_disconnected=request.is_disconnected)
-        finally:
-            lease.release()
-        return JSONResponse(completion)
+        policy = ApiKeyPrincipal(
+            username=principal.username,
+            user_allowed_models=str(record.get("allowed_models") or ""),
+            user_quota=load_key_quota(record.get("quota")),
+        )
+        return await dispatch_chat(
+            services, executor, services.settings, request, policy, chat_request,
+            admit_user_only=True,
+        )
 
     return router

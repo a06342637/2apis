@@ -1,4 +1,4 @@
-import { screen, waitFor } from "@testing-library/react";
+import { act, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { CredentialsPage } from "../CredentialsPage";
 import {
@@ -222,10 +222,10 @@ describe("渠道登录入口", () => {
     await userEvent.click(screen.getByTestId("start-login-trae"));
     await screen.findByTestId("cancel-login-trae");
 
-    await vi.advanceTimersByTimeAsync(5 * 60 * 1000 + 4000);
-    await waitFor(() =>
-      expect(screen.getByTestId("credentials-notice")).toHaveTextContent("授权超时"),
-    );
+    // Jump the wall clock and run one poll instead of replaying a hundred intervals.
+    vi.setSystemTime(Date.now() + 5 * 60 * 1000 + 1);
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    expect(screen.getByTestId("credentials-notice")).toHaveTextContent("授权超时");
     expect(screen.getByTestId("credentials-notice"))
       .toHaveTextContent("PUBLIC_BASE_URL");
     vi.useRealTimers();
