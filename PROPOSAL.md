@@ -1,5 +1,9 @@
 # Coding2API 设计文档
 
+## 2apis v0.1.19：Miora 连续权限拒绝后的异常收尾
+
+- 已提交的 ACP 回合发送云工具拒绝并收到回执后，后续 HTTP、传输、协议错误或回合超时使用 `upstream_incomplete_response` 收尾，不换凭证重发，保留用量。拒绝回执的 HTTP 200 JSON 或 SSE 正文若含 JSON-RPC `error`，也不算确认成功。清理仍尽力取消并释放连接；不更改正常终态或云工具拦截。
+
 ## 2apis v0.1.18：Miora 工具回合不重发
 
 - 已提交的 ACP prompt 中，云端工具拒绝回执最多等待 5 秒，同时受原回合期限限制。传输、HTTP、协议异常及超时以 `upstream_incomplete_response` 结束，不惩罚账号或重发；仍尽力取消并释放连接，不更改云端权限。

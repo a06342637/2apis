@@ -36,6 +36,9 @@ _FAILED_STOP_REASONS = ("error", "failed", "cancelled", "canceled", "refusal")
 # 但空闲、噪声心跳及异常上游不能无限占用同一个账号。
 PROMPT_MAX_SECONDS = 1200.0
 PERMISSION_REPLY_TIMEOUT_SECONDS = 5.0
+_AFTER_DENIAL_INCOMPLETE = (
+    "Miora turn ended without confirmation after denying cloud-tool permission"
+)
 
 
 class AcpHTTPError(UpstreamHTTPError):
@@ -69,6 +72,13 @@ async def jsonrpc_frames(response: httpx.Response) -> AsyncIterator[dict]:
         if value["jsonrpc"] != "2.0":
             raise UpstreamProtocolViolation("Miora ACP 返回了无效 JSON-RPC 帧")
         yield value
+
+
+def _check_callback_ack(frame: dict, is_callback_reply: bool) -> None:
+    # A failure in the HTTP reply to our callback response is not a prompt result.
+    # The reply body can contain a JSON-RPC error even when the transport status is 200.
+    if is_callback_reply and "error" in frame:
+        raise UpstreamProtocolViolation("Miora ACP did not acknowledge the callback reply")
 
 
 class AcpConnection:
@@ -146,6 +156,7 @@ class AcpConnection:
 
     async def _post(self, request: dict) -> None:
         expects_result = "id" in request and "method" in request
+        is_callback_reply = "id" in request and not expects_result
         client = self.post_client if expects_result else self.control_client
         try:
             async with client.stream(
@@ -161,6 +172,7 @@ class AcpConnection:
                     received_result = False
                     try:
                         async for frame in jsonrpc_frames(response):
+                            _check_callback_ack(frame, is_callback_reply)
                             if (frame.get("id") == request.get("id")
                                     and ("result" in frame or "error" in frame)):
                                 received_result = True
@@ -181,6 +193,7 @@ class AcpConnection:
                         raise UpstreamProtocolViolation("Miora ACP 返回了无效 JSON") from error
                     if not isinstance(frame, dict) or frame.get("jsonrpc") != "2.0":
                         raise UpstreamProtocolViolation("Miora ACP 返回了无效响应")
+                    _check_callback_ack(frame, is_callback_reply)
                     if expects_result:
                         await self._publish(frame)
                 elif response.status_code != 202:
@@ -223,6 +236,7 @@ class AcpConnection:
         task = asyncio.create_task(self._post(request))
         result: dict | None = None
         end_params: dict | None = None
+        permission_denied = False
         post_eof = False
         is_prompt = method == "session/prompt"
         session_id = params.get("sessionId")
@@ -240,6 +254,9 @@ class AcpConnection:
                 async with asyncio.timeout_at(deadline):
                     frame = await self._queue.get()
                 if isinstance(frame, Exception):
+                    if permission_denied and isinstance(
+                            frame, (httpx.HTTPError, UpstreamHTTPError, UpstreamProtocolViolation)):
+                        raise UpstreamIncompleteResponse(_AFTER_DENIAL_INCOMPLETE) from None
                     raise frame
                 if isinstance(frame, _PromptPostEOF):
                     if frame.request_id == request_id:
@@ -259,6 +276,7 @@ class AcpConnection:
                                 raise UpstreamIncompleteResponse(
                                     "Miora could not confirm delivery of the cloud-tool denial"
                                 ) from None
+                            permission_denied = True
                         else:
                             async with asyncio.timeout_at(deadline):
                                 await self._reject_request(frame)
@@ -310,6 +328,8 @@ class AcpConnection:
         except TimeoutError as error:
             logger.warning("Miora ACP RPC timed out: method=%s elapsed=%.1fs",
                            method, now() - started)
+            if permission_denied:
+                raise UpstreamIncompleteResponse(_AFTER_DENIAL_INCOMPLETE) from None
             raise UpstreamProtocolViolation("Miora ACP 请求超时") from error
         finally:
             self._active_method = ""

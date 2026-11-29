@@ -22,7 +22,7 @@ describe("SystemReleaseHistory", () => {
   it("包含 v0.1.1 起每次发布，且不重复或留空", () => {
     const versions = RELEASE_NOTES.map(({ version }) => version);
     expect(new Set(versions).size).toBe(versions.length);
-    for (let patch = 1; patch <= 18; patch += 1) expect(versions).toContain(`0.1.${patch}`);
+    for (let patch = 1; patch <= 19; patch += 1) expect(versions).toContain(`0.1.${patch}`);
     expect(RELEASE_NOTES.every(({ title, changes, categories }) =>
       title.trim() && changes.length && categories.length)).toBe(true);
   });
@@ -39,9 +39,9 @@ describe("SystemReleaseHistory", () => {
     expect(series).toHaveAttribute("open");
     expect(versionLabel.closest("details")).not.toHaveAttribute("open");
     const rows = [...series.querySelectorAll("details")];
-    expect(rows[0]).toHaveTextContent("v0.1.18");
-    expect(rows[0]).toHaveTextContent("Miora 工具回合重发修复");
-    expect(rows[1]).toHaveTextContent("v0.1.17");
+    expect(rows[0]).toHaveTextContent("v0.1.19");
+    expect(rows[0]).toHaveTextContent("Miora 云工具拒绝异常收尾");
+    expect(rows[1]).toHaveTextContent("v0.1.18");
     expect(rows.at(-1)).toHaveTextContent("v0.1.1");
     await user.click(versionLabel);
     const release = versionLabel.closest("details")!;

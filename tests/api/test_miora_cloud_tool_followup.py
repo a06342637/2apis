@@ -31,6 +31,9 @@ class MockMiora:
         self.methods = []
         self.denials = []
         self.denial_failure = None
+        self.permission_burst = 0
+        self.burst_end = "native"
+        self.burst_seen = {}
         self.cancel_failure = False
         self.streams = {}
         self.closed = 0
@@ -46,6 +49,7 @@ class MockMiora:
         cid = request.headers["Acp-Connection-Id"]
         if request.method == "DELETE":
             assert self.streams.pop(cid).closed
+            self.burst_seen.pop(cid, None)
             self.closed += 1
             return httpx.Response(204)
         frame = json.loads(request.content)
@@ -60,6 +64,26 @@ class MockMiora:
                 raise httpx.ReadError("private mock connection error", request=request)
             if self.denial_failure == "timeout":
                 await asyncio.Future()
+            if self.denial_failure in ("rpc-json", "rpc-sse"):
+                # A 200 transport response can still explicitly reject the denial reply.
+                await stream.queue.put(packet(update("tool_call")))
+                rpc_error = {"jsonrpc": "2.0", "id": frame["id"], "error": {
+                    "code": -32603, "message": "private mock denial rejection"}}
+                if self.denial_failure == "rpc-sse":
+                    return httpx.Response(200, headers={"Content-Type": "text/event-stream"},
+                                          content=packet(rpc_error))
+                return httpx.Response(200, json=rpc_error)
+            if cid in self.burst_seen:
+                seen = self.burst_seen[cid] + 1
+                self.burst_seen[cid] = seen
+                if seen < self.permission_burst:
+                    await stream.queue.put(packet(self.permission(seen)))
+                    return httpx.Response(202)
+                if self.burst_end == "eof":
+                    await stream.queue.put(None)
+                    return httpx.Response(202)
+                if self.burst_end == "quiet":
+                    return httpx.Response(202)
             # Model a native-tool notification only after the mock receives the rejection.
             await stream.queue.put(packet(update("tool_call")))
             return httpx.Response(202)
@@ -97,6 +121,10 @@ class MockMiora:
             # A buffered client proposal must not be emitted if the same turn later fails.
             await stream.queue.put(packet(update("agent_message_chunk", json.dumps({
                 "content": None, "tool_calls": [{"name": TOOL, "arguments": {}}]}))))
+            if self.permission_burst:
+                self.burst_seen[cid] = 0
+                await stream.queue.put(packet(self.permission(0)))
+                return httpx.Response(202)
             await stream.queue.put(packet({"jsonrpc": "2.0", "id": "mock-permission",
                 "method": "session/request_permission", "params": {"sessionId": "session"}}))
             return httpx.Response(202)
@@ -105,6 +133,11 @@ class MockMiora:
             "params": {"sessionId": "session", "stopReason": "end_turn"}}))
         return httpx.Response(200, json={"jsonrpc": "2.0", "id": frame["id"],
                                         "result": {"stopReason": "end_turn"}})
+
+    @staticmethod
+    def permission(index):
+        return {"jsonrpc": "2.0", "id": f"mock-permission-{index}",
+                "method": "session/request_permission", "params": {"sessionId": "session"}}
 
     @staticmethod
     def rest(request):
