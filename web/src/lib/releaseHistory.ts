@@ -8,6 +8,14 @@ export type ReleaseNote = {
 // Add one entry for every 2apis release. Grouping and ordering are derived from the version.
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: "0.1.16", title: "Miora 空回复与回合错误修复", categories: ["Miora", "网关"],
+    changes: [
+      "空白或只有思考的回复不再标记为成功；云端工具拦截有独立错误，不再误报账号池不可用。",
+      "这两类失败不会自动换号或重发，不放开云端工具执行。",
+      "Miora 的 GPT 6 Astra 达到输出长度限制时返回实际终态，不自动续写付费回合。",
+    ],
+  },
+  {
     version: "0.1.15", title: "管理台版本历史", categories: ["管理台"],
     changes: ["「更新系统」下方新增版本历史，按版本系列分组，可展开查看每次发布的简介和原始发布说明。"],
   },
