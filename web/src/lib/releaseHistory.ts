@@ -8,6 +8,13 @@ export type ReleaseNote = {
 // Add one entry for every 2apis release. Grouping and ordering are derived from the version.
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: "0.1.22", title: "Miora 本地工具实测确认", categories: ["Miora", "验证"],
+    changes: [
+      "记录 v0.1.21 在 Miora 真实上游的 3 轮本地读文件及回传验证。",
+      "本版没有新增功能修复，保留既有工具权限与拦截规则。",
+    ],
+  },
+  {
     version: "0.1.21", title: "Miora 本地工具提案兼容", categories: ["Miora", "工具调用"],
     changes: [
       "本地函数提案带有 id 或 index 时仍可正常转发；网关自行生成调用标识。",
