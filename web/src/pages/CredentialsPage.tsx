@@ -94,6 +94,7 @@ export function CredentialsPage() {
   // 标签编辑对话框：同样存 id，取最新快照
   const [tagsFor, setTagsFor] = useState<string | null>(null);
   const [nicknameFor, setNicknameFor] = useState<string | null>(null);
+  const [refreshFor, setRefreshFor] = useState<string | null>(null);
   // 调度权重对话框：同样存 id，取最新快照
   const [weightFor, setWeightFor] = useState<string | null>(null);
   // Qoder 网页 Cookie 对话框：同样存 id，取最新快照
@@ -459,6 +460,7 @@ export function CredentialsPage() {
     setLimitsFor,
     setTagsFor,
     setNicknameFor,
+    setRefreshFor,
     setWeightFor,
     setWebCookieFor,
     setLoginSecretFor,
@@ -640,6 +642,9 @@ export function CredentialsPage() {
         onGroupsChanged={() => void client.invalidateQueries({ queryKey: ["admin", session.username, "credential-groups"] })}
         canWrite={canWrite}
         limitsCredential={limitsCredential}
+        refreshCredential={credentials.find((item) => item.id === refreshFor) ?? null}
+        setRefreshFor={setRefreshFor}
+        canAuthorize={data?.is_admin === true}
         setLimitsFor={setLimitsFor}
         tagsCredential={tagsCredential}
         setTagsFor={setTagsFor}

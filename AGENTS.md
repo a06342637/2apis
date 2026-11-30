@@ -2,7 +2,9 @@
 
 全局约束见 `~/.claude/CLAUDE.md`（opencode 经 `~/.config/opencode/AGENTS.md` 软链读取）；本文件更具体，冲突以本文件为准。
 
-## 质量门槛（提交前必须全部通过）
+## 质量门槛（合并与发布前 GitHub Actions 必须全部通过）
+
+- 全量检查交给 GitHub Actions。本机按改动范围做针对性验证，合并和发布前查对应提交的 CI 结果。
 
 - 后端：`uv run ruff check src tests scripts` + `uv run pytest -q --cov=src --cov-report=term --cov-fail-under=100`
   - 行/分支覆盖率 100% 硬门槛；新增/修改代码必须带测试，缺口一律补测试；禁止用 pragma/排除给「该测没测」业务分支达标。例外（必须注释为何不可达）：
