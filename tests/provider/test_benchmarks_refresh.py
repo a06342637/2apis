@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
+from pathlib import Path
 
 import pytest
 
 from src import main
-from src.benchmarks import load_catalog_snapshot, save_catalog
+from src.auth.session import create_session_token
+from src.benchmarks import catalog_path, load_catalog_snapshot, save_catalog
 from src.config import Settings
 from src.db.conn import Database
 from src.db.crypto import CredentialCipher
 from src.db.migrate import apply_schema
 from src.db.repo import CredentialRepository
 from tests.helpers.constants import SECRET
+from tests.provider._benchmarks_support import OR_PAYLOAD
 from tests.provider._benchmarks_support import benchmarks_app as _benchmarks_app
 from tests.provider._benchmarks_support import price_app as _price_app
 
@@ -70,29 +74,66 @@ async def test_refresh_openrouter_catalog_rejects_empty(tmp_path, monkeypatch):
     assert app.state.model_benchmarks == {"glm-5.3": {"source": "openrouter",
                                                       "intelligence_index": 1.0}}
 
-async def test_startup_warm_model_catalog_only_when_missing(caplog):
-    """启动预热：无落盘快照时才补拉一次，有快照直接跳过（不打上游）。"""
+async def test_startup_warm_model_catalog_uses_freshness(caplog):
+    """有新鲜快照不出网；缺失、无时间或过期则刷新。"""
     calls: list[str] = []
 
     async def refresh():
         calls.append("ran")
         return {"models": 1}
 
-    # 有表：直接返回，不拉
-    await main._warm_model_catalog(refresh, {"m": (1.0, 2.0, 1.0)})
+    table = {"m": (1.0, 2.0, 1.0)}
+    await main._warm_model_catalog(refresh, table, time.time(), 3600)
     assert calls == []
-
-    # 无表：补拉一次
-    await main._warm_model_catalog(refresh, {})
-    assert calls == ["ran"]
+    await main._warm_model_catalog(refresh, table, time.time() - 7200, 3600)
+    await main._warm_model_catalog(refresh, table, None, 3600)
+    await main._warm_model_catalog(refresh, {}, None, 3600)
+    assert calls == ["ran"] * 3
 
     # 补拉失败只记日志，不抛
     async def failing():
         raise RuntimeError("boom")
 
     with caplog.at_level("WARNING"):
-        await main._warm_model_catalog(failing, {})
+        await main._warm_model_catalog(failing, {}, None, 3600)
     assert any("启动预热模型目录失败" in r.getMessage() for r in caplog.records)
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_startup_revalidates_stale_catalog_and_keeps_the_snapshot_on_error(tmp_path, monkeypatch,
+                                                                        fails):
+    from fastapi.testclient import TestClient
+
+    saved_at = time.time() - 3 * 86400
+    old = {"old-model": (1.0, 2.0, 0.1)}
+    save_catalog(str(tmp_path), old, {}, {})
+    path = Path(catalog_path(str(tmp_path)))
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    path.write_text(json.dumps(payload | {"saved_at": saved_at}), encoding="utf-8")
+    calls = []
+
+    async def fetch(url):
+        calls.append(url)
+        if fails:
+            raise RuntimeError("catalog test outage")
+        return OR_PAYLOAD
+
+    monkeypatch.setattr(main, "fetch_openrouter_models", fetch)
+    app = _price_app(tmp_path)
+    assert app.state.price_saved_at == saved_at
+    with TestClient(app) as client:
+        async def wait():
+            await app.state.catalog_warmup_task
+
+        client.portal.call(wait)
+        client.cookies.set("coding2api_session", create_session_token("root", SECRET))
+        assert client.get("/api/nav-badges").json()["model_catalog_stale"] is fails
+        state = app.state.task_runner.status.get("openrouter_catalog")
+        assert state.ok is (not fails)
+        assert (app.state.price_table == old) is fails
+        assert (app.state.price_saved_at == saved_at) is fails
+        assert (load_catalog_snapshot(str(tmp_path))[3] == saved_at) is fails
+    assert len(calls) == 1
+
 
 def test_app_restores_catalog_snapshot_and_estimates_cost(tmp_path):
     """启动回灌落盘模型目录：新写入的明细立刻能估出成本（零上游请求）。"""
@@ -130,6 +171,7 @@ def test_app_restore_catalog_failure_is_logged(tmp_path, monkeypatch, caplog):
 def test_openrouter_catalog_task_status_and_interval(tmp_path):
     from fastapi.testclient import TestClient
 
+    save_catalog(str(tmp_path), {"m": (1.0, 2.0, 0.1)}, {}, {})
     app = _price_app(tmp_path)
     with TestClient(app):
         status = {item["key"]: item for item in app.state.task_runner.task_status()}

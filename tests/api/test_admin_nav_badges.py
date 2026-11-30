@@ -71,13 +71,15 @@ def test_operator_gets_credentials_upstream_catalog_not_admin_items(admin_client
 
 def test_admin_gets_all_keys(admin_client):
     """admin：全量 key。"""
-    _app, client = admin_client
+    app, client = admin_client
+    _finish_catalog_warmup(app, client)
 
     body = client.get(PATH).json()
 
     assert set(body) == {"credentials", "api_keys", "alerts", "tasks", "users",
                          "upstream", "upstream_level", "model_catalog_stale"}
-    assert body["alerts"] == 0 and body["tasks"] == 0 and body["users"] == 0
+    # The offline OpenRouter fixture returns an empty catalog; the startup failure is visible.
+    assert body["alerts"] == 0 and body["tasks"] == 1 and body["users"] == 0
 
 
 def test_credentials_counts_disabled_and_exhausted_only(admin_client):
@@ -119,10 +121,19 @@ def test_alerts_counts_only_unresolved(admin_client):
     assert body["alerts"] == 2
 
 
+def _finish_catalog_warmup(app, client):
+    async def wait():
+        await app.state.catalog_warmup_task
+
+    client.portal.call(wait)
+
+
 def test_tasks_counts_last_failed_enabled_only(admin_client):
     """任务角标 = 上次真跑失败且启用；从未运行（None）与已关闭的不计。"""
     app, client = admin_client
+    _finish_catalog_warmup(app, client)
     runner = app.state.task_runner
+    runner.status.record("openrouter_catalog", started_at=1.0, ok=True, report=None, error=None)
     runner.status.record("quota_probe", started_at=1.0, ok=False, report=None,
                          error="boom")
     runner.status.record("refresh", started_at=1.0, ok=True, report=None, error=None)

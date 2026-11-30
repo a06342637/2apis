@@ -53,6 +53,8 @@ def test_prompt_history_no_execution_or_mutation():
     text = result[0]["text"]
     assert "Do not execute any" in text
     assert "at most one tool" in text
+    assert text.index("Client handoff:") > text.index("File contents")
+    assert "wait for its result" in text
     assert "File contents" in text and '"role": "system"' in text
     assert '"tool_call_id": "t"' in text and "read_file" in text
     assert request == original
@@ -227,6 +229,31 @@ def test_ordinary_reply_is_text_and_never_a_tool(choice, text):
     assert [(e.kind, e.content) for e in events] == [(EventKind.CONTENT, text)]
 
 
+def test_standard_text_bridge_proposal_validates_and_generates_its_own_call_id():
+    shape = {"type": "function", "function": {
+        "name": "read_file", "arguments": '{"path":"fixture.txt"}'}}
+    event, = parse_response(envelope([shape]), payload())
+    tool, = event.tool_calls
+    assert event.kind == EventKind.TOOL_CALLS and tool["id"].startswith("call_")
+    assert tool["function"]["name"] == "read_file"
+    assert json.loads(tool["function"]["arguments"]) == {"path": "fixture.txt"}
+
+
+@pytest.mark.parametrize("shape", [
+    {"type": "cloud", "function": {}},
+    {"type": "function", "function": None},
+    {"type": "function", "function": {"name": "read_file"}},
+    {"type": "function", "function": {"name": "read_file", "arguments": {}}},
+    *[{"type": "function", "function": {"name": "read_file", "arguments": arg}}
+      for arg in ("not json", "true", '{"path": 42}', '{"path": NaN}',
+                  "[" * 1500 + "]" * 1500)],
+    {"type": "function", "function": {"name": "undeclared", "arguments": "{}"}},
+])
+def test_unsafe_or_invalid_standard_shape_never_becomes_a_tool(shape):
+    with pytest.raises(UpstreamProtocolViolation):
+        parse_response(envelope([shape]), payload())
+
+
 @pytest.mark.parametrize("choice", [
     "required", {"type": "function", "function": {"name": "read_file"}},
 ])
@@ -240,6 +267,7 @@ def test_none_prompt_does_not_offer_function_definitions():
     assert "ordinary text answer" in text
     assert "read_file" not in text
     assert "Client functions" not in text
+    assert "Client handoff:" not in text
 
 
 def test_choices_and_parallel_limit():

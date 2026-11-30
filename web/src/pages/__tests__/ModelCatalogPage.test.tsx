@@ -1,7 +1,7 @@
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ModelCatalogPage } from "../ModelCatalogPage";
-import { renderPage, settle, userEvent } from "@/test-utils";
+import { jsonResponse, renderPage, settle, userEvent } from "@/test-utils";
 
 function stubFetch(body: unknown, status = 200) {
   const spy = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
@@ -112,6 +112,51 @@ const CATALOG = { count: 2, models: MODELS };
 describe("ModelCatalogPage（模型列表）", () => {
   beforeEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  it("刷新目录成功后即时更新模型列表和侧栏角标", async () => {
+    let refreshed = false;
+    const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(input), "http://localhost").pathname;
+      if (path === "/api/tasks/openrouter_catalog/run") {
+        expect(init?.method).toBe("POST");
+        refreshed = true;
+        return jsonResponse({ ran: true, last_ok: true, busy: false });
+      }
+      if (path === "/api/nav-badges") return jsonResponse({ model_catalog_stale: !refreshed });
+      if (path === "/api/model-catalog") return jsonResponse({
+        ...CATALOG, total: 2, saved_at: refreshed ? 1_700_001_000 : 1_700_000_000,
+      });
+      return jsonResponse({ data: [], rows: [] });
+    });
+    vi.stubGlobal("fetch", fetcher);
+    renderPage(<ModelCatalogPage />);
+    expect(await screen.findByText("陈旧")).toBeInTheDocument();
+    await userEvent.setup().click(await screen.findByRole("button", { name: "刷新目录" }));
+    expect(await screen.findByTestId("model-catalog-refresh-toast")).toHaveTextContent("已刷新");
+    await waitFor(() => expect(screen.queryByText("陈旧")).not.toBeInTheDocument());
+    expect(fetcher.mock.calls.filter(([url]) => String(url).includes("/api/model-catalog?")))
+      .toHaveLength(2);
+  });
+
+  it.each([
+    [{ ran: false, last_ok: null, busy: true }, 200, "目录正在刷新"],
+    [{ ran: true, last_ok: false, busy: false }, 200, "已保留原目录"],
+    [{ error: { message: "unavailable" } }, 503, "无法运行目录刷新"],
+  ] as const)("目录刷新失败或正在运行时提供对应反馈", async (result, status, label) => {
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) =>
+      String(input).includes("/openrouter_catalog/run")
+        ? jsonResponse(result, status) : jsonResponse({ ...CATALOG, total: 2, data: [], rows: [] })));
+    renderPage(<ModelCatalogPage />);
+    await userEvent.setup().click(await screen.findByRole("button", { name: "刷新目录" }));
+    expect(await screen.findByTestId("model-catalog-refresh-toast")).toHaveTextContent(label);
+  });
+
+  it("操作员可查看目录但没有管理员刷新按钮", async () => {
+    stubCatalog(MODELS);
+    renderPage(<ModelCatalogPage />, { username: "operator", role: "operator" });
+    expect(await screen.findByTestId("model-catalog-table")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "刷新目录" })).not.toBeInTheDocument();
   });
 
   it("渲染模型明细：名称 / id / 模态 / 能力 / 知识与刊例价", async () => {

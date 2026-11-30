@@ -677,7 +677,7 @@ def test_lifespan_starts_task_runner_in_background(monkeypatch, tmp_path):
     from tests.helpers.auth import isolated_settings
 
     class FakeRunner:
-        """只实现 lifespan 用到的面：start / stop（与 state 引用）。"""
+        """只实现 lifespan 用到的面：start / stop / 目录预热。"""
 
         def __init__(self):
             self.start_entered = asyncio.Event()
@@ -695,6 +695,9 @@ def test_lifespan_starts_task_runner_in_background(monkeypatch, tmp_path):
         async def stop(self):
             self.stopped = True
             self.stop_after_start = self.start_exited
+
+        async def run_task(self, key):
+            assert key == "openrouter_catalog"
 
     fake = FakeRunner()
     monkeypatch.setattr("src.main.build_runner", lambda *a, **k: fake)

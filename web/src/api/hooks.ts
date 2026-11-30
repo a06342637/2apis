@@ -184,8 +184,13 @@ export function useRunTask(username?: string) {
   const client = useQueryClient();
   return useMutation({
     mutationFn: (key: string) => api.runTask(key),
-    onSuccess: () => {
+    onSuccess: (_result, key) => {
       void client.invalidateQueries({ queryKey: adminKey(username, "tasks") });
+      if (key === "openrouter_catalog") {
+        void client.invalidateQueries({ queryKey: adminKey(username, "model-catalog") });
+        void client.invalidateQueries({ queryKey: adminKey(username, "model-catalog-page") });
+        void client.invalidateQueries({ queryKey: adminKey(username, "nav-badges") });
+      }
     },
   });
 }

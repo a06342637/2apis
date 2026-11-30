@@ -392,16 +392,10 @@ async def _warm_model_list(services) -> None:
         logger.warning("启动预热模型列表失败: %s", error)
 
 
-async def _warm_model_catalog(refresh, table: dict) -> None:
-    """后台补 OpenRouter 模型目录：仅在**没有落盘快照**时立即拉一次。
-
-    与原先 `_warm_price_table` / `_warm_benchmark_table` 同一口径：有快照就交给
-    周期任务（上游变动少，24 小时一次足够），没有快照（首次部署 / 快照损坏 /
-    升级后新引入的文件缺失）时若不补，成本与能力分要等到下一轮
-    `OPENROUTER_CATALOG_MINUTES` 才可用。放后台跑不阻塞启动；失败仅记日志
-    （成本与分数显示 — 而已，不影响聊天）。
-    """
-    if table:
+async def _warm_model_catalog(refresh, table: dict, saved_at: float | None,
+                              interval_seconds: float) -> None:
+    """后台更新缺失或已到期的目录；拉取失败时沿用上一份真实快照。"""
+    if table and saved_at is not None and time.time() - saved_at < interval_seconds:
         return
     try:
         await refresh()
@@ -946,10 +940,10 @@ def build_app(settings: Settings | None = None, *, providers: dict | None = None
         # 不内联 await 的原因：zen 免费层探活最慢的模型可占十几秒，内联会让应用
         # 在这段时间里不响应 /health，容器存活探针可能误判；动态拉取失败仅记日志。
         app_.state.model_warmup_task = asyncio.create_task(_warm_model_list(services_))
-        # 价表 / 能力分 / 模型明细同理：仅在无落盘快照时后台补拉一次，避免首次
-        # 部署的成本与分数空窗到下一轮（默认 24 小时后）。
-        app_.state.catalog_warmup_task = asyncio.create_task(
-            _warm_model_catalog(_refresh_model_catalog, price_table))
+        # 过期快照也在启动后刷新；走同一个任务入口，与手动/周期刷新互斥。
+        app_.state.catalog_warmup_task = asyncio.create_task(_warm_model_catalog(
+            lambda: runner.run_task("openrouter_catalog"), price_table, app_.state.price_saved_at,
+            max(60, runtime.openrouter_catalog_minutes) * 60))
         # 上游状态页同理：不预热的话运维页在重启后要空等一个周期（默认 5 分钟）
         # 才第一次有数据。放在后台跑（8 个外部端点，不抢启动时间）。
         app_.state.upstream_warmup_task = asyncio.create_task(
