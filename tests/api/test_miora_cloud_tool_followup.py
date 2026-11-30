@@ -39,6 +39,8 @@ class MockMiora:
         self.closed = 0
         self.next_turn = "initial"
         self.local_answer = None
+        self.recovery_reply = None
+        self.recovery_request_id = None
 
     async def handle(self, request):
         if str(request.url) != LINK["url"]:
@@ -59,6 +61,16 @@ class MockMiora:
         stream = self.streams[cid]
         if method is None:
             self.denials.append(frame)
+            if self.next_turn == "native-handoff":
+                failed = update("tool_call_update")
+                failed["params"]["update"].update(toolCallId="native-fixture", status="failed")
+                await stream.queue.put(packet(failed))
+                await stream.queue.put(packet(update("agent_message_chunk", self.recovery_reply)))
+                await stream.queue.put(packet({"jsonrpc": "2.0", "method": "session/endTurn",
+                    "params": {"sessionId": "session", "stopReason": "end_turn"}}))
+                await stream.queue.put(packet({"jsonrpc": "2.0", "id": self.recovery_request_id,
+                                              "result": {"stopReason": "end_turn"}}))
+                return httpx.Response(202)
             if self.denial_failure == "http429":
                 return httpx.Response(429, text="private mock response")
             if self.denial_failure == "disconnect":
@@ -97,6 +109,17 @@ class MockMiora:
             return httpx.Response(200, json={"jsonrpc": "2.0", "id": frame["id"], "result": result})
         prompt = frame["params"]["prompt"][0]["text"]
         self.prompts.append(prompt)
+        if self.next_turn == "native-handoff":
+            self.recovery_request_id = frame["id"]
+            # A proposal generated before the denial is a discarded draft.
+            await stream.queue.put(packet(update("agent_message_chunk", "discarded draft")))
+            pending = update("tool_call")
+            pending["params"]["update"].update(toolCallId="native-fixture", status="pending")
+            await stream.queue.put(packet(pending))
+            permission = self.permission(0)
+            permission["params"]["toolCall"] = {"toolCallId": "native-fixture"}
+            await stream.queue.put(packet(permission))
+            return httpx.Response(202)
         if self.next_turn == "initial":
             text = json.dumps({"content": None, "tool_calls": [{"name": TOOL, "arguments": {}}]})
         elif self.next_turn in ("local-file", "local-file-with-metadata"):
@@ -244,6 +267,12 @@ def test_client_tool_followup_with_native_cloud_attempt(wire_app, anthropic, tur
     assert wire.methods.count("session/cancel") == 1
     assert response.text.count(BLOCKED) == 1
     assert TOOL not in response.text and "mock-permission" not in response.text
+    assert app.state.services.log_repo.flush()
+    logs = client.get("/api/logs", params={"request_id": response.headers["x-request-id"]})
+    assert logs.status_code == 200
+    assert [row["message"] for row in logs.json()["lines"]
+            if row["logger"] == "src.provider.miora.client"] == [
+                "Miora ACP turn blocked: upstream_tool_blocked (client_functions=True)"]
     if status == 422:
         assert response.json()["error"]["code"] == "upstream_tool_blocked"
     else:

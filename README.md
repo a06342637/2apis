@@ -1,10 +1,18 @@
-# 2apis · v0.1.22
+# 2apis · v0.1.23
 
 基于 [RobbsLuo/coding2api](https://github.com/RobbsLuo/coding2api) 二次开发，保留原有渠道，新增 **Miora 多账号模型反代**。原项目作者与 MIT 许可证保留。
 
 ## 未发布
 
 - 添加凭证、完成 OAuth 登录或批量导入后，会自动查询额度。新增账号按顺序逐个查询，关闭导入窗口不影响后台查询。凭证页显示「额度查询中」，查到后自动显示余额；查询失败不按零余额处理，无额度接口的渠道仍显示「无探测」。账号标签可悬浮、聚焦或点击查看全文。
+
+## v0.1.23 Miora 工具交接与分组日志修复
+
+- Chat Completions、Responses、Anthropic Messages 共用 Miora 工具桥，适用于支持声明客户端函数和回传结果的 Agent。原生云工具处于待审批状态时，网关先拒绝权限；只有拒绝回执确认、工具失败且没有执行输出，本轮才可继续返回新生成的客户端函数提案。
+- 提案仍校验函数白名单、参数 schema、tool_choice 和并行限制，由调用端执行。网关不映射云工具名称或参数；拒绝未确认、工具已执行、未完成或没有有效客户端提案时仍明确失败，不重发推理。
+- 批量工具回传及“继续”按调用 ID 使用已有结果。三种 API 均补充同一轮拒绝后读取文件、六个文件批量回传及续轮回归。
+- 拦截按 X-Request-ID 记录固定错误码及是否提供客户端函数；未提供的文件、终端等 ACP 回调返回 Method not found。日志不记录工具参数或文件路径。
+- 分组 Key 选号失败时，渠道从该 Key 的账号快照归因，并保留请求时的分组名称。CodeArts 分组不再被默认候选顺序误记成 CodeBuddy；没有匹配渠道时显示未归属。实际重试仍限定在 Key 的账号集合内。
 
 ## v0.1.22 Miora 本地工具实测确认
 
@@ -362,7 +370,7 @@ docker compose up -d --build
 docker compose exec coding2api python scripts/create_user.py admin --role admin
 ```
 
-拉镜像：`docker compose pull`（或 `docker pull ghcr.io/a06342637/2apis:v0.1.22`，同时支持 Linux AMD64 / ARM64）。tag `v*` 推 main → `.github/workflows/publish.yml` → 发 `<tag>`、`:latest` 和 `:sha-<commit>`。有公网 IP 的 VPS 要 https → 见「[公网部署](#公网部署docker--caddy-自动-https)」。
+拉镜像：`docker compose pull`（或 `docker pull ghcr.io/a06342637/2apis:v0.1.23`，同时支持 Linux AMD64 / ARM64）。tag `v*` 推 main → `.github/workflows/publish.yml` → 发 `<tag>`、`:latest` 和 `:sha-<commit>`。有公网 IP 的 VPS 要 https → 见「[公网部署](#公网部署docker--caddy-自动-https)」。
 
 ## 用户与角色
 

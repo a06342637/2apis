@@ -24,8 +24,8 @@ from src.provider.miora.client import (
     MioraClient,
     MioraHTTPError,
     catalog_models,
-    cloud_tool_requested,
     default_tier,
+    native_tool_update,
     validate_acp_link,
     validate_payload,
 )
@@ -266,13 +266,19 @@ async def test_fail_closed_and_cancel(acp, api, monkeypatch, failure):
 
 
 @pytest.mark.parametrize("emitted", [False, True])
-async def test_cloud_tool_block_cancels_without_replaying_turn(acp, api, emitted):
+@pytest.mark.parametrize("with_tools", [False, True])
+async def test_cloud_tool_block_cancels_without_replaying_turn(
+    acp, api, caplog, emitted, with_tools
+):
     requests, transport = api
     credential = MioraCredential("long", uid="account")
     acp.frames = ([update("agent_thought_chunk", "progress")] if emitted else []) + [
-        update("tool_call"), update("agent_message_chunk", "must not escape"),
+        update("tool_call", "private native tool arguments"),
+        update("agent_message_chunk", "must not escape"),
     ]
-    payload = {"messages": [], "tools": [{"type": "function", "function": {"name": "add"}}]}
+    payload = {"messages": []}
+    if with_tools:
+        payload["tools"] = [{"type": "function", "function": {"name": "add"}}]
     seen = []
     async with httpx.AsyncClient(transport=transport) as http:
         client = MioraClient(short_client=http, stream_client=http)
@@ -280,6 +286,9 @@ async def test_cloud_tool_block_cancels_without_replaying_turn(acp, api, emitted
             async for event in client.stream_chat(credential, payload, "hy4flash-free"):
                 seen.append(event.kind)
         assert blocked.value.error_code == "upstream_tool_blocked"
+        assert caplog.messages == [
+            f"Miora ACP turn blocked: upstream_tool_blocked (client_functions={with_tools})"
+        ]
         assert seen == ([EventKind.REASONING] if emitted else [])
         assert sum(r.url.path.endswith("/sessions") for r in requests) == 2
         assert [method for method, _ in acp.calls].count("session/prompt") == 1
@@ -1037,7 +1046,7 @@ def test_catalog_bad_locale_falls_back(locales):
     ],
 )
 def test_cloud_tool_is_not_client_tool(frame, expected):
-    assert cloud_tool_requested(frame) == expected
+    assert (native_tool_update(frame) is not None) is expected
 
 
 def test_retired_chat_model_and_its_tier_are_not_returned():

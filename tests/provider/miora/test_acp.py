@@ -411,14 +411,16 @@ async def test_post_eof_and_colliding_server_request_does_not_count_as_rpc_resul
         await incoming.queue.put(packet({"jsonrpc": "2.0", "method": "session/endTurn",
                                          "params": {"sessionId": "s", "stopReason": "end_turn"}}))
         return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=packet({
-            "jsonrpc": "2.0", "id": 1, "method": "client/callback", "params": {}}))
+            "jsonrpc": "2.0", "id": 1, "method": "fs/read_text_file",
+            "params": {"path": "private-fixture.txt"}}))
 
     async with (httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client,
                 AcpConnection(client, URL, "private") as connection):
         frames = [frame async for frame in connection.rpc_frames(
             "session/prompt", {"sessionId": "s"})]
         assert frames[-1]["result"] == {"stopReason": "end_turn"}
-    assert replies[0]["result"]["outcome"]["outcome"] == "cancelled"
+    assert replies == [{"jsonrpc": "2.0", "id": 1,
+                        "error": {"code": -32601, "message": "Method not found"}}]
 
 
 async def test_sse_notification_response_does_not_mark_a_prompt_eof():

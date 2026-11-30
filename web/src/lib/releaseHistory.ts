@@ -8,6 +8,15 @@ export type ReleaseNote = {
 // Add one entry for every 2apis release. Grouping and ordering are derived from the version.
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: "0.1.23", title: "Miora 工具交接与分组日志修复", categories: ["Miora", "工具调用", "分组"],
+    changes: [
+      "Chat Completions、Responses 与 Anthropic Messages 共用工具桥，适用于支持客户端函数的 Agent。",
+      "确认原生工具权限已拒绝且工具失败后，本轮可返回新的客户端函数提案；仍校验名称和参数，由调用端执行。",
+      "批量回传和继续使用已有结果。拒绝未确认、原生工具已执行或没有有效提案时仍报错，不自动重发。",
+      "分组 Key 选号失败时保留该 Key 的渠道和分组，CodeArts 分组不再被误记成 CodeBuddy。",
+    ],
+  },
+  {
     version: "0.1.22", title: "Miora 本地工具实测确认", categories: ["Miora", "验证"],
     changes: [
       "记录 v0.1.21 在 Miora 真实上游的 3 轮本地读文件及回传验证。",

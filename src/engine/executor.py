@@ -946,10 +946,17 @@ class Executor:
         `provider="-"`）。收窄后的候选按声明顺序取第一个：那是「本该服务它」
         的渠道，也是运维该去查的那个。
 
-        候选必然非空：`_select` 在无注册上游时先抛 `NoProviderForModel`，
-        走到 `_pick` 返回 None 的分支时注册集已校验过。
+        指定账号/分组的 Key 只从当前账号快照归因，不能使用全池渠道顺序。
+        快照中没有匹配渠道时保留横杠；未限定账号时沿用候选渠道顺序。
         """
-        return observed if observed != "-" else self._registered(target)[0]
+        if observed != "-":
+            return observed
+        registered = self._registered(target)
+        scope = _candidate_scope.get()
+        if scope is not None and scope.bound:
+            scoped_providers = {row.provider for row in scope.rows}
+            return next((pid for pid in registered if pid in scoped_providers), "-")
+        return registered[0]
 
     def _upstream_model(self, provider_id: str, model: str,
                         credential_id: str | None = None) -> str:

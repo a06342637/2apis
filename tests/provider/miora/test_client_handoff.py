@@ -1,0 +1,139 @@
+"""A denied native attempt may recover only through a new caller function proposal."""
+
+import json
+
+import httpx
+import pytest
+
+from src.provider.base import EventKind, UpstreamProtocolViolation
+from src.provider.miora.acp import AcpPermissionDenied
+from src.provider.miora.client import MAX_NATIVE_TOOL_ATTEMPTS, MioraClient, MioraCloudToolBlocked
+from src.provider.miora.credential import MioraCredential
+from tests.provider.miora.test_client import acp as acp
+from tests.provider.miora.test_client import api as api
+from tests.provider.miora.test_client import update
+
+PAYLOAD = {"messages": [], "tools": [{"type": "function", "function": {
+    "name": "read", "parameters": {"type": "object", "properties": {
+        "path": {"type": "string"}}, "required": ["path"], "additionalProperties": False}}}]}
+PROPOSAL = json.dumps({"content": None, "tool_calls": [
+    {"name": "read", "arguments": {"path": "caller-fixture.txt"}}]})
+FINISH = {"result": {"stopReason": "end_turn"}}
+
+
+def native(kind="tool_call", tool_id="native-fixture", status="pending", **fields):
+    frame = update(kind)
+    frame["params"]["update"].update(toolCallId=tool_id, status=status, **fields)
+    return frame
+
+
+def denied(tool_id="native-fixture"):
+    return [native(tool_id=tool_id), AcpPermissionDenied(tool_id),
+            native("tool_call_update", tool_id, "failed")]
+
+
+async def collect(acp, api, frames, payload=None):
+    _, transport = api
+    acp.frames = frames
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = MioraClient(short_client=http, stream_client=http)
+        return [event async for event in client.stream_chat(
+            MioraCredential("long", uid="account"),
+            PAYLOAD if payload is None else payload, "hy4flash-free")]
+
+
+@pytest.mark.parametrize("attempts", [1, MAX_NATIVE_TOOL_ATTEMPTS])
+async def test_confirmed_denials_yield_only_fresh_caller_proposal(acp, api, caplog, attempts):
+    frames = [update("agent_message_chunk", "discard this draft")]
+    for index in range(attempts):
+        frames += [native(tool_id=str(index)), AcpPermissionDenied(str(index)),
+                   update("agent_message_chunk", "discard pending draft"),
+                   update("agent_thought_chunk", "discard pending reasoning"),
+                   update("usage_update"), native("tool_call_update", str(index), "failed")]
+    frames += [update("agent_message_chunk", PROPOSAL), FINISH]
+    events = await collect(acp, api, frames)
+    assert [event.kind for event in events] == [EventKind.TOOL_CALLS, EventKind.FINISH]
+    call = events[0].tool_calls[0]
+    assert call["function"]["name"] == "read"
+    assert json.loads(call["function"]["arguments"]) == {"path": "caller-fixture.txt"}
+    assert call["id"].startswith("call_") and call["id"] not in map(str, range(attempts))
+    assert events[-1].finish_reason == "tool_calls"
+    assert [method for method, _ in acp.calls].count("session/prompt") == 1
+    assert not any(method == "session/cancel" for method, _ in acp.calls)
+    assert not any("upstream_tool_blocked" in message for message in caplog.messages)
+
+
+@pytest.mark.parametrize("bad", [
+    native(tool_id=None), native(tool_id=1), native(tool_id=""), native(tool_id="x" * 257),
+    native(status="in_progress"), native(status="completed"), native(status=None),
+    native(rawOutput={"result": "private"}), native(content=[{"type": "text", "text": "private"}]),
+    native("tool_call_update", status="failed"),
+    native("tool_call_update", status="completed"),
+])
+async def test_unproven_native_attempts_fail_closed(acp, api, bad):
+    with pytest.raises(MioraCloudToolBlocked):
+        await collect(acp, api, [bad, update("agent_message_chunk", PROPOSAL), FINISH])
+    assert [method for method, _ in acp.calls].count("session/cancel") == 1
+
+
+@pytest.mark.parametrize("frames", [
+    [native(), native()],
+    [native(), native("tool_call_update", status="failed")],
+    [native(), AcpPermissionDenied("wrong"), native("tool_call_update", status="failed")],
+    [native(), AcpPermissionDenied("native-fixture"),
+     native("tool_call_update", status="in_progress")],
+    [native(), AcpPermissionDenied("native-fixture"),
+     native("tool_call_update", status="failed", rawOutput="private")],
+    [native(), AcpPermissionDenied("native-fixture"),
+     native("tool_call_update", status="failed", content=[{"type": "text", "text": "private"}])],
+    [*denied(), native("tool_call_update", status="failed")],
+    [native(), FINISH], [native(), {"error": {"code": -32603}}], [native()],
+    [native() | {"params": {"update": {"sessionUpdate": "tool_call",
+                                       "toolCallId": "native-fixture", "status": "pending"}}}],
+    [frame for index in range(MAX_NATIVE_TOOL_ATTEMPTS + 1) for frame in denied(str(index))],
+])
+async def test_invalid_native_sequences_never_emit_buffered_proposals(acp, api, frames):
+    with pytest.raises(MioraCloudToolBlocked):
+        await collect(acp, api, frames + [update("agent_message_chunk", PROPOSAL), FINISH])
+
+
+@pytest.mark.parametrize("response", [
+    "", "a native attempt was denied", json.dumps({"content": "done", "tool_calls": []}),
+    json.dumps({"content": None, "tool_calls": [
+        {"name": "miora_generate_image", "arguments": {"prompt": "fixture"}}]}),
+])
+async def test_recovery_requires_caller_tools_not_prose_or_gateway_media(acp, api, response):
+    payload = PAYLOAD | {"tools": PAYLOAD["tools"] + [{"type": "function", "function": {
+        "name": "miora_generate_image", "parameters": {"type": "object"}}}]}
+    with pytest.raises(MioraCloudToolBlocked):
+        await collect(acp, api, [*denied(), update("agent_message_chunk", response), FINISH],
+                      payload)
+
+
+@pytest.mark.parametrize("payload", [{"messages": []}, PAYLOAD | {"tool_choice": "none"}])
+async def test_no_tool_choice_cannot_recover_native_attempt(acp, api, payload):
+    with pytest.raises(MioraCloudToolBlocked):
+        await collect(acp, api, [*denied(), update("agent_message_chunk", PROPOSAL), FINISH],
+                      payload)
+
+
+@pytest.mark.parametrize("response", [
+    '{"content":null,"tool_calls":[{"name":"undeclared","arguments":{}}]}',
+    '{"content":null,"tool_calls":[{"name":"read","arguments":{"path":42}}]}',
+])
+async def test_recovery_still_validates_name_and_schema(acp, api, response):
+    with pytest.raises(UpstreamProtocolViolation):
+        await collect(acp, api, [*denied(), update("agent_message_chunk", response), FINISH])
+
+
+async def test_irrelevant_denial_and_foreign_session_are_not_current_attempts(acp, api):
+    foreign = native()
+    foreign["params"]["sessionId"] = "other"
+    events = await collect(acp, api, [AcpPermissionDenied("unobserved"), foreign,
+                                    update("agent_message_chunk", PROPOSAL), FINISH])
+    assert events[-1].finish_reason == "tool_calls"
+
+
+async def test_unresolved_native_without_terminal_is_blocked(acp, api):
+    with pytest.raises(MioraCloudToolBlocked):
+        await collect(acp, api, [native()])
