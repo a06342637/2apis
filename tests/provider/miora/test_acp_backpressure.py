@@ -186,7 +186,8 @@ async def test_callback_http_failure_propagates_without_queueing_back_to_consume
         for index in range(4):
             connection._queue.put_nowait(update(index))
         with pytest.raises(AcpHTTPError):
-            await asyncio.wait_for(connection._reject_request({"id": "callback"}), .1)
+            await asyncio.wait_for(connection._reject_request({
+                "id": "callback", "method": "session/request_permission"}), .1)
         assert connection._queue.qsize() == 4
 
 

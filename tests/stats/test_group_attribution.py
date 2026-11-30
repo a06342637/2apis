@@ -80,7 +80,9 @@ def test_snapshot_handles_missing_metadata_and_multiple_bound_groups():
         assert decode_group_attribution(event_group_attribution("account")) == [
             {"id": "one", "name": "one"}, {"id": "two", "name": "two"}]
         assert event_group_attribution("other") == "[]"
-        assert event_group_attribution(None) == "[]"
+        expected = [{"id": "one", "name": "one"}, {"id": "two", "name": "two"}]
+        assert decode_group_attribution(event_group_attribution(None)) == expected
+        assert decode_group_attribution(event_group_attribution("-")) == expected
         set_api_key_group_scope(None)
         assert event_group_attribution("account") is None
         assert decode_group_attribution(None) is None

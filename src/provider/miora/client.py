@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import time
 import uuid
@@ -21,6 +22,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from ...media.auto import NAMES as GATEWAY_MEDIA_TOOLS
 from ..base import (
     ErrKind,
     Event,
@@ -43,7 +45,7 @@ from ..lazy_clients import LazyClients
 from ..model_policy import model_retired
 from ..proxy import SHORT_TIMEOUT, STREAM_TIMEOUT
 from .access import model_access
-from .acp import AcpConnection, AcpHTTPError
+from .acp import AcpConnection, AcpHTTPError, AcpPermissionDenied
 from .credential import MioraCredential, jwt_subject
 from .credits import PACKS_API, credit_packages, next_expiring_credit
 from .events import classify_status, parse_update
@@ -55,7 +57,10 @@ API = "/api/ai"
 PROJECT_TITLE = "2apis API workspace"
 MAX_ACCOUNTS = 128
 MAX_TOOL_RESPONSE_CHARS = 8 * 1024 * 1024
+MAX_NATIVE_TOOL_ATTEMPTS = 16
 CHAT_QUEUE_TIMEOUT_SECONDS = 60.0
+
+logger = logging.getLogger(__name__)
 
 
 class MioraQueueTimeout(UpstreamProtocolViolation):
@@ -73,6 +78,51 @@ class MioraCloudToolBlocked(UpstreamTurnFailure):
 
     error_code = "upstream_tool_blocked"
     status_code = 422
+
+
+@dataclass(slots=True)
+class _ToolHandoff:
+    """Wait only for a proven denial; never map native tool names or arguments."""
+
+    allowed: bool
+    attempts: dict[str, str] = field(default_factory=dict)
+    pending: int = 0
+
+    def deny(self, tool_id: str) -> None:
+        if self.attempts.get(tool_id) == "pending":
+            self.attempts[tool_id] = "denied"
+
+    def observe(self, update: dict) -> None:
+        tool_id = update.get("toolCallId")
+        if not isinstance(tool_id, str) or not 0 < len(tool_id) <= 256:
+            raise self.blocked()
+        if update["sessionUpdate"] == "tool_call":
+            if (not self.allowed or update.get("status") != "pending"
+                    or tool_id in self.attempts or len(self.attempts) >= MAX_NATIVE_TOOL_ATTEMPTS
+                    or update.get("rawOutput") is not None or update.get("content")):
+                raise self.blocked()
+            self.attempts[tool_id] = "pending"
+            self.pending += 1
+            return
+        if (self.attempts.get(tool_id) != "denied" or update.get("status") != "failed"
+                or update.get("rawOutput") is not None or update.get("content")):
+            raise self.blocked()
+        self.attempts[tool_id] = "failed"
+        self.pending -= 1
+
+    def validate_recovery(self, events: list[Event]) -> None:
+        # Do not treat cloud output/prose as a substitute for a fresh caller proposal.
+        # Media functions injected by the gateway must not execute as a recovery action.
+        calls = [call for event in events for call in (event.tool_calls or [])]
+        if not calls or any(call["function"]["name"] in GATEWAY_MEDIA_TOOLS.values()
+                            for call in calls):
+            raise self.blocked()
+
+    def blocked(self) -> MioraCloudToolBlocked:
+        logger.warning("Miora ACP turn blocked: upstream_tool_blocked "
+                       "(client_functions=%s)", self.allowed)
+        return MioraCloudToolBlocked(
+            "Miora requested cloud tool execution; the gateway blocked it")
 
 
 class MioraEmptyResponse(UpstreamTurnFailure):
@@ -501,6 +551,7 @@ class MioraClient(LazyClients):
             f"{API}/cloud-agent/runtimes/{account.runtime_id}/update-effort",
             body={"effort": payload.get("reasoning_effort") or "medium"})
         tools = bool(payload.get("tools"))
+        handoff = _ToolHandoff(tools and payload.get("tool_choice") != "none")
         text: list[str] = []
         text_length = 0
         has_reply = False
@@ -517,14 +568,27 @@ class MioraClient(LazyClients):
                 async with aclosing(connection.rpc_frames("session/prompt", {
                         "sessionId": session, "prompt": prompt})) as frames:
                     async for frame in frames:
+                        if isinstance(frame, AcpPermissionDenied):
+                            handoff.deny(frame.tool_call_id)
+                            continue
                         params = frame.get("params")
                         if (isinstance(params, dict)
                                 and params.get("sessionId") not in (None, session)):
                             continue
-                        if cloud_tool_requested(frame):
-                            raise MioraCloudToolBlocked(
-                                "Miora requested cloud tool execution; the gateway blocked it")
+                        update = native_tool_update(frame)
+                        if update is not None:
+                            if params.get("sessionId") != session:
+                                raise handoff.blocked()
+                            handoff.observe(update)
+                            # Discard any draft before the native attempt or while it was pending.
+                            text.clear()
+                            text_length = 0
+                            continue
                         for event in parse_update(frame):
+                            if handoff.pending and event.kind != EventKind.USAGE:
+                                if event.kind in (EventKind.FINISH, EventKind.ERROR):
+                                    raise handoff.blocked()
+                                continue
                             if tools and event.kind == EventKind.CONTENT:
                                 text_length += len(event.content or "")
                                 if text_length > MAX_TOOL_RESPONSE_CHARS:
@@ -543,11 +607,16 @@ class MioraClient(LazyClients):
             finally:
                 if finish is None:
                     await connection.notify("session/cancel", {"sessionId": session})
+        if handoff.pending:
+            raise handoff.blocked()
         if finish is None:
             raise UpstreamIncompleteResponse("Miora 对话缺少终态")
         if tools:
             response = "".join(text)
             events = parse_response(response, payload) if response.strip() else []
+            if handoff.attempts:
+                handoff.validate_recovery(events)
+                logger.info("Miora ACP native denial followed by a validated caller proposal")
             for event in events:
                 if event.kind == EventKind.TOOL_CALLS:
                     finish = Event(kind=EventKind.FINISH, finish_reason="tool_calls")
@@ -636,13 +705,16 @@ def cloud_tools_auto_approved(loaded: dict) -> bool:
     )
 
 
-def cloud_tool_requested(frame: dict) -> bool:
+def native_tool_update(frame: dict) -> dict | None:
     params = frame.get("params")
     if frame.get("method") != "session/update" or not isinstance(params, dict):
-        return False
+        return None
     meta = params.get("_meta")
     namespace = meta.get("codebuddy.ai") if isinstance(meta, dict) else None
     if isinstance(namespace, dict) and namespace.get("mode") == "history":
-        return False
+        return None
     update = params.get("update")
-    return isinstance(update, dict) and update.get("sessionUpdate") == "tool_call"
+    if (isinstance(update, dict)
+            and update.get("sessionUpdate") in ("tool_call", "tool_call_update")):
+        return update
+    return None

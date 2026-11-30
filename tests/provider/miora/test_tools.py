@@ -63,6 +63,32 @@ def test_prompt_history_no_execution_or_mutation():
     assert "at most one tool" not in prepare_prompt(payload())[0]["text"]
 
 
+@pytest.mark.parametrize("continue_message", [False, True])
+def test_parallel_client_read_batch_resumes_original_task(continue_message):
+    paths = [rf"C:\DshFixture\file-{i}.txt" for i in range(6)]
+    calls = [{"id": f"call_fixture_{i}", "type": "function", "function": {
+        "name": "read_file", "arguments": json.dumps({"path": path})}}
+        for i, path in enumerate(paths)]
+    outcomes = [{"role": "tool", "tool_call_id": call["id"],
+                 "content": f"<path>{path}</path>\n<content>{i}: sample</content>"}
+                for i, (call, path) in enumerate(zip(calls, paths, strict=True))]
+    history = [
+        {"role": "user", "content": "Review the fixture files."},
+        {"role": "user", "content": "继续"},
+        {"role": "assistant", "content": "Reading the fixtures.", "tool_calls": calls},
+        *outcomes,
+    ]
+    if continue_message:
+        history.append({"role": "user", "content": "继续"})
+    text = prepare_prompt(payload(messages=history))[0]["text"]
+    messages, handoff = text.split("\nConversation JSON:\n", 1)[1].split("\nClient handoff:", 1)
+    assert json.loads(messages) == history
+    assert "Match each tool_call_id to its earlier assistant call" in handoff
+    assert "Do not repeat a successful call" in handoff
+    assert "return only a declared caller function" in handoff
+    assert "instead of invoking a native tool" in handoff
+
+
 def test_output_budget():
     assert "within 50 tokens" in prepare_prompt({"max_tokens": 50})[0]["text"]
     assert (

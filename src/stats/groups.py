@@ -29,11 +29,13 @@ def capture_group_scope(group_ids: tuple[str, ...],
 
 
 def event_group_attribution(credential_id: str | None) -> str | None:
+    """选中账号时记录交集；选号失败时保留本请求的 Key 分组。"""
     scope = get_api_key_group_scope()
     if scope is None:
         return None
     return json.dumps([{"id": group_id, "name": name} for group_id, name, members in scope
-                       if credential_id in members], ensure_ascii=False, separators=(",", ":"))
+                       if credential_id in (None, "-") or credential_id in members],
+                      ensure_ascii=False, separators=(",", ":"))
 
 
 def decode_group_attribution(raw: str | None) -> list[dict[str, str]] | None:

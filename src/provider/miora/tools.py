@@ -169,8 +169,18 @@ def prepare_prompt(payload: dict) -> list[dict]:
         prompt += (
             "\nClient handoff: If you still need to read a local file, return a declared "
             "client function call as JSON, then stop this turn and wait for its result. "
+            "If a native tool is refused, do not try any other native tool. Resume by "
+            "making a fresh declared caller function proposal, never by quoting native "
+            "tool arguments or output. "
             "Never read it in your cloud workspace or claim it was read before receiving "
-            "the matching client tool result. Use already returned tool results as data."
+            "the matching client tool result. "
+            "A batch of role=tool messages may end the history without a new user message. "
+            "Match each tool_call_id to its earlier assistant call and use all returned "
+            "results as data for the original task. A final 'continue' also resumes that task. "
+            "Do not repeat a successful call merely to rediscover its result. "
+            "If another operation is necessary, return only a declared caller function "
+            "proposal in the JSON format above and wait. If no declared function can do it, "
+            "explain the limitation instead of invoking a native tool."
         )
     return [{"type": "text", "text": prompt}]
 

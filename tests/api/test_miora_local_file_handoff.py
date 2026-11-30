@@ -10,8 +10,8 @@ from tests.api.test_miora_integration import api_headers, import_account, wait_f
 
 
 @pytest.mark.parametrize("protocol", ["chat", "anthropic", "responses"])
-@pytest.mark.parametrize("after_block", [False, True], ids=["direct", "after-cloud-block"])
-def test_caller_reads_fixture_and_returns_result(wire_app, tmp_path, protocol, after_block):
+@pytest.mark.parametrize("mode", ["direct", "after-cloud-block", "same-turn-recovery"])
+def test_caller_reads_fixture_and_returns_result(wire_app, tmp_path, protocol, mode):
     app, client, wire = wire_app
     import_account(client)
     wait_for_probes(app, client)
@@ -33,6 +33,8 @@ def test_caller_reads_fixture_and_returns_result(wire_app, tmp_path, protocol, a
         body.update(messages=[message], tools=[{"type": "function", "function": {
             "name": "read", "parameters": schema}}])
     offset = 0
+    after_block = mode == "after-cloud-block"
+    recovery = mode == "same-turn-recovery"
     if after_block:
         wire.next_turn = "cloud-only"
         blocked = client.post(path, headers=headers, json=body)
@@ -44,12 +46,18 @@ def test_caller_reads_fixture_and_returns_result(wire_app, tmp_path, protocol, a
         assert wire.methods.count("session/cancel") == 1 and not wire.streams
         offset = 1
     wire.next_turn = "local-file-with-metadata" if after_block else "local-file"
+    if recovery:
+        wire.next_turn = "native-handoff"
+        wire.recovery_reply = json.dumps({"content": None, "tool_calls": [
+            {"name": "read", "arguments": {"path": "fixture.txt"}}]})
     first = client.post(path, headers=headers, json=body | {"stream": True})
     assert first.status_code == 200, first.text
     assert first.headers["content-type"].startswith("text/event-stream")
     data = [json.loads(line[6:]) for line in first.text.splitlines()
             if line.startswith("data: {")]
-    assert "Client handoff:" in wire.prompts[offset] and len(wire.denials) == offset
+    denials = int(after_block or recovery)
+    assert "Client handoff:" in wire.prompts[offset] and len(wire.denials) == denials
+    assert "discarded draft" not in first.text and "native-fixture" not in first.text
     assert "upstream-fixture-id" not in first.text
     if protocol == "anthropic":
         call = next(row["content_block"] for row in data
@@ -91,5 +99,5 @@ def test_caller_reads_fixture_and_returns_result(wire_app, tmp_path, protocol, a
     second = client.post(path, headers=headers, json=body)
     assert second.status_code == 200 and content in second.text, second.text
     assert len(wire.prompts) == 2 + offset and content in wire.prompts[-1]
-    assert len(wire.denials) == wire.methods.count("session/cancel") == offset
+    assert len(wire.denials) == denials and wire.methods.count("session/cancel") == offset
     assert not wire.streams

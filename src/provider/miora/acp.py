@@ -56,6 +56,22 @@ class _PromptPostEOF:
     request_id: int
 
 
+@dataclass(frozen=True, slots=True)
+class AcpPermissionDenied:
+    """Local signal: the transport acknowledged our cancellation, not an upstream frame."""
+
+    tool_call_id: str
+
+
+def _denied_tool_id(frame: dict, session_id: str) -> str | None:
+    params = frame.get("params")
+    if not isinstance(params, dict) or params.get("sessionId") != session_id:
+        return None
+    tool = params.get("toolCall")
+    tool_id = tool.get("toolCallId") if isinstance(tool, dict) else None
+    return tool_id if isinstance(tool_id, str) and 0 < len(tool_id) <= 256 else None
+
+
 async def jsonrpc_frames(response: httpx.Response) -> AsyncIterator[dict]:
     async for frame in iter_frames(response.aiter_bytes()):
         if frame.event not in ("", "message"):
@@ -208,8 +224,13 @@ class AcpConnection:
 
     async def _reject_request(self, frame: dict) -> None:
         """从不授权云端工具代替客户端执行；未知扩展按 JSON-RPC 拒绝。"""
-        result = {"outcome": {"outcome": "cancelled"}}
-        response = {"jsonrpc": "2.0", "id": frame["id"], "result": result}
+        response = {"jsonrpc": "2.0", "id": frame["id"]}
+        if frame["method"] == "session/request_permission":
+            response["result"] = {"outcome": {"outcome": "cancelled"}}
+        else:
+            # The gateway advertises no filesystem, terminal, or other client callbacks.
+            # Never answer those with a successful result meant for a permission request.
+            response["error"] = {"code": -32601, "message": "Method not found"}
         await self._post(response)
 
     async def notify(self, method: str, params: dict) -> None:
@@ -228,7 +249,8 @@ class AcpConnection:
                     event.kind in (EventKind.CONTENT, EventKind.REASONING)
                     for event in parse_update(frame)))
 
-    async def rpc_frames(self, method: str, params: dict) -> AsyncIterator[dict]:
+    async def rpc_frames(self, method: str, params: dict) -> AsyncIterator[
+            dict | AcpPermissionDenied]:
         self._next_id += 1
         request_id = self._next_id
         request = {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}
@@ -277,6 +299,9 @@ class AcpConnection:
                                     "Miora could not confirm delivery of the cloud-tool denial"
                                 ) from None
                             permission_denied = True
+                            tool_id = _denied_tool_id(frame, session_id)
+                            if tool_id is not None:
+                                yield AcpPermissionDenied(tool_id)
                         else:
                             async with asyncio.timeout_at(deadline):
                                 await self._reject_request(frame)
@@ -341,6 +366,8 @@ class AcpConnection:
         result: dict | None = None
         async with aclosing(self.rpc_frames(method, params)) as frames:
             async for frame in frames:
+                # Control RPCs never report prompt permission denials.
+                assert isinstance(frame, dict)
                 if "error" in frame:
                     raise UpstreamProtocolViolation("Miora ACP 控制请求失败")
                 value = frame.get("result")
