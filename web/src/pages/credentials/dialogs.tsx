@@ -5,6 +5,7 @@ import { BatchImportDialog } from "../../components/BatchImportDialog";
 import { CredentialLimitsDialog } from "../../components/CredentialLimitsDialog";
 import { CredentialLoginSecretDialog } from "../../components/CredentialLoginSecretDialog";
 import { CredentialNicknameDialog } from "../../components/CredentialNicknameDialog";
+import { CredentialRefreshDialog } from "../../components/CredentialRefreshDialog";
 import { CredentialTagsDialog } from "../../components/CredentialTagsDialog";
 import { CredentialWebCookieDialog } from "../../components/CredentialWebCookieDialog";
 import { CredentialWeightDialog } from "../../components/CredentialWeightDialog";
@@ -16,6 +17,9 @@ import { CredentialWeightDialog } from "../../components/CredentialWeightDialog"
  */
 export function CredentialDialogs({
   canWrite,
+  canAuthorize,
+  refreshCredential,
+  setRefreshFor,
   limitsCredential,
   setLimitsFor,
   tagsCredential,
@@ -44,6 +48,9 @@ export function CredentialDialogs({
   onGroupsChanged,
 }: {
   canWrite: boolean;
+  canAuthorize: boolean;
+  refreshCredential: Credential | null;
+  setRefreshFor: (id: string | null) => void;
   limitsCredential: Credential | null;
   setLimitsFor: (id: string | null) => void;
   tagsCredential: Credential | null;
@@ -73,6 +80,16 @@ export function CredentialDialogs({
 }) {
   return (
     <>
+      {canWrite && refreshCredential && (
+        <CredentialRefreshDialog key={refreshCredential.id} credential={refreshCredential}
+          canAuthorize={canAuthorize} onClose={() => setRefreshFor(null)}
+          onSaved={(message) => {
+            setRefreshFor(null);
+            showNotice(message);
+            void refresh();
+          }} />
+      )}
+
       {canWrite && limitsCredential && (
         <CredentialLimitsDialog
           credential={limitsCredential}

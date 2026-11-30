@@ -1,5 +1,11 @@
 # Coding2API 设计文档
 
+## 2apis v0.1.24 账号凭证重新提取
+
+- `POST /api/credentials/{id}/refresh` 主动续签单个账号，复用维护队列、凭证锁和轮转落库流程。响应只报告结果。
+- `PUT /api/credentials/{id}/credential` 验证渠道和凭证格式后原位替换。若新旧凭证提供可比对的上游身份，拒绝账号不一致的更新。
+- 管理员也可启动带 `credential_id` 的渠道授权。轮询、粘贴回调和 TRAE 浏览器回调均绑定目标账号，验证同一上游身份后就地保存并安排额度探测。
+
 ## 2apis v0.1.23：Miora 工具交接与分组日志修复
 
 - Chat Completions、Responses、Anthropic Messages 统一走文本函数桥，不根据 Agent 名称分支。每轮发送完整保序历史，批量工具回传按调用 ID 消费已有结果；“继续”延续原任务，不重复成功调用。

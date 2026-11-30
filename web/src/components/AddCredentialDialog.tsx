@@ -18,7 +18,7 @@ import { Button, Field, Input, Notice, Select, Tabs, Textarea } from "../ui";
 import { CredentialLoginLink } from "./CredentialLoginLink";
 
 /** 支持「登录渠道账号」按钮的渠道（有 poll / callback / paste 轨道的渠道）。 */
-const LOGIN_PROVIDERS: Provider[] = [
+export const LOGIN_PROVIDERS: Provider[] = [
   "codebuddy",
   "codebuddy_intl",
   "trae",
@@ -61,7 +61,7 @@ const IMPORT_TEMPLATES: Partial<Record<Provider, string>> = {
   miora: '{\n  "authToken": "",\n  "refreshToken": ""\n}',
 };
 
-function MioraImportHelp() {
+export function MioraImportHelp({ replacing = false }: { replacing?: boolean }) {
   const [copyLabel, setCopyLabel] = useState("点击代码复制");
   const command = 'copy(JSON.stringify({authToken:localStorage.getItem("authToken"),refreshToken:localStorage.getItem("refreshToken")},null,2))';
   return (
@@ -78,10 +78,10 @@ function MioraImportHelp() {
         <code className="block select-text whitespace-pre-wrap break-all">{command}</code>
         <span className="mt-1 block text-[11px] text-primary" role="status">{copyLabel}</span>
       </button>
-      <p>
+      {!replacing && <p>
         多账号请分别登录、逐个导入，或使用「批量导入」。同一账号重登会更新已有凭证。
         模型列表由上游动态加载，可在 Playground 选择或用 <code>模型名@miora</code> 指定渠道。
-      </p>
+      </p>}
     </div>
   );
 }

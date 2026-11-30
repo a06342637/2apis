@@ -1063,6 +1063,7 @@ def build_app(settings: Settings | None = None, *, providers: dict | None = None
     # 按发起人分键：单槽全局态会被两个管理员的并发登录互相覆盖，
     # 把 A 的凭证记到 B 名下。回调不带 state，故用会话 Cookie 认发起人。
     app.state.pending_callbacks = {}
+    app.state.callback_replacements = {}
     app.state.login_throttle = LoginThrottle()
     # 上游状态页快照（纯内存）：任务就地替换，路由每请求现读。
     app.state.upstream_status = upstream_status_store

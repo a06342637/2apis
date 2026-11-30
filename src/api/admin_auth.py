@@ -29,8 +29,8 @@ from ..config import Settings
 from ..provider.base import AuthResult
 from ..provider.trae.callback import login_trace_id
 from ..webapp.security import session_cookie_secure
-from .authorize import PENDING_CALLBACK_TTL_SECONDS
-from .credential_login import save_login_credential
+from .authorize import PENDING_CALLBACK_TTL_SECONDS, CallbackReplacement
+from .credential_login import replace_credential, save_login_credential
 from .deps import (
     SESSION_COOKIE,
     Principal,
@@ -187,8 +187,37 @@ async def _complete_callback_paste(services: Services, pending: dict[str, tuple[
     return AuthResult(credential_data=data, nickname=str(data.get("nickname") or ""))
 
 
+def _oauth_owner(username: str, credential_id: str) -> str:
+    # The OAuth store binds each reservation to this owner before giving its state to the UI.
+    return f"{username}:{credential_id}" if credential_id else username
+
+
+def _callback_replacement(request: Request, username: str, provider_id: str,
+                          state: str, credential_id: str) -> CallbackReplacement:
+    replacement = request.app.state.callback_replacements.get(username)
+    if (provider_id != "trae" or replacement is None or replacement.state != state
+            or replacement.credential_id != credential_id
+            or time.monotonic() - replacement.started_at > PENDING_CALLBACK_TTL_SECONDS):
+        raise InvalidRequest("重新授权会话已失效，请重新获取登录链接。")
+    return replacement
+
+
 def create_router(services: Services) -> APIRouter:
     router = APIRouter()
+
+    async def finish_upstream_login(principal: Principal, provider_id: str,
+                                    result: AuthResult, target: str) -> dict:
+        if target:
+            await replace_credential(services, target, provider_id,
+                                     result.credential_data, oauth=True)
+            credential_id, merged = target, True
+        else:
+            credential_id, merged = await save_login_credential(
+                services, provider_id=provider_id, credential_data=result.credential_data,
+                nickname=result.nickname, added_by=principal.username)
+        _record_oauth_import(services, principal, provider_id, credential_id, merged=merged)
+        services.schedule_probe(credential_id)
+        return {"status": "success", "credential_id": credential_id, "merged": merged}
 
     @router.post("/api/auth/login")
     async def login(request: Request, payload: dict,
@@ -313,15 +342,19 @@ def create_router(services: Services) -> APIRouter:
                                   principal=Depends(principal_from_request)):
         require_admin(principal)
         provider_id = str(payload.get("provider") or "")
+        target = str(payload.get("credential_id") or "")
+        if target and services.credentials.provider_of(target) != provider_id:
+            raise InvalidRequest("当前账号已不存在或渠道不匹配。")
         if provider_id in services.upstream_auth:
             oauth = services.upstream_auth[provider_id]
+            owner = _oauth_owner(principal.username, target)
             # `force_login`（换账号）只有支持它的渠道认：浏览器里还留着上一个
             # 账号的上游会话时，不先登出就会被云端直接放行成「同一个账号再登
             # 一遍」，用户点了「新增账号」却始终拿不到另一条凭证。
-            session = (await oauth.start(principal.username,
+            session = (await oauth.start(owner,
                                          force_login=bool(payload.get("force_login")))
                        if "force_login" in inspect.signature(oauth.start).parameters
-                       else await oauth.start(principal.username))
+                       else await oauth.start(owner))
         else:
             provider = services.registry.get(provider_id)
             builder = getattr(provider, "start_auth", None)
@@ -332,34 +365,43 @@ def create_router(services: Services) -> APIRouter:
             # 并发登录互相覆盖，把 A 的凭证记到 B 名下；按用户名分键后，
             # 同网段的人也无法用自己的 refreshToken 顶掉别人进行中的登录。
             pending = request.app.state.pending_callbacks
-            pending[principal.username] = (time.monotonic(), session.state)
+            started_at = time.monotonic()
+            pending[principal.username] = (started_at, session.state)
+            replacements = request.app.state.callback_replacements
+            if target:
+                replacements[principal.username] = CallbackReplacement(
+                    session.state, target, started_at)
+            else:
+                replacements.pop(principal.username, None)
             # 回调轨道没有本地轮询：登录结果由 /authorize 落库后由前端查凭证列表
         return {"flow": session.flow, "state": session.state, "auth_url": session.auth_url,
                 "interval": session.interval, "callback_url": session.callback_url}
 
     @router.post("/api/auth/upstream/poll")
-    async def upstream_auth_poll(payload: dict,
+    async def upstream_auth_poll(request: Request, payload: dict,
                                  _csrf: None = Depends(csrf_protected),
                                  principal=Depends(principal_from_request)):
         require_admin(principal)
         provider_id = str(payload.get("provider") or "")
         state = str(payload.get("state") or "")
+        target = str(payload.get("credential_id") or "")
         oauth = services.upstream_auth.get(provider_id)
         if oauth is None:
+            if target:
+                replacement = _callback_replacement(request, principal.username, provider_id,
+                                                    state, target)
+                if replacement.outcome is None:
+                    return {"status": "pending"}
+                if replacement.outcome:
+                    raise InvalidRequest(replacement.outcome)
+                return {"status": "success", "credential_id": target, "merged": True}
             raise InvalidRequest(f"provider {provider_id!r} does not support polling login")
-        result = await oauth.poll(state, principal.username)
+        result = await oauth.poll(state, _oauth_owner(principal.username, target))
         if result is None:
             return {"status": "pending"}
         # 登录成功：直接落库，绝不在响应里回传 token。
         # 同一上游账号再次登录 = 更新既有凭证，避免池子里出现重复账号。
-        credential_id, merged = await save_login_credential(
-            services, provider_id=provider_id,
-            credential_data=result.credential_data,
-            nickname=result.nickname, added_by=principal.username)
-        _record_oauth_import(services, principal, provider_id, credential_id,
-                             merged=merged)
-        services.schedule_probe(credential_id)
-        return {"status": "success", "credential_id": credential_id, "merged": merged}
+        return await finish_upstream_login(principal, provider_id, result, target)
 
     @router.post("/api/auth/upstream/cancel")
     async def upstream_auth_cancel(request: Request, payload: dict,
@@ -368,6 +410,7 @@ def create_router(services: Services) -> APIRouter:
         require_admin(principal)
         provider_id = str(payload.get("provider") or "")
         state = str(payload.get("state") or "")
+        target = str(payload.get("credential_id") or "")
         oauth = services.upstream_auth.get(provider_id)
         if oauth is None:
             # callback 轨道（TRAE）没有上游轮询会话可取消，但要清掉待完成
@@ -379,9 +422,10 @@ def create_router(services: Services) -> APIRouter:
             if (provider_id in services.registry and entry is not None
                     and (not state or entry[1] == state)):
                 pending.pop(principal.username, None)
+                request.app.state.callback_replacements.pop(principal.username, None)
                 return {"cancelled": True}
             raise InvalidRequest("provider does not support polling login")
-        cancelled = oauth.store.cancel(state, principal.username)
+        cancelled = oauth.store.cancel(state, _oauth_owner(principal.username, target))
         return {"cancelled": cancelled}
 
     @router.post("/api/auth/upstream/complete")
@@ -405,21 +449,27 @@ def create_router(services: Services) -> APIRouter:
         provider_id = str(payload.get("provider") or "")
         raw_url = str(payload.get("url") or "")
         state = str(payload.get("state") or "")
+        target = str(payload.get("credential_id") or "")
         oauth = services.upstream_auth.get(provider_id)
         completer = getattr(oauth, "complete_callback", None)
+        replacement = None
         if oauth is not None and callable(completer):
-            result = await completer(raw_url, state, principal.username)
+            result = await completer(raw_url, state, _oauth_owner(principal.username, target))
         else:
+            if target or principal.username in request.app.state.callback_replacements:
+                replacement = _callback_replacement(
+                    request, principal.username, provider_id, state, target)
             result = await _complete_callback_paste(
                 services, request.app.state.pending_callbacks,
                 principal.username, provider_id, raw_url, state)
-        credential_id, merged = await save_login_credential(
-            services, provider_id=provider_id,
-            credential_data=result.credential_data,
-            nickname=result.nickname, added_by=principal.username)
-        _record_oauth_import(services, principal, provider_id, credential_id,
-                             merged=merged)
-        services.schedule_probe(credential_id)
-        return {"status": "success", "credential_id": credential_id, "merged": merged}
+        if replacement is None:
+            return await finish_upstream_login(principal, provider_id, result, target)
+        try:
+            response = await finish_upstream_login(principal, provider_id, result, target)
+        except InvalidRequest as error:
+            replacement.outcome = str(error)
+            raise
+        replacement.outcome = ""
+        return response
 
     return router

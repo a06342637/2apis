@@ -4,17 +4,20 @@ from __future__ import annotations
 
 import hmac
 import time
+from dataclasses import dataclass
 from html import escape
 
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 
 from ..audit.actions import ACTION_CREDENTIAL_IMPORT
+from ..auth.rbac import ROLE_ADMIN
 from ..auth.session import SESSION_COOKIE, verify_session_token
 from ..compat.openai.errors import error_payload
+from ..compat.openai.request import InvalidRequest
 from ..provider.trae.callback import login_trace_id
 from ..provider.trae.events import UpstreamProtocolViolation
-from .credential_login import save_login_credential
+from .credential_login import replace_credential, save_login_credential
 from .deps import Services
 
 # 待完成回调的有效期：/authorize 无鉴权（浏览器 302 不带 key），长期挂着
@@ -22,6 +25,14 @@ from .deps import Services
 # 换句话说，谁都能把自己的凭证塞进池子（落库归属还是发起登录的管理员）。
 # 10 分钟足够走完一次浏览器登录。
 PENDING_CALLBACK_TTL_SECONDS = 600
+
+
+@dataclass(slots=True)
+class CallbackReplacement:
+    state: str
+    credential_id: str
+    started_at: float
+    outcome: str | None = None
 
 # 浏览器回调落在 JSON 上会被当成「什么也没发生」：用户看不到成功也看不到
 # 失败原因（issue #21 的「不回调，也没报错」）。顶层导航带 `Accept: text/html`
@@ -189,17 +200,34 @@ def create_router(services: Services) -> APIRouter:
                 "回调参数里没有 refreshToken，TRAE 没有把登录结果带回来，请重新登录。")
         # 先消费 pending，防止并发回调重复兑换同一登录
         pending.pop(username, None)
+        replacement = request.app.state.callback_replacements.get(username)
+        if replacement is not None and (not services.users.is_active(username)
+                                        or services.users.role_of(username) != ROLE_ADMIN):
+            replacement.outcome = "发起人已失去管理员权限，请重新授权。"
+            return _failure(request, "admin only", replacement.outcome)
         try:
             credential_data = await provider.complete_callback(raw, state)
         except UpstreamProtocolViolation as error:
+            if replacement is not None:
+                replacement.outcome = error.public_message
             return _failure(
                 request, error.public_message,
                 f"换取 TRAE 凭证失败：{error.public_message}",
                 code="invalid_credential")
-        credential_id, merged = await save_login_credential(
-            services, provider_id="trae", credential_data=credential_data,
-            nickname=str(credential_data.get("nickname") or ""),
-            added_by=username)
+        if replacement is None:
+            credential_id, merged = await save_login_credential(
+                services, provider_id="trae", credential_data=credential_data,
+                nickname=str(credential_data.get("nickname") or ""),
+                added_by=username)
+        else:
+            credential_id, merged = replacement.credential_id, True
+            try:
+                await replace_credential(services, credential_id, "trae",
+                                         credential_data, oauth=True)
+            except InvalidRequest as error:
+                replacement.outcome = str(error)
+                return _failure(request, str(error), str(error))
+            replacement.outcome = ""
         # 审计：OAuth 落库的凭证与手工导入同 action，否则「谁什么时候把号
         # 塞进池子」在审计页上只剩手工导入那一条（见 admin_auth 的
         # `_record_oauth_import`，两边口径一致）。

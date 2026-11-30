@@ -26,6 +26,7 @@ import type {
   ModelStats,
   CredentialStats,
   ProbeResult,
+  Provider,
   ProviderStats,
   Role,
   SessionInfo,
@@ -369,6 +370,14 @@ export const api = {
     request<{ ok: boolean }>(`/api/credentials/${id}`, { method: "DELETE" }),
   probeCredential: (id: string) =>
     request<ProbeResult>(`/api/credentials/${id}/probe`, { method: "POST" }),
+  refreshCredential: (id: string) =>
+    request<{ ok: boolean }>(`/api/credentials/${encodeURIComponent(id)}/refresh`, {
+      method: "POST",
+    }, BATCH_TIMEOUT_MS),
+  replaceCredential: (id: string, provider: Provider, credential: Record<string, unknown>) =>
+    request<{ ok: boolean }>(`/api/credentials/${encodeURIComponent(id)}/credential`, {
+      method: "PUT", ...json({ provider, credential }),
+    }),
   /** 设置 / 清除凭证限额护栏（整体替换；全关时后端删行）。 */
   setCredentialLimits: (id: string, limits: CredentialLimitsInput) =>
     request<{ limits: CredentialLimits | null }>(`/api/credentials/${id}/limits`, {
@@ -440,25 +449,25 @@ export const api = {
   // ------------------------------------------------------------ 渠道登录
   /** 发起渠道登录。`forceLogin`：先登出上游，用于新增另一个账号（避免云端
    *  直接复用浏览器里现有的会话，把「新增」变成「同一个账号再登一遍」）。 */
-  upstreamStart: (provider: string, forceLogin = false) =>
+  upstreamStart: (provider: string, forceLogin = false, credentialId?: string) =>
     request<UpstreamAuthStart>("/api/auth/upstream/start", {
       method: "POST",
-      ...json({ provider, force_login: forceLogin }),
+      ...json({ provider, force_login: forceLogin, credential_id: credentialId }),
     }),
-  upstreamPoll: (provider: string, state: string) =>
+  upstreamPoll: (provider: string, state: string, credentialId?: string) =>
     request<UpstreamAuthPoll>("/api/auth/upstream/poll", {
       method: "POST",
-      ...json({ provider, state }),
+      ...json({ provider, state, credential_id: credentialId }),
     }),
-  upstreamCancel: (provider: string, state: string) =>
+  upstreamCancel: (provider: string, state: string, credentialId?: string) =>
     request<{ cancelled: boolean }>("/api/auth/upstream/cancel", {
       method: "POST",
-      ...json({ provider, state }),
+      ...json({ provider, state, credential_id: credentialId }),
     }),
-  upstreamComplete: (provider: string, state: string, url: string) =>
+  upstreamComplete: (provider: string, state: string, url: string, credentialId?: string) =>
     request<{ status: "success"; credential_id: string; merged?: boolean }>("/api/auth/upstream/complete", {
       method: "POST",
-      ...json({ provider, state, url }),
+      ...json({ provider, state, url, credential_id: credentialId }),
     }),
 
   // ------------------------------------------------------------- API Key

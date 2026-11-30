@@ -36,7 +36,7 @@ export const LOGIN_LINK_TIMEOUT_MS = 20000;
 
 export function useLoginLink(provider: Provider, registry: LoginLinkCancelRegistry,
   callbacks: { onNotice: (message: string) => void; onImported: (message: string) => void },
-  disabled: boolean) {
+  disabled: boolean, credentialId?: string) {
   const [row, setRow] = useState<Row>(initial);
   const rowRef = useRef(row);
   rowRef.current = row;
@@ -48,6 +48,7 @@ export function useLoginLink(provider: Provider, registry: LoginLinkCancelRegist
   const loadingTimer = useRef<number | null>(null);
   const loadingStarted = useRef(0);
   const [loadingSeconds, setLoadingSeconds] = useState(0);
+  const target: [string?] = credentialId ? [credentialId] : [];
   const clearLoadingTimer = () => {
     if (loadingTimer.current !== null) window.clearTimeout(loadingTimer.current);
     loadingTimer.current = null;
@@ -77,7 +78,7 @@ export function useLoginLink(provider: Provider, registry: LoginLinkCancelRegist
     sessionRef.current = null;
     clearTimer(session);
     patch({ ...initial(), hint: pending ? "已取消链接登录。" : "" });
-    if (session) await api.upstreamCancel(provider, session.state).catch(() => undefined);
+    if (session) await api.upstreamCancel(provider, session.state, ...target).catch(() => undefined);
   };
 
   useEffect(() => {
@@ -88,14 +89,14 @@ export function useLoginLink(provider: Provider, registry: LoginLinkCancelRegist
       delete registry[provider];
       void cancel();
     };
-  }, [provider, registry]);
+  }, [provider, registry, credentialId]);
 
   const succeeded = (session: Session, merged?: boolean) => {
     if (!owned(session)) return;
     generation.current += 1;
     clearTimer(session);
     sessionRef.current = null;
-    const message = loginSuccessNotice(merged);
+    const message = credentialId ? "已重新提取并更新当前账号凭证。" : loginSuccessNotice(merged);
     patch({ state: "", callback: "", waiting: false, completing: false, hint: message, tone: "ok" });
     callbackRef.current.onNotice(message);
     callbackRef.current.onImported(message);
@@ -116,12 +117,12 @@ export function useLoginLink(provider: Provider, registry: LoginLinkCancelRegist
     }
     const work = (async () => {
       try {
-        if (session.flow === "callback") {
+        if (session.flow === "callback" && !credentialId) {
           const result = await api.credentials();
           if (owned(session) && newLoginCredential(
             result.credentials, session.before, provider, session.viewer)) succeeded(session);
         } else {
-          const result = await api.upstreamPoll(provider, session.state);
+          const result = await api.upstreamPoll(provider, session.state, ...target);
           if (owned(session) && result.status === "success") succeeded(session, result.merged);
         }
       } catch (caught) {
@@ -157,14 +158,14 @@ export function useLoginLink(provider: Provider, registry: LoginLinkCancelRegist
     }, LOGIN_LINK_TIMEOUT_MS);
     loadingTimer.current = timer;
     try {
-      if (previous) await api.upstreamCancel(provider, previous.state).catch(() => undefined);
+      if (previous) await api.upstreamCancel(provider, previous.state, ...target).catch(() => undefined);
       if (!mounted.current || generation.current !== id) return;
-      const baseline = provider === "trae" ? await api.credentials() : null;
+      const baseline = provider === "trae" && !credentialId ? await api.credentials() : null;
       if (!mounted.current || generation.current !== id) return;
-      const started = await api.upstreamStart(provider, forceLogin);
+      const started = await api.upstreamStart(provider, forceLogin, ...target);
       if (!mounted.current || generation.current !== id) {
         if (typeof started.state === "string" && started.state) {
-          await api.upstreamCancel(provider, started.state).catch(() => undefined);
+          await api.upstreamCancel(provider, started.state, ...target).catch(() => undefined);
         }
         return;
       }
@@ -172,7 +173,7 @@ export function useLoginLink(provider: Provider, registry: LoginLinkCancelRegist
       if (!authUrl || typeof started.state !== "string" || !started.state
           || !["poll", "callback", "paste"].includes(started.flow)) {
         if (typeof started.state === "string" && started.state) {
-          await api.upstreamCancel(provider, started.state).catch(() => undefined);
+          await api.upstreamCancel(provider, started.state, ...target).catch(() => undefined);
         }
         if (!mounted.current || generation.current !== id) return;
         patch({ loading: false, hint: "授权地址或登录会话无效，请刷新链接重试。", tone: "err" });
@@ -228,8 +229,8 @@ export function useLoginLink(provider: Provider, registry: LoginLinkCancelRegist
     try {
       await session.checking;
       if (!owned(session)) return;
-      const result = url ? await api.upstreamComplete(provider, session.state, url)
-        : await api.upstreamPoll(provider, session.state);
+      const result = url ? await api.upstreamComplete(provider, session.state, url, ...target)
+        : await api.upstreamPoll(provider, session.state, ...target);
       if (!owned(session)) return;
       if (result.status === "success") succeeded(session, result.merged);
       else {

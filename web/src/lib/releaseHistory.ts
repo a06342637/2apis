@@ -8,6 +8,13 @@ export type ReleaseNote = {
 // Add one entry for every 2apis release. Grouping and ordering are derived from the version.
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: "0.1.24", title: "账号凭证重新提取", categories: ["凭证管理", "Miora"],
+    changes: [
+      "账号菜单新增「重新提取 Key」，可用已保存的刷新令牌续签、重新授权或粘贴新凭证。",
+      "成功后自动更新当前账号，并保留昵称、标签、分组、限额、历史和手动暂停状态。",
+    ],
+  },
+  {
     version: "0.1.23", title: "Miora 工具交接与分组日志修复", categories: ["Miora", "工具调用", "分组"],
     changes: [
       "Chat Completions、Responses 与 Anthropic Messages 共用工具桥，适用于支持客户端函数的 Agent。",

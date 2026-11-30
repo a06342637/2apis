@@ -13,13 +13,14 @@ import logging
 import time
 from collections.abc import Callable
 
+from ..compat.openai.request import InvalidRequest
 from ..db.crypto import CredentialDecryptError
 from ..db.repo import CredentialRepository
 from ..error_text import error_text
 from ..provider.base import UpstreamReloginRequired
 from ..request_context import credential_scope
 from . import TaskReport
-from .maintenance import MaintenanceQueue, background_slot
+from .maintenance import MaintenanceBusy, MaintenanceQueue, background_slot
 from .pacer import Pacer
 
 logger = logging.getLogger(__name__)
@@ -115,17 +116,46 @@ class RefreshTask:
                         report.skipped += 1
                         continue
                     # shield 的单位必须包含上游轮转与同步落库；取消不能在两者之间丢票。
-                    operation = asyncio.create_task(self._rotate_and_save(
-                        provider, candidate.credential_id, data, report))
-                    self._rotations.add(operation)
-                    try:
-                        await _wait_committed(operation)
-                    finally:
-                        self._rotations.discard(operation)
+                    await self._commit_rotation(provider, candidate.credential_id, data, report)
         return report
 
+    async def refresh_now(self, credential_id: str) -> None:
+        provider_id = self._credentials.provider_of(credential_id) or ""
+        provider = self._providers.get(provider_id)
+        if provider is None or not callable(getattr(provider, "refresh", None)):
+            raise InvalidRequest("此账号无法直接续签，请重新授权或粘贴新凭证。")
+        async with background_slot(self._maintenance, provider_id, credential_id,
+                                   "refresh") as admitted:
+            if not admitted:
+                raise MaintenanceBusy()
+            if self._pacer is not None:
+                await self._pacer.wait_turn()
+            async with self._credentials.edit_lock(credential_id):
+                data = self._credentials.credential_data(credential_id)
+                if data is None or self._stopping:
+                    raise InvalidRequest("账号已移除或服务正在停止，请刷新页面。")
+                credential = provider.credential_from(data)
+                if (not credential.refresh_token
+                        or not getattr(credential, "is_oauth", True)
+                        or not getattr(credential, "dpop_private_jwk", True)):
+                    raise InvalidRequest("当前凭证无法直接续签，请重新授权或粘贴新凭证。")
+                failure = await self._commit_rotation(
+                    provider, credential_id, data, TaskReport(), manual=True)
+                if failure:
+                    raise InvalidRequest(failure)
+
+    async def _commit_rotation(self, provider, credential_id: str, data: dict,
+                               report: TaskReport, *, manual: bool = False) -> str | None:
+        operation = asyncio.create_task(self._rotate_and_save(
+            provider, credential_id, data, report, manual=manual))
+        self._rotations.add(operation)
+        try:
+            return await _wait_committed(operation)
+        finally:
+            self._rotations.discard(operation)
+
     async def _rotate_and_save(self, provider, credential_id: str, data: dict,
-                               report: TaskReport) -> None:
+                               report: TaskReport, *, manual: bool = False) -> str | None:
         """由 run_once 的编辑锁保护，停机也先完成票据与凭证状态的同步写入。"""
         try:
             with credential_scope(credential_id):
@@ -136,18 +166,23 @@ class RefreshTask:
             # 固定文案避免上游原文或票据被回显；失效状态也必须在停机前落库。
             self._credentials.mark_relogin_required(credential_id, RELOGIN_REASON)
             report.failed += 1
-            return
+            return "刷新令牌已失效，请重新授权或粘贴新凭证。"
         except Exception as error:  # noqa: BLE001 - 一条失败不阻断其他账号维护
             logger.warning("refresh failed for %s: %s", credential_id, error_text(error))
             report.failed += 1
-            return
+            return "上游续签失败，请稍后重试或粘贴新凭证。"
         try:
-            self._credentials.save_credential_data(credential_id, refreshed)
+            if manual:
+                if not self._credentials.merge_login_credential(credential_id, refreshed):
+                    return "当前账号已不存在。"
+            else:
+                self._credentials.save_credential_data(credential_id, refreshed)
         except Exception as error:  # noqa: BLE001 - 落库失败必须留痕，不能算作刷新成功
             logger.error("refresh credential commit failed for %s: %s",
                          credential_id, error_text(error))
             raise
         report.succeeded += 1
+        return None
 
     async def drain(self) -> None:
         """停机前排空手工触发等非周期路径的活动刷新，仍不取消上游已提交的请求。"""

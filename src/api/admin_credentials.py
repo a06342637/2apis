@@ -59,7 +59,7 @@ from ..sorting import sort_rows
 from ..tags import parse_tags
 from ..tasks.maintenance import MaintenanceBusy
 from .credential_export import encode_credential_export, validate_export_ids
-from .credential_login import DuplicateCredential, save_login_credential
+from .credential_login import DuplicateCredential, replace_credential, save_login_credential
 from .deps import Services, csrf_protected, principal_from_request
 
 logger = logging.getLogger(__name__)
@@ -72,8 +72,7 @@ ACCOUNT_SORT_KEYS = {
 }
 
 # 批量端点支持的动作。刻意只收「已有单条端点」的动作：
-# - `refresh`（token 预刷新）没有单条入口，且一次性 refresh_token 由后台任务
-#   按 skew 窗口驱动，批量强刷会白耗票据；
+# - 刷新令牌是一次性的，因此主动续签只支持逐账号操作；
 # - `delete` 由前端独立二次确认；后端沿用 operator/CSRF 和逐条结果边界。
 BATCH_ACTIONS = frozenset({"probe", "toggle", "checkin", "revive", "delete", "delete_zero"})
 
@@ -906,6 +905,40 @@ def create_router(services: Services) -> APIRouter:
                 credentials.provider_of(credential_id) or "", credential_id, "quota_probe"):
             provider, data = provider_for(credential_id)
             return await probe_credential_once(credentials, provider, data, credential_id)
+
+    @router.post("/api/credentials/{credential_id}/refresh")
+    async def refresh_credential(credential_id: str, request: Request,
+                                 _csrf: None = Depends(csrf_protected),
+                                 principal=Depends(principal_from_request)):
+        require_operator(principal)
+        await request.app.state.task_runner.refresh_credential_now(credential_id)
+        services.audit.record(actor=principal.username, action=ACTION_CREDENTIAL_IMPORT,
+                              target=credential_id, detail="来源 手动续签")
+        schedule_probe(credential_id)
+        return {"ok": True}
+
+    @router.put("/api/credentials/{credential_id}/credential")
+    async def replace_credential_data(credential_id: str, payload: dict,
+                                      _csrf: None = Depends(csrf_protected),
+                                      principal=Depends(principal_from_request)):
+        require_operator(principal)
+        provider_id = credentials.provider_of(credential_id) or ""
+        provider = registry.get(provider_id)
+        if provider is None:
+            raise InvalidRequest("当前账号已不存在或渠道不可用。")
+        if payload.get("provider") != provider_id:
+            raise InvalidRequest("新凭证与当前渠道不匹配。")
+        raw = payload.get("credential")
+        if not isinstance(raw, dict) or not raw:
+            raise InvalidRequest("请提供新凭证。")
+        data = provider.import_credential(raw)
+        if not data:
+            raise InvalidRequest("此渠道需要有效的新凭证，匿名免费层无需提取。")
+        await replace_credential(services, credential_id, provider_id, data)
+        services.audit.record(actor=principal.username, action=ACTION_CREDENTIAL_IMPORT,
+                              target=credential_id, detail=f"上游 {provider_id}；来源 手动替换")
+        schedule_probe(credential_id)
+        return {"ok": True}
 
     @router.post("/api/credentials/{credential_id}/checkin")
     async def checkin_credential(credential_id: str,

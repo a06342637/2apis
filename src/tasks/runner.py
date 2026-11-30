@@ -336,6 +336,9 @@ class TaskRunner:
         """导入后的按账号预刷新：等待共享任务和编辑锁，不走“任务忙就跳过”分支。"""
         return await self._refresh.run_once(credential_id=credential_id)
 
+    async def refresh_credential_now(self, credential_id: str) -> None:
+        await self._refresh.refresh_now(credential_id)
+
     async def run_task(self, key: str) -> dict[str, Any]:
         """手动运行一个后台任务一轮，返回该任务的最新运行态。
 

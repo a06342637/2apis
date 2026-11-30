@@ -19,6 +19,7 @@ import json
 from collections.abc import Callable
 from typing import Any
 
+from ..compat.openai.request import InvalidRequest
 from ..provider.login_identity import login_identities_for
 from .deps import Services
 
@@ -37,6 +38,48 @@ _login_locks: dict[str, asyncio.Lock] = {}
 
 class DuplicateCredential(ValueError):
     """批量导入命中已有账号时跳过，不更新旧凭证。"""
+
+
+def _replacement_identity(provider_id: str, data: dict) -> frozenset[str]:
+    fields = {
+        "codebuddy": ("user_id", "account_uid"),
+        "codebuddy_intl": ("user_id", "account_uid"),
+        "qoder": ("uid",),
+        "trae": ("uid",),
+        "lingxi": ("uid",),
+    }
+    if provider_id in fields:
+        return frozenset(f"{field}:{data[field]}" for field in fields[provider_id]
+                         if data.get(field))
+    return login_identities_for(provider_id, data)
+
+
+async def replace_credential(services: Services, credential_id: str, provider_id: str,
+                             data: dict, *, oauth: bool = False) -> None:
+    """Update only the selected row. OAuth must identify the same upstream account."""
+    credentials = services.credentials
+    async with credentials.edit_lock(credential_id):
+        old = credentials.credential_data(credential_id)
+        if old is None or credentials.provider_of(credential_id) != provider_id:
+            raise InvalidRequest("当前账号已不存在或渠道不匹配。")
+        before = _replacement_identity(provider_id, old)
+        after = _replacement_identity(provider_id, data)
+        matched = before.intersection(after)
+        if before and after and not matched:
+            raise InvalidRequest("新凭证属于其他上游账号，请使用当前账号重新提取。")
+        if oauth and not matched:
+            raise InvalidRequest("上游未提供可核对的账号身份，请粘贴当前账号的新凭证。")
+
+        # Keep account-local settings that are omitted from exports or login responses.
+        settings = set()
+        if matched:
+            settings.update({"web_cookie", "phone", "password", "quota_probe_mode"})
+        if provider_id == "miora":
+            settings.add("project_id")
+        updated = {**data, **{key: old[key] for key in settings
+                             if key in old and not data.get(key)}}
+        if not credentials.merge_login_credential(credential_id, updated):
+            raise InvalidRequest("当前账号已不存在。")
 
 
 def _login_lock(provider_id: str) -> asyncio.Lock:

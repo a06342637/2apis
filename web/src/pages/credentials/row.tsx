@@ -455,6 +455,11 @@ export function Row({
                     <DropdownMenuItem onSelect={() => actions.nickname(credential)}>
                       <Pencil className="size-4" /> 修改昵称
                     </DropdownMenuItem>
+                    {credential.provider !== "kilo" && (
+                      <DropdownMenuItem onSelect={() => actions.refreshCredential(credential)}>
+                        <KeyRound className="size-4" /> 重新提取 Key
+                      </DropdownMenuItem>
+                    )}
                     <DropdownMenuItem onSelect={() => actions.limits(credential)}>
                       <Gauge className="size-4" />
                       {credential.limits || editMeta(credential).allowed_models
