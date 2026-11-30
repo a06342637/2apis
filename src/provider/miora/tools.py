@@ -293,9 +293,11 @@ def _client_call_fields(call: Any) -> tuple[Any, Any]:
         raise _response_error()
     if set(call) == {"name", "arguments"}:
         return call["name"], call["arguments"]
-    if set(call) != {"type", "function"} or call["type"] != "function":
+    if call.keys() - {"type", "function", "id", "index"} or call.get("type") != "function":
         raise _response_error()
-    function = call["function"]
+    # The text bridge owns downstream correlation: ignore upstream IDs and positions.
+    # Only the declared name and schema-validated arguments can become a client proposal.
+    function = call.get("function")
     if not isinstance(function, dict) or set(function) != {"name", "arguments"}:
         raise _response_error()
     arguments = function["arguments"]
