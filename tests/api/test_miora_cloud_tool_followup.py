@@ -99,9 +99,15 @@ class MockMiora:
         self.prompts.append(prompt)
         if self.next_turn == "initial":
             text = json.dumps({"content": None, "tool_calls": [{"name": TOOL, "arguments": {}}]})
-        elif self.next_turn == "local-file":
-            text = json.dumps({"content": None, "tool_calls": [{"type": "function", "function": {
-                "name": "read", "arguments": json.dumps({"path": "fixture.txt"})}}]})
+        elif self.next_turn in ("local-file", "local-file-with-metadata"):
+            call = {"type": "function", "function": {
+                "name": "read", "arguments": json.dumps({"path": "fixture.txt"})}}
+            if self.next_turn == "local-file-with-metadata":
+                call.update(id="upstream-fixture-id", index=7)
+            text = json.dumps({"content": None, "tool_calls": [call]})
+        elif self.next_turn == "cloud-only":
+            await stream.queue.put(packet(self.permission(0)))
+            return httpx.Response(202)
         elif self.next_turn == "local-file-result":
             assert self.local_answer and self.local_answer in prompt
             text = json.dumps({"content": self.local_answer, "tool_calls": []})

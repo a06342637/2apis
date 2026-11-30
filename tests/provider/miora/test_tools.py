@@ -229,18 +229,23 @@ def test_ordinary_reply_is_text_and_never_a_tool(choice, text):
     assert [(e.kind, e.content) for e in events] == [(EventKind.CONTENT, text)]
 
 
-def test_standard_text_bridge_proposal_validates_and_generates_its_own_call_id():
+@pytest.mark.parametrize("metadata", [{}, {"id": "upstream-call", "index": 9}])
+def test_standard_text_bridge_proposal_validates_and_generates_its_own_call_id(metadata):
     shape = {"type": "function", "function": {
-        "name": "read_file", "arguments": '{"path":"fixture.txt"}'}}
+        "name": "read_file", "arguments": '{"path":"fixture.txt"}'}, **metadata}
     event, = parse_response(envelope([shape]), payload())
     tool, = event.tool_calls
     assert event.kind == EventKind.TOOL_CALLS and tool["id"].startswith("call_")
+    assert tool["index"] == 0
     assert tool["function"]["name"] == "read_file"
     assert json.loads(tool["function"]["arguments"]) == {"path": "fixture.txt"}
 
 
 @pytest.mark.parametrize("shape", [
     {"type": "cloud", "function": {}},
+    {"type": "function"},
+    {"type": "function", "function": {"name": "read_file", "arguments": '{"path":"f"}'},
+     "unexpected": True},
     {"type": "function", "function": None},
     {"type": "function", "function": {"name": "read_file"}},
     {"type": "function", "function": {"name": "read_file", "arguments": {}}},

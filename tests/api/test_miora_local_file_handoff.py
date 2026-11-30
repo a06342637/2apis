@@ -10,7 +10,8 @@ from tests.api.test_miora_integration import api_headers, import_account, wait_f
 
 
 @pytest.mark.parametrize("protocol", ["chat", "anthropic", "responses"])
-def test_caller_reads_fixture_and_returns_result(wire_app, tmp_path, protocol):
+@pytest.mark.parametrize("after_block", [False, True], ids=["direct", "after-cloud-block"])
+def test_caller_reads_fixture_and_returns_result(wire_app, tmp_path, protocol, after_block):
     app, client, wire = wire_app
     import_account(client)
     wait_for_probes(app, client)
@@ -31,13 +32,25 @@ def test_caller_reads_fixture_and_returns_result(wire_app, tmp_path, protocol):
         path = "/v1/chat/completions"
         body.update(messages=[message], tools=[{"type": "function", "function": {
             "name": "read", "parameters": schema}}])
-    wire.next_turn = "local-file"
+    offset = 0
+    if after_block:
+        wire.next_turn = "cloud-only"
+        blocked = client.post(path, headers=headers, json=body)
+        assert blocked.status_code == 422, blocked.text
+        assert blocked.json()["error"]["code"] == "upstream_tool_blocked"
+        assert "tool_calls" not in blocked.text and len(wire.prompts) == 1
+        assert wire.denials == [{"jsonrpc": "2.0", "id": "mock-permission-0",
+                                "result": {"outcome": {"outcome": "cancelled"}}}]
+        assert wire.methods.count("session/cancel") == 1 and not wire.streams
+        offset = 1
+    wire.next_turn = "local-file-with-metadata" if after_block else "local-file"
     first = client.post(path, headers=headers, json=body | {"stream": True})
     assert first.status_code == 200, first.text
     assert first.headers["content-type"].startswith("text/event-stream")
     data = [json.loads(line[6:]) for line in first.text.splitlines()
             if line.startswith("data: {")]
-    assert "Client handoff:" in wire.prompts[0] and not wire.denials
+    assert "Client handoff:" in wire.prompts[offset] and len(wire.denials) == offset
+    assert "upstream-fixture-id" not in first.text
     if protocol == "anthropic":
         call = next(row["content_block"] for row in data
                     if row.get("type") == "content_block_start"
@@ -77,5 +90,6 @@ def test_caller_reads_fixture_and_returns_result(wire_app, tmp_path, protocol):
     wire.next_turn = "local-file-result"
     second = client.post(path, headers=headers, json=body)
     assert second.status_code == 200 and content in second.text, second.text
-    assert len(wire.prompts) == 2 and content in wire.prompts[-1]
-    assert not wire.denials and "session/cancel" not in wire.methods
+    assert len(wire.prompts) == 2 + offset and content in wire.prompts[-1]
+    assert len(wire.denials) == wire.methods.count("session/cancel") == offset
+    assert not wire.streams
