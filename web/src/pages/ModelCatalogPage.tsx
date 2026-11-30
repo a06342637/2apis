@@ -8,6 +8,7 @@ import {
   Trophy,
 } from "lucide-react";
 import { useSessionContext } from "../Layout";
+import { useRunTask } from "../api/hooks";
 import { useDisplayModels } from "../api/modelDisplay";
 import { groupModelsByProvider } from "../components/ModelPicker";
 import { MioraAccessCatalog } from "./models/MioraAccessCatalog";
@@ -387,6 +388,7 @@ export function ModelCatalogPage() {
   const probes = useModelProbes(session.username);
   const probeNow = useProbeModel(session.username);
   const probeManual = useSetProbeManual(session.username);
+  const refreshCatalog = useRunTask(session.username);
 
   useEffect(() => {
     const timer = setTimeout(() => setDebouncedQuery(query), 250);
@@ -422,6 +424,22 @@ export function ModelCatalogPage() {
       </div>
     );
   }
+
+  const refreshOpenRouterCatalog = async () => {
+    try {
+      const result = await refreshCatalog.mutateAsync("openrouter_catalog");
+      const success = result.ran && result.last_ok === true;
+      push({
+        tone: success || result.busy ? "ok" : "danger",
+        testId: "model-catalog-refresh-toast",
+        content: result.busy ? "目录正在刷新，请稍后查看。" : success ? "模型目录已刷新。"
+          : "刷新未完成，已保留原目录。请查看后台任务或稍后重试。",
+      });
+    } catch {
+      push({ tone: "danger", testId: "model-catalog-refresh-toast",
+        content: "无法运行目录刷新，请稍后重试。" });
+    }
+  };
 
   const addToBlocklist = async (row: ModelCatalogRow) => {
     const pattern = row.id;
@@ -535,6 +553,13 @@ export function ModelCatalogPage() {
         title="模型列表"
         description="OpenRouter 模型目录：统计页「成本（估算）」的刊例价来源（输入 / 输出 / 缓存读，USD / 百万 token）与上下文、模态、知识截止等元数据；「能力分」来自 Artificial Analysis。"
         icon={<Boxes className="size-5" />}
+        actions={session.is_admin && (
+          <Button type="button" variant="default" size="sm" disabled={refreshCatalog.isPending}
+            onClick={() => void refreshOpenRouterCatalog()}>
+            <RefreshCw className="size-4" aria-hidden="true" />
+            {refreshCatalog.isPending ? "刷新中…" : "刷新目录"}
+          </Button>
+        )}
       />
 
       <MioraAccessCatalog models={mioraModels} />

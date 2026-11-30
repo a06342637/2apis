@@ -38,6 +38,7 @@ class MockMiora:
         self.streams = {}
         self.closed = 0
         self.next_turn = "initial"
+        self.local_answer = None
 
     async def handle(self, request):
         if str(request.url) != LINK["url"]:
@@ -98,6 +99,12 @@ class MockMiora:
         self.prompts.append(prompt)
         if self.next_turn == "initial":
             text = json.dumps({"content": None, "tool_calls": [{"name": TOOL, "arguments": {}}]})
+        elif self.next_turn == "local-file":
+            text = json.dumps({"content": None, "tool_calls": [{"type": "function", "function": {
+                "name": "read", "arguments": json.dumps({"path": "fixture.txt"})}}]})
+        elif self.next_turn == "local-file-result":
+            assert self.local_answer and self.local_answer in prompt
+            text = json.dumps({"content": self.local_answer, "tool_calls": []})
         elif self.next_turn in ("malformed", "malformed-progress"):
             assert RESULT in prompt
             if self.next_turn == "malformed-progress":

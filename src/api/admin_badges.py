@@ -70,7 +70,7 @@ def _catalog_stale(request: Request, interval_minutes: int) -> bool:
     if saved_at is None:
         return False
     age = time.time() - float(saved_at)
-    return age > STALE_CATALOG_INTERVALS * int(interval_minutes) * 60
+    return age > STALE_CATALOG_INTERVALS * max(60, interval_minutes) * 60
 
 
 def create_router(services: Services) -> APIRouter:

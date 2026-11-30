@@ -8,6 +8,13 @@ export type ReleaseNote = {
 // Add one entry for every 2apis release. Grouping and ordering are derived from the version.
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: "0.1.20", title: "Miora 本地工具兼容与目录刷新", categories: ["Miora", "模型列表"],
+    changes: [
+      "兼容更多已声明的本地函数提案，由客户端执行并回传；云工具拦截不变。",
+      "过期模型目录在启动时后台刷新，管理员也可在模型列表手动刷新；失败保留旧快照。",
+    ],
+  },
+  {
     version: "0.1.19", title: "Miora 云工具拒绝异常收尾", categories: ["Miora", "工具调用"],
     changes: [
       "云工具权限被拒绝后，如果上游断流或超时，不换号重发已提交的回合，保留已上报用量。",
