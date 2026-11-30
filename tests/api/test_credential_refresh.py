@@ -278,3 +278,13 @@ async def test_account_writes_require_operator_and_same_origin(account_api):
     assert (await client.post(url(cid, "refresh"), headers=cross_origin)).status_code == 403
     assert (await client.put(url(cid), json=payload, headers=cross_origin)).status_code == 403
     assert services.credentials.credential_data(cid) == {"access_token": "old"}
+
+
+async def test_manual_replacement_for_legacy_account_without_uid(account_api):
+    client, _, services, _, _ = account_api
+    cid = add(services, "miora", {"access_token": "previous", "project_id": "kept"})
+    payload = {"provider": "miora", "credential": {"access_token": token("same", "new")}}
+    response = await client.put(url(cid), json=payload)
+    assert response.json() == {"ok": True}
+    assert services.credentials.credential_data(cid)["project_id"] == "kept"
+    assert services.credentials.credential_data(cid)["uid"] == "same"
