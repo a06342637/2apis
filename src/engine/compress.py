@@ -206,7 +206,7 @@ def _truncate_to_budget(messages: list[dict[str, Any]],
     return result
 
 
-def _group_atomic(messages: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+def group_atomic(messages: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
     """把消息切成「不可拆分的组」。
 
     `assistant.tool_calls` 与其后连续的 `tool` 结果共属一组：只删一半会让
@@ -249,7 +249,7 @@ def trim_to_budget(
     system_messages = [m for m in messages if m.get("role") == "system"]
     body = [m for m in messages if m.get("role") != "system"]
 
-    groups = _group_atomic(body)
+    groups = group_atomic(body)
     starts: list[int] = []
     cursor = 0
     for group in groups:

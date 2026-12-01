@@ -584,6 +584,7 @@ def build_app(settings: Settings | None = None, *, providers: dict | None = None
             pacer=qoder_pacer),
         "codearts": CodeArtsProvider(
             client=CodeArtsClient(endpoint=_codearts_endpoint(config),
+                                  upload_max_bytes=config.codearts_upload_max_bytes,
                                   proxy=proxies.get("codearts")),
             pacer=codearts_pacer),
         "raccoon": RaccoonProvider(

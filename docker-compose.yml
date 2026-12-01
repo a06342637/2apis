@@ -213,6 +213,7 @@ services:
       # CodeArts（华为云码道 / snap-access）：AK/SK 签名渠道。白名单必须含
       # snap 引擎（推理/令牌/额度/模型目录）、STS（refresh）、门户（PKCE 授权页）。
       CODEARTS_API_ENDPOINT: ${CODEARTS_API_ENDPOINT:-https://snap-access.cn-north-4.myhuaweicloud.com}
+      CODEARTS_UPLOAD_MAX_BYTES: ${CODEARTS_UPLOAD_MAX_BYTES:-1048576}
       CODEARTS_ALLOWED_ENDPOINTS: ${CODEARTS_ALLOWED_ENDPOINTS:-https://snap-access.cn-north-4.myhuaweicloud.com,https://sts.cn-north-4.myhuaweicloud.com,https://codearts.huaweicloud.com}
       # CodeBuddy 聊天最小间隔（秒）：同凭证顺序连发节流，0 关闭
       CODEBUDDY_CHAT_MIN_INTERVAL: ${CODEBUDDY_CHAT_MIN_INTERVAL:-5}

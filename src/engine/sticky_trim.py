@@ -41,8 +41,8 @@ from .compress import (
     DEFAULT_MIN_KEEP_MESSAGES,
     DEFAULT_RESERVE_FOR_OUTPUT,
     DEFAULT_SAFETY_RATIO,
-    _group_atomic,
     estimate_messages,
+    group_atomic,
     trim_to_budget,
 )
 
@@ -186,7 +186,7 @@ def _group_starts(body: list[dict[str, Any]]) -> set[int]:
     """正文各消息组的起始序号（`assistant.tool_calls` + 其后 tool 为一组）。"""
     starts: set[int] = set()
     cursor = 0
-    for group in _group_atomic(body):
+    for group in group_atomic(body):
         starts.add(cursor)
         cursor += len(group)
     return starts

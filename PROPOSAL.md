@@ -1,5 +1,10 @@
 # Coding2API 设计文档
 
+## 2apis v0.1.27 CodeArts 长对话上传保护
+
+- 在签名前序列化最终请求，并按 `CODEARTS_UPLOAD_MAX_BYTES` 校验 UTF-8 字节数。超限时压缩较旧的纯文本工具输出，随后按完整消息组从旧到新移除内容。保留系统指令、最新用户消息和至少最近四条消息。保留部分仍超预算或旧版协议请求超限时返回 `upstream_upload_too_large`。
+- `WriteTimeout` 后按认证 API Key ID 和实际出站请求体的 SHA-256 在进程内记录两分钟。匹配时返回 `upstream_upload_repeat`，不调用上游。缓存最多 4096 项，仅保留摘要和到期时间。两类拒绝均复用不可重发路径，避免修改凭证状态。
+
 ## 2apis v0.1.26 CodeArts 上传超时处理
 
 - CodeArts 客户端收到 `httpx.WriteTimeout` 时抛出 `UpstreamUploadTimeout`。上游是否已收到请求未知，因此复用不可重发的回合失败路径结束本轮，跳过账号和模型重试，保留账号状态。
