@@ -388,7 +388,7 @@ async def test_idle_timeout_after_frames_sends_error_and_does_not_rotate(repo):
     assert provider.calls == 1                   # 不换号
     error = _error_of(frames)
     assert error is not None and "upstream idle timeout" in error["message"]
-    assert error["code"] == "no_healthy_credential"
+    assert error["code"] == "upstream_idle_timeout"
     # 统计：error_type 是受控值，且带上了已知 usage（半截输出也真实计费）
     row = db.connect().execute(
         "SELECT error_type, input_tokens, output_tokens FROM usage_events").fetchone()

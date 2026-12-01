@@ -556,6 +556,7 @@ export type UsageErrorType =
   | "upstream_error"
   | "upstream_protocol"
   | "upstream_timeout"
+  | "upstream_upload_timeout"
   | "upstream_first_event_timeout"
   | "upstream_idle_timeout";
 
@@ -577,6 +578,7 @@ export const USAGE_ERROR_LABEL: Record<UsageErrorType, string> = {
   upstream_error: "渠道错误",
   upstream_protocol: "渠道响应异常",
   upstream_timeout: "上游超时",
+  upstream_upload_timeout: "上传请求超时",
   upstream_first_event_timeout: "上游首字超时",
   upstream_idle_timeout: "上游流中断",
 };

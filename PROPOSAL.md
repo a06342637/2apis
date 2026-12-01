@@ -1,5 +1,11 @@
 # Coding2API 设计文档
 
+## 2apis v0.1.26 CodeArts 上传超时处理
+
+- CodeArts 客户端收到 `httpx.WriteTimeout` 时抛出 `UpstreamUploadTimeout`。上游是否已收到请求未知，因此复用不可重发的回合失败路径结束本轮，跳过账号和模型重试，保留账号状态。
+- `upstream_upload_timeout` 作为独立的统计类型和公开错误码。HTTP 响应头尚未发送时返回 504，已发头时发送协议错误帧。上传失败日志依靠现有请求 ID，另记序列化请求的字节数和耗时，不记正文或凭证。
+- `upstream_idle_timeout` 原有的统计类型也用于已出帧后的流式错误码，保留已上报用量。
+
 ## 2apis v0.1.25 CodeArts 工具续轮与冷却修复
 
 - `/v1/responses` 将同一批的函数调用合并成一条 `assistant.tool_calls`，保留调用和结果各自的顺序。结果按 `call_id` 匹配当前批次，缺少调用、重复结果或在批次完成前开启下一轮的历史返回 400。
