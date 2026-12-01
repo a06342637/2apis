@@ -44,6 +44,7 @@ from ..provider.base import (
     UpstreamReloginRequired,
     UpstreamTransportError,
     UpstreamTurnFailure,
+    UpstreamUploadTimeout,
     Usage,
     aclose_stream,
     business_codes,
@@ -1753,7 +1754,7 @@ class Executor:
                     # 空闲超时（已出帧）：半截输出不可回滚，不换号，直接以错误帧
                     # 收尾；对外文案带上受控标识（A1 验收口径）
                     yield state.translator.error_frame(
-                        _unavailable_message(last_error), "no_healthy_credential")
+                        last_error.summary, last_error.error_code)
                     return
                 yield terminal(self._unavailable_text(target, last_error),
                                "no_healthy_credential")
@@ -3702,6 +3703,8 @@ def _failure_type(kind: ErrKind | None, error: Exception | None = None, *,
         return "service_paused"
     if isinstance(error, InvalidRequest):
         return "invalid_request"
+    if isinstance(error, UpstreamUploadTimeout):
+        return error.error_code
     if _is_network_error(error):
         return "network_error"
     if _is_transport_error(error):

@@ -240,7 +240,8 @@ async def respond_with_stream_start(frames: AsyncIterator[bytes],
         status = {"invalid_request": 400, "service_paused": 503,
                   "upstream_tool_blocked": 422, "upstream_empty_response": 502,
                   "upstream_incomplete_response": 502,
-                  "upstream_invalid_tool_response": 502}.get(code)
+                  "upstream_invalid_tool_response": 502,
+                  "upstream_upload_timeout": 504}.get(code)
         if status is not None:
             await owner.aclose()
             return JSONResponse(

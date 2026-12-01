@@ -739,6 +739,13 @@ class UpstreamIncompleteResponse(UpstreamTurnFailure):
     error_code = "upstream_incomplete_response"
 
 
+class UpstreamUploadTimeout(UpstreamTurnFailure):
+    """The upstream may have received the request, so do not send it again."""
+
+    error_code = "upstream_upload_timeout"
+    status_code = 504
+
+
 class UpstreamTransportError(ConnectionError):
     """上游请求在传输层失败（连接超时 / DNS / 连接被拒 / 读超时）。
 

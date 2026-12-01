@@ -41,6 +41,7 @@ from ...provider.base import (
     Model,
     Quota,
     UpstreamReloginRequired,
+    UpstreamUploadTimeout,
     matching_amounts,
 )
 from ..http_json import json_or_raise
@@ -325,14 +326,20 @@ class CodeArtsClient(LazyClients):
             headers=chat_headers(credential, trace_id=secrets.token_hex(16)),
             payload=raw, x_sdk_date=sdk_date())
         snapshot = codearts_events.TextSnapshot()
-        async with self._stream.stream("POST", url, content=raw, headers=headers) as response:
-            if response.status_code >= 400:
-                body_bytes = await base.read_body_bounded(response)
-                raise UpstreamHTTPError(response.status_code, body_bytes,
-                                        **base.retry_hints(response.headers))
-            async for line in codearts_events.iter_data_lines(response.aiter_bytes()):
-                for event in codearts_events.parse_line(line, snapshot):
-                    yield event
+        started = time.monotonic()
+        try:
+            async with self._stream.stream("POST", url, content=raw, headers=headers) as response:
+                if response.status_code >= 400:
+                    body_bytes = await base.read_body_bounded(response)
+                    raise UpstreamHTTPError(response.status_code, body_bytes,
+                                            **base.retry_hints(response.headers))
+                async for line in codearts_events.iter_data_lines(response.aiter_bytes()):
+                    for event in codearts_events.parse_line(line, snapshot):
+                        yield event
+        except httpx.WriteTimeout as error:
+            logger.warning("CodeArts 上传请求超时：request_bytes=%d elapsed_ms=%d",
+                           len(raw), int((time.monotonic() - started) * 1000))
+            raise UpstreamUploadTimeout("timed out sending the request to CodeArts") from error
 
     # ------------------------------------------------------------ 模型发现
 

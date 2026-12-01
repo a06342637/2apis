@@ -22,8 +22,13 @@ from src.compat.openai.request import parse_chat_request
 from src.engine.executor import Executor, ExecutorDeps, NoHealthyCredential
 from src.engine.scheduler import Scheduler
 from src.engine.sse import SSE_DONE
-from src.provider.base import ErrKind, UpstreamTransportError
+from src.provider.base import ErrKind, UpstreamTransportError, UpstreamUploadTimeout
+from src.provider.codearts import CodeArtsProvider
+from src.stats.collector import StatsCollector
 from tests.helpers.events import TRAE_GOOD
+from tests.helpers.http import sse_text
+from tests.provider.codearts._support import client as codearts_client
+from tests.provider.codearts._support import cred as codearts_credential
 
 
 class TransportProvider:
@@ -153,6 +158,60 @@ async def test_stream_all_write_timeout_ends_with_no_healthy_credential(repo):
     assert b"no_healthy_credential" in joined
     assert b"internal_error" not in joined
     assert SSE_DONE not in frames[-1:]
+
+
+@pytest.mark.parametrize("stream", [True, False])
+async def test_codearts_write_timeout_ends_turn_without_rotating(repo, caplog, stream):
+    credentials, db = repo
+    ids = tuple(credentials.add(provider="codearts", credential_data=codearts_credential(
+        uid=str(index), access_key_id=f"AK{index}").to_dict()) for index in range(4))
+    request_sizes = []
+    text = "synthetic long conversation\n" * 20000
+
+    def upstream(request):
+        request_sizes.append(len(request.content))
+        if len(request_sizes) == 1:
+            raise httpx.WriteTimeout("private transport information", request=request)
+        return httpx.Response(200, text=sse_text({"text": "accepted"}, {"text": "[DONE]"}))
+
+    client = codearts_client(upstream)
+    model = "deepseek-v4.1-flash-1017"
+    executor = Executor(ExecutorDeps(
+        providers={"codearts": CodeArtsProvider(client)}, credentials=credentials,
+        scheduler=Scheduler(), stats=StatsCollector(db),
+        model_aliases={"codearts": {model: model}}))
+    request = parse_chat_request({"model": model, "stream": stream,
+                                  "messages": [{"role": "user", "content": text}]})
+    try:
+        if stream:
+            terminal = []
+            frames = [frame async for frame in executor.stream(
+                request, credential_ids=ids,
+                on_terminal=lambda code, message: terminal.append((code, message)))]
+            assert len(terminal) == 1 and terminal[0][0] == "upstream_upload_timeout"
+            assert b"upstream_upload_timeout" in b"".join(frames)
+        else:
+            with pytest.raises(UpstreamUploadTimeout) as caught:
+                await executor.complete(request, credential_ids=ids)
+            assert caught.value.status_code == 504
+
+        assert len(request_sizes) == 1
+        assert f"request_bytes={request_sizes[0]}" in caplog.text
+        assert "elapsed_ms=" in caplog.text
+        assert "synthetic long conversation" not in caplog.text
+        assert "private transport information" not in caplog.text
+        rows = db.connect().execute("SELECT error_type FROM usage_events").fetchall()
+        assert [tuple(row) for row in rows] == [("upstream_upload_timeout",)]
+        rows = db.connect().execute(
+            "SELECT err_count, cooling_until, disabled FROM credentials").fetchall()
+        assert [tuple(row) for row in rows] == [(0, None, 0)] * 4
+
+        result = await executor.complete(request, credential_ids=ids)
+        assert result["choices"][0]["message"]["content"] == "accepted"
+        assert request_sizes == [request_sizes[0]] * 2
+    finally:
+        await client.aclose()
+        db.close()
 
 
 async def test_complete_rotates_on_connect_timeout(repo):
