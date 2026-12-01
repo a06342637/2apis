@@ -8,6 +8,13 @@ export type ReleaseNote = {
 // Add one entry for every 2apis release. Grouping and ordering are derived from the version.
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: "0.1.25", title: "CodeArts 工具续轮与冷却修复", categories: ["CodeArts", "工具调用"],
+    changes: [
+      "Responses 将同一轮的并行函数调用合并后转发，并按调用 ID 校验工具结果。",
+      "CodeArts 工具历史校验失败按请求参数错误处理，同一渠道停止换号，相关凭证不累计失败或进入冷却。",
+    ],
+  },
+  {
     version: "0.1.24", title: "账号凭证重新提取", categories: ["凭证管理", "Miora"],
     changes: [
       "账号菜单新增「重新提取 Key」，可用已保存的刷新令牌续签、重新授权或粘贴新凭证。",

@@ -139,7 +139,7 @@ _MODEL_CAPABILITY_MARKERS = ("001001020", "not multimodal")
 # 与 `001001020`（能力不匹配）同一手法：都用错误码前缀做前置 marker，不靠
 # 业务码数字匹配——`CODE.001001005.400` 这种「点分前缀 + 子码」形态里，任何
 # 裸子串判据都会误伤。
-_PARAM_INVALID_MARKERS = ("001001005", "param is invalid")
+_PARAM_INVALID_MARKERS = ("001001005", "param is invalid", "modelarts.81001.400")
 # 消息角色不合法：`InferHub.001001044.400 Message role cannot empty`（实测
 # 2026-11-17 20:00–20:51 同一报文在 codearts 三条凭证上相继命中）。触发源是
 # OpenAI 的 `developer` 角色变体：上游只认 system/user/assistant/tool（v2 现已
@@ -388,7 +388,7 @@ def classify_error_code(code: str | None) -> ErrKind:
         # 但归因面板要说「这个模型不支持这次请求形态」而不是「请求写错了」。
         return ErrKind.CAPABILITY
     if any(marker in text for marker in _PARAM_INVALID_MARKERS):
-        # 请求参数不合法（001001005）：见 _PARAM_INVALID_MARKERS 注释。必须排在
+        # 请求参数不合法（001001005、ModelArts.81001.400）。必须排在
         # `"1005" in text` 之前，否则子串 `1005` 会把「参数无效」判成「权益耗尽」。
         return ErrKind.INVALID
     if any(marker in text for marker in _ROLE_INVALID_MARKERS):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from src.compat.openai.request import InvalidRequest
 from src.engine.executor import NoProviderForModel
 from src.provider.base import ErrKind, Event, EventKind
 from tests.engine._fallback_support import (
@@ -301,6 +302,36 @@ async def test_multimodal_rejection_skips_whole_channel_instead_of_rotating(repo
         "SELECT cooling_until, err_count, disabled FROM credentials").fetchall()
     assert [tuple(row) for row in rows] == [(None, 0, 0)] * 4
     db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False])
+async def test_codearts_tool_history_error_does_not_rotate_or_cool_credentials(repo, stream):
+    from src.provider.codearts.events import TextSnapshot, parse_line
+
+    credentials, db = repo
+    for token in ("a", "b", "c", "d"):
+        _add(credentials, "codearts", token)
+    rejected = parse_line(
+        '{"error_code":"InferHub.ModelArts.81001.400",'
+        '"error_msg":"Invalid messages at index 18. Messages with role \'tool\' '
+        'must be a response to a preceding message with \'tool_calls\'"}',
+        TextSnapshot())
+    ca = ScriptedProvider("codearts", [rejected])
+    model = "deepseek-v4.1-flash-1017"
+    executor = _executor({"codearts": ca}, credentials, {}, {"codearts": {model: model}})
+    for _ in range(3):
+        if stream:
+            frames = [frame async for frame in executor.stream(_request(model), username="u")]
+            assert b"invalid_request" in b"".join(frames)
+        else:
+            with pytest.raises(InvalidRequest):
+                await executor.complete(_request(model), username="u")
+
+    assert ca.calls == 3
+    rows = db.connect().execute(
+        "SELECT cooling_until, err_count, disabled FROM credentials").fetchall()
+    assert [tuple(row) for row in rows] == [(None, 0, 0)] * 4
 
 
 @pytest.mark.asyncio
