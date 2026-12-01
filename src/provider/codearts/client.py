@@ -27,6 +27,7 @@ import logging
 import re
 import secrets
 import time
+from collections import OrderedDict
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from typing import Any
@@ -41,9 +42,11 @@ from ...provider.base import (
     Model,
     Quota,
     UpstreamReloginRequired,
+    UpstreamUploadRepeat,
     UpstreamUploadTimeout,
     matching_amounts,
 )
+from ...request_context import get_api_key_id
 from ..http_json import json_or_raise
 from ..lazy_clients import LazyClients
 from . import auth as codearts_auth
@@ -71,8 +74,12 @@ from .events import (
     WEB_PORTAL_UA,
     UpstreamProtocolViolation,
 )
+from .upload import DEFAULT_UPLOAD_MAX_BYTES, fit_upload
 
 logger = logging.getLogger(__name__)
+
+UPLOAD_TIMEOUT_RETRY_WINDOW_SECONDS = 120
+UPLOAD_TIMEOUT_CACHE_SIZE = 4096
 
 # 流式无总超时防长流截断；短请求 30s 防悬挂（与 TRAE / Kilo 同策略）
 # 写超时覆盖的是上传请求体阶段，不是首字等待：大上下文请求体可达数 MB，
@@ -289,6 +296,7 @@ class CodeArtsClient(LazyClients):
         stream_client: httpx.AsyncClient | None = None,
         short_client: httpx.AsyncClient | None = None,
         proxy: str | None = None,
+        upload_max_bytes: int = DEFAULT_UPLOAD_MAX_BYTES,
     ) -> None:
         self.endpoint = endpoint.rstrip("/")
         self.sts_host = sts_host.rstrip("/")
@@ -299,6 +307,8 @@ class CodeArtsClient(LazyClients):
         self._stream_client = stream_client
         self._short_client = short_client
         self._proxy = proxy
+        self._upload_max_bytes = upload_max_bytes
+        self._upload_timeouts: OrderedDict[tuple[str, bytes], float] = OrderedDict()
 
     def chat_url(self) -> str:
         """本次聊天要用的完整地址（legacy 走 `/v1/chat/chat`）。"""
@@ -319,7 +329,16 @@ class CodeArtsClient(LazyClients):
         chat_id = derive_chat_id(payload)
         body = prepare_body(payload, model, chat_id=chat_id,
                             user_id=credential.user_name, legacy=self._legacy)
-        raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        raw = fit_upload(body, self._upload_max_bytes, trim_history=not self._legacy)
+        api_key_id = get_api_key_id()
+        upload_key = (api_key_id, hashlib.sha256(raw).digest()) if api_key_id else None
+        if upload_key is not None:
+            expires = self._upload_timeouts.get(upload_key, 0)
+            if time.monotonic() < expires:
+                raise UpstreamUploadRepeat(
+                    "This CodeArts upload recently timed out. Compact the conversation, "
+                    "reduce attachments, or retry in two minutes.")
+            self._upload_timeouts.pop(upload_key, None)
         path, query = request_path(url)
         headers = signer.sign_headers(
             _sign_credential(credential), method="POST", path=path, raw_query=query,
@@ -337,6 +356,12 @@ class CodeArtsClient(LazyClients):
                     for event in codearts_events.parse_line(line, snapshot):
                         yield event
         except httpx.WriteTimeout as error:
+            if upload_key is not None:
+                self._upload_timeouts[upload_key] = (
+                    time.monotonic() + UPLOAD_TIMEOUT_RETRY_WINDOW_SECONDS)
+                self._upload_timeouts.move_to_end(upload_key)
+                if len(self._upload_timeouts) > UPLOAD_TIMEOUT_CACHE_SIZE:
+                    self._upload_timeouts.popitem(last=False)
             logger.warning("CodeArts 上传请求超时：request_bytes=%d elapsed_ms=%d",
                            len(raw), int((time.monotonic() - started) * 1000))
             raise UpstreamUploadTimeout("timed out sending the request to CodeArts") from error

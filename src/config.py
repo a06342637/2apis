@@ -202,6 +202,7 @@ class Settings(BaseSettings):
     # 必须含 snap 引擎（推理/令牌/额度/签到）、STS（refresh）与门户（PKCE
     # 授权页）三个主机。
     codearts_api_endpoint: str = "https://snap-access.cn-north-4.myhuaweicloud.com"
+    codearts_upload_max_bytes: int = Field(default=1024 * 1024, ge=0)
     codearts_allowed_endpoints: str = (
         "https://snap-access.cn-north-4.myhuaweicloud.com,"
         "https://sts.cn-north-4.myhuaweicloud.com,"

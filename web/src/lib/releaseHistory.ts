@@ -8,6 +8,13 @@ export type ReleaseNote = {
 // Add one entry for every 2apis release. Grouping and ordering are derived from the version.
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: "0.1.27", title: "CodeArts 长对话上传保护", categories: ["CodeArts", "网关"],
+    changes: [
+      "发送前按 JSON 字节数处理过大的请求，优先压缩旧工具输出，保留系统指令、最新提问和近期消息。",
+      "同一 API Key 的相同请求刚发生上传超时后，短时间内再次提交会直接收到错误。",
+    ],
+  },
+  {
     version: "0.1.26", title: "CodeArts 上传超时处理", categories: ["CodeArts", "网关"],
     changes: [
       "CodeArts 上传超时后直接结束本轮，避免重复发送请求或冷却账号。",

@@ -746,6 +746,20 @@ class UpstreamUploadTimeout(UpstreamTurnFailure):
     status_code = 504
 
 
+class UpstreamUploadRepeat(UpstreamUploadTimeout):
+    """An identical upload recently timed out for the same caller."""
+
+    error_code = "upstream_upload_repeat"
+    status_code = 422
+
+
+class UpstreamUploadTooLarge(UpstreamTurnFailure):
+    """The protected portion of the request exceeds the upload budget."""
+
+    error_code = "upstream_upload_too_large"
+    status_code = 413
+
+
 class UpstreamTransportError(ConnectionError):
     """上游请求在传输层失败（连接超时 / DNS / 连接被拒 / 读超时）。
 

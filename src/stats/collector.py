@@ -93,6 +93,7 @@ CONTROLLED_ERROR_TYPES = frozenset({
     "rate_limit", "upstream_error", "upstream_protocol", "upstream_timeout",
     "network_error",
     "upstream_upload_timeout", "upstream_first_event_timeout", "upstream_idle_timeout",
+    "upstream_upload_repeat", "upstream_upload_too_large",
     "truncated_stream",
 })
 MAX_MODEL_LENGTH = 64

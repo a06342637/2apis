@@ -45,6 +45,7 @@ from ..provider.base import (
     UpstreamTransportError,
     UpstreamTurnFailure,
     UpstreamUploadTimeout,
+    UpstreamUploadTooLarge,
     Usage,
     aclose_stream,
     business_codes,
@@ -3703,7 +3704,7 @@ def _failure_type(kind: ErrKind | None, error: Exception | None = None, *,
         return "service_paused"
     if isinstance(error, InvalidRequest):
         return "invalid_request"
-    if isinstance(error, UpstreamUploadTimeout):
+    if isinstance(error, (UpstreamUploadTimeout, UpstreamUploadTooLarge)):
         return error.error_code
     if _is_network_error(error):
         return "network_error"

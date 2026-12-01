@@ -557,6 +557,8 @@ export type UsageErrorType =
   | "upstream_protocol"
   | "upstream_timeout"
   | "upstream_upload_timeout"
+  | "upstream_upload_repeat"
+  | "upstream_upload_too_large"
   | "upstream_first_event_timeout"
   | "upstream_idle_timeout";
 
@@ -579,6 +581,8 @@ export const USAGE_ERROR_LABEL: Record<UsageErrorType, string> = {
   upstream_protocol: "渠道响应异常",
   upstream_timeout: "上游超时",
   upstream_upload_timeout: "上传请求超时",
+  upstream_upload_repeat: "相同请求近期上传超时",
+  upstream_upload_too_large: "请求体超出上传预算",
   upstream_first_event_timeout: "上游首字超时",
   upstream_idle_timeout: "上游流中断",
 };
