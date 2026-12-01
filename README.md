@@ -1,10 +1,15 @@
-# 2apis · v0.1.24
+# 2apis · v0.1.25
 
 基于 [RobbsLuo/coding2api](https://github.com/RobbsLuo/coding2api) 二次开发，保留原有渠道，新增 **Miora 多账号模型反代**。原项目作者与 MIT 许可证保留。
 
 ## 未发布
 
 - 添加凭证、完成 OAuth 登录或批量导入后，会自动查询额度。新增账号按顺序逐个查询，关闭导入窗口不影响后台查询。凭证页显示「额度查询中」，查到后自动显示余额；查询失败不按零余额处理，无额度接口的渠道仍显示「无探测」。账号标签可悬浮、聚焦或点击查看全文。
+
+## v0.1.25 CodeArts 工具续轮与冷却修复
+
+- `/v1/responses` 将同一轮的并行工具调用合并到一条 `assistant.tool_calls`，按 `call_id` 配对结果。历史中的孤立或重复结果会返回参数错误。
+- CodeArts 流内返回 `InferHub.ModelArts.81001.400` 时按请求参数错误处理，停止在 CodeArts 内换号，也不累计凭证失败或触发冷却。
 
 ## v0.1.24 账号凭证重新提取
 
@@ -375,7 +380,7 @@ docker compose up -d --build
 docker compose exec coding2api python scripts/create_user.py admin --role admin
 ```
 
-拉镜像：`docker compose pull`（或 `docker pull ghcr.io/a06342637/2apis:v0.1.24`，同时支持 Linux AMD64 / ARM64）。tag `v*` 推 main → `.github/workflows/publish.yml` → 发 `<tag>`、`:latest` 和 `:sha-<commit>`。有公网 IP 的 VPS 要 https → 见「[公网部署](#公网部署docker--caddy-自动-https)」。
+拉镜像：`docker compose pull`（或 `docker pull ghcr.io/a06342637/2apis:v0.1.25`，同时支持 Linux AMD64 / ARM64）。tag `v*` 推 main → `.github/workflows/publish.yml` → 发 `<tag>`、`:latest` 和 `:sha-<commit>`。有公网 IP 的 VPS 要 https → 见「[公网部署](#公网部署docker--caddy-自动-https)」。
 
 ## 用户与角色
 

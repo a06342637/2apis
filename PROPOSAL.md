@@ -1,5 +1,10 @@
 # Coding2API 设计文档
 
+## 2apis v0.1.25 CodeArts 工具续轮与冷却修复
+
+- `/v1/responses` 将同一批的函数调用合并成一条 `assistant.tool_calls`，保留调用和结果各自的顺序。结果按 `call_id` 匹配当前批次，缺少调用、重复结果或在批次完成前开启下一轮的历史返回 400。
+- CodeArts 流内的 `InferHub.ModelArts.81001.400` 属于 `INVALID`。调度跳过该渠道的剩余凭证，按现有请求参数错误逻辑收尾或尝试允许的其他渠道。凭证失败计数和冷却时间不受该错误影响。
+
 ## 2apis v0.1.24 账号凭证重新提取
 
 - `POST /api/credentials/{id}/refresh` 主动续签单个账号，复用维护队列、凭证锁和轮转落库流程。响应只报告结果。

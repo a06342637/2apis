@@ -40,23 +40,52 @@ def test_maps_function_call_and_output_history():
     request = parse_responses_request({"input": [
         {"type": "function_call", "name": "shell", "arguments": '{"a":1}',
          "call_id": "call_1"},
+        {"type": "reasoning", "summary": [{"text": "parallel"}]},
+        {"type": "reasoning", "summary": [{"text": " reads"}]},
+        {"type": "function_call", "name": "shell", "call_id": "call_2"},
+        {"type": "function_call", "name": "shell", "call_id": "call_3"},
+        {"type": "function_call", "name": "shell", "call_id": "call_4"},
+        {"type": "function_call_output", "call_id": "call_3", "output": "raw"},
         {"type": "function_call_output", "call_id": "call_1",
          "output": {"content": "done"}},
         {"type": "function_call_output", "call_id": "call_2",
          "output": {"content_items": [{"type": "output_text", "text": "part"}]}},
-        {"type": "function_call_output", "call_id": "call_3", "output": "raw"},
         {"type": "function_call_output", "call_id": "call_4"},
+        {"type": "function_call", "name": "shell", "call_id": "call_1"},
+        {"type": "function_call_output", "call_id": "call_1", "output": "next"},
     ]})
     messages = request.raw["messages"]
     assert messages[0] == {
         "role": "assistant", "content": "",
-        "tool_calls": [{"id": "call_1", "type": "function",
-                        "function": {"name": "shell", "arguments": '{"a":1}'}}],
+        "reasoning_content": "parallel reads",
+        "tool_calls": [
+            {"id": f"call_{index}", "type": "function",
+             "function": {"name": "shell", "arguments": '{"a":1}' if index == 1 else ""}}
+            for index in range(1, 5)],
     }
-    assert messages[1] == {"role": "tool", "tool_call_id": "call_1", "content": "done"}
-    assert messages[2] == {"role": "tool", "tool_call_id": "call_2", "content": "part"}
-    assert messages[3] == {"role": "tool", "tool_call_id": "call_3", "content": "raw"}
+    assert messages[1] == {"role": "tool", "tool_call_id": "call_3", "content": "raw"}
+    assert messages[2] == {"role": "tool", "tool_call_id": "call_1", "content": "done"}
+    assert messages[3] == {"role": "tool", "tool_call_id": "call_2", "content": "part"}
     assert messages[4] == {"role": "tool", "tool_call_id": "call_4", "content": ""}
+    assert [call["id"] for call in messages[5]["tool_calls"]] == ["call_1"]
+    assert messages[6] == {"role": "tool", "tool_call_id": "call_1", "content": "next"}
+
+
+@pytest.mark.parametrize(("sequence", "error"), [
+    (("output_a",), "no matching pending function call"),
+    (("call_a", "output_b"), "no matching pending function call"),
+    (("call_a", "output_a", "output_a"), "no matching pending function call"),
+    (("call_a", "call_a"), "repeats a pending function call ID"),
+    (("call_a", "user"), "follows an incomplete tool result batch"),
+    (("call_a", "call_b", "output_a", "call_c"), "follows an incomplete tool result batch"),
+])
+def test_rejects_unpaired_tool_history(sequence, error):
+    items = {"user": {"role": "user", "content": "continue"}}
+    for suffix in ("a", "b", "c"):
+        items[f"call_{suffix}"] = {"type": "function_call", "call_id": suffix, "name": "read"}
+        items[f"output_{suffix}"] = {"type": "function_call_output", "call_id": suffix}
+    with pytest.raises(InvalidRequest, match=error):
+        parse_responses_request({"input": [items[key] for key in sequence]})
 
 def test_function_call_falls_back_to_id_and_empty_arguments():
     request = parse_responses_request({"input": [
@@ -323,6 +352,8 @@ def test_stream_flag_flows_through():
      "name must be a non-empty"),
     ({"input": [{"type": "function_call", "name": "f", "arguments": 5}]},
      "arguments must be a string"),
+    ({"input": [{"type": "function_call", "name": "f", "call_id": 5}]},
+     "call_id must be a string"),
     ({"input": [{"type": "function_call_output", "output": "x"}]},
      "call_id must be a non-empty"),
     ({"input": [{"type": "function_call_output", "call_id": "c", "output": 5}]},
@@ -341,12 +372,14 @@ def test_rejected_bodies(body, fragment):
 
 def test_function_call_output_accepts_array_and_empty_object():
     request = parse_responses_request({"input": [
+        {"type": "function_call", "name": "read", "call_id": "c1"},
+        {"type": "function_call", "name": "read", "call_id": "c2"},
         {"type": "function_call_output", "call_id": "c1",
          "output": [{"type": "input_text", "text": "arr"}]},
         {"type": "function_call_output", "call_id": "c2", "output": {}},
     ]})
-    assert request.raw["messages"][0]["content"] == "arr"
-    assert request.raw["messages"][1]["content"] == ""
+    assert request.raw["messages"][1]["content"] == "arr"
+    assert request.raw["messages"][2]["content"] == ""
 
 def test_reasoning_with_malformed_blocks_is_dropped():
     request = parse_responses_request({"input": [
@@ -407,22 +440,23 @@ def test_image_in_instructions_is_rejected():
 def test_function_call_output_with_image_array():
     """`function_call_output.output` 的 part 数组可含图片。"""
     request = parse_responses_request({"input": [
+        {"type": "function_call", "name": "read", "call_id": "c1"},
         {"type": "function_call_output", "call_id": "c1", "output": [
             {"type": "input_text", "text": "结果"},
             {"type": "input_image", "image_url": "https://x/y.png"},
         ]}]})
-    assert request.raw["messages"] == [{"role": "tool", "tool_call_id": "c1",
-                                        "content": [
+    assert request.raw["messages"][1] == {"role": "tool", "tool_call_id": "c1", "content": [
         {"type": "text", "text": "结果"},
         {"type": "image_url", "image_url": {"url": "https://x/y.png"}},
-    ]}]
+    ]}
 
 
 def test_function_call_output_content_items_with_image():
     """`{content_items: [...]}` 形态同样支持图片 part。"""
     request = parse_responses_request({"input": [
+        {"type": "function_call", "name": "read", "call_id": "c1"},
         {"type": "function_call_output", "call_id": "c1",
          "output": {"content_items": [
              {"type": "input_image", "image_url": "https://x/y.png"}]}}]})
-    assert request.raw["messages"][0]["content"] == [
+    assert request.raw["messages"][1]["content"] == [
         {"type": "image_url", "image_url": {"url": "https://x/y.png"}}]

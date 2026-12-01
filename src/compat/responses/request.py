@@ -9,6 +9,7 @@
 - `input` 字符串 → 单条 `user`；数组 → 逐项按 `type` 映射
   （`message` / `function_call` / `function_call_output` / `reasoning`；
    其余 item 类型属 Responses 私有语义，无法无损表达 → 400）
+- 连续的函数调用合并到同一条 `assistant.tool_calls`，结果按 `call_id` 配对
 - content part：`input_text`/`text`/`output_text` → chat text；`input_image`
   → chat `image_url`（`image_url` 直传，上游已实测接受 data URL 与 http URL）；
   `input_file` 需服务端文件存储，本网关无此能力 → 400
@@ -143,8 +144,11 @@ def _function_call_item(item: dict[str, Any]) -> dict[str, Any]:
     name = item.get("name")
     if not isinstance(name, str) or not name:
         raise InvalidRequest("function_call.name must be a non-empty string")
+    call_id = item.get("call_id") or item.get("id") or "call"
+    if not isinstance(call_id, str):
+        raise InvalidRequest("function_call.call_id must be a string")
     return {"role": "assistant", "content": "", "tool_calls": [{
-        "id": item.get("call_id") or item.get("id") or "call",
+        "id": call_id,
         "type": "function",
         "function": {"name": name,
                      "arguments": _arguments_to_json(item.get("arguments"))},
@@ -224,6 +228,40 @@ def _map_input_item(item: Any) -> dict[str, Any] | None:
     if kind == "function_call_output":
         return _function_call_output_item(item)
     raise InvalidRequest(f"unknown input item type {kind!r}")
+
+
+def _append_input_messages(messages: list[dict[str, Any]], items: list[Any]) -> None:
+    pending: set[str] = set()
+    for index, item in enumerate(items):
+        message = _map_input_item(item)
+        if message is None:
+            continue
+        previous = messages[-1] if messages else {}
+        if calls := message.get("tool_calls"):
+            call_id = calls[0]["id"]
+            if call_id in pending:
+                raise InvalidRequest(f"input[{index}] repeats a pending function call ID")
+            if previous_calls := previous.get("tool_calls"):
+                previous_calls.extend(calls)
+            else:
+                if pending:
+                    raise InvalidRequest(f"input[{index}] follows an incomplete tool result batch")
+                messages.append(message)
+            pending.add(call_id)
+        elif message["role"] == "tool":
+            call_id = message["tool_call_id"]
+            if call_id not in pending:
+                raise InvalidRequest(f"input[{index}] has no matching pending function call")
+            pending.remove(call_id)
+            messages.append(message)
+        elif previous.get("tool_calls") and "reasoning_content" in message:
+            # Responses 可以在同一轮的函数调用项之间发出推理项。
+            previous["reasoning_content"] = (previous.get("reasoning_content", "")
+                                             + message["reasoning_content"])
+        else:
+            if pending:
+                raise InvalidRequest(f"input[{index}] follows an incomplete tool result batch")
+            messages.append(message)
 
 
 def _map_tools(tools: Any) -> list[dict[str, Any]]:
@@ -412,10 +450,7 @@ def parse_responses_request(body: Any) -> ChatRequest:
     if isinstance(raw_input, str):
         messages.append({"role": "user", "content": raw_input})
     elif isinstance(raw_input, list):
-        for item in raw_input:
-            mapped = _map_input_item(item)
-            if mapped is not None:
-                messages.append(mapped)
+        _append_input_messages(messages, raw_input)
     else:
         raise InvalidRequest("input must be a string or an array")
 
