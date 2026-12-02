@@ -1,10 +1,17 @@
-# 2apis · v0.1.27
+# 2apis · v0.1.28
 
 基于 [RobbsLuo/coding2api](https://github.com/RobbsLuo/coding2api) 二次开发，保留原有渠道，新增 **Miora 多账号模型反代**。原项目作者与 MIT 许可证保留。
 
 ## 未发布
 
 - 添加凭证、完成 OAuth 登录或批量导入后，会自动查询额度。新增账号按顺序逐个查询，关闭导入窗口不影响后台查询。凭证页显示「额度查询中」，查到后自动显示余额；查询失败不按零余额处理，无额度接口的渠道仍显示「无探测」。账号标签可悬浮、聚焦或点击查看全文。
+
+## v0.1.28 CodeArts 恢复与断流清理
+
+- CodeArts 返回 `TM.00001050` 时按账号积分耗尽处理，账号组 Key 继续尝试同组的可用账号。
+- 上传超时后的新请求会尝试用更小的预算处理旧历史，再发送新的请求体。近期消息、系统指令和最新提问仍受保护。无法缩小的相同请求继续返回明确错误，提示压缩会话或减少附件。
+- 客户端提前断开时，CodeArts 先关闭内层 HTTP 流，再归还并发名额。断连日志记录请求 ID、耗时、首帧时间和是否收到用量。
+- `scripts/codearts-bbr.sh` 和配套 systemd 服务可用于 Linux Docker 主机，按 CodeArts 目标 IP 应用 BBR，定时恢复容器重建后的路由。需要主机内核支持 BBR。
 
 ## v0.1.27 CodeArts 长对话上传保护
 
@@ -391,7 +398,7 @@ docker compose up -d --build
 docker compose exec coding2api python scripts/create_user.py admin --role admin
 ```
 
-拉镜像：`docker compose pull`（或 `docker pull ghcr.io/a06342637/2apis:v0.1.27`，同时支持 Linux AMD64 / ARM64）。tag `v*` 推 main → `.github/workflows/publish.yml` → 发 `<tag>`、`:latest` 和 `:sha-<commit>`。有公网 IP 的 VPS 要 https → 见「[公网部署](#公网部署docker--caddy-自动-https)」。
+拉镜像：`docker compose pull`（或 `docker pull ghcr.io/a06342637/2apis:v0.1.28`，同时支持 Linux AMD64 / ARM64）。tag `v*` 推 main → `.github/workflows/publish.yml` → 发 `<tag>`、`:latest` 和 `:sha-<commit>`。有公网 IP 的 VPS 要 https → 见「[公网部署](#公网部署docker--caddy-自动-https)」。
 
 ## 用户与角色
 

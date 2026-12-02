@@ -1,0 +1,8 @@
+[Unit]
+Description=Apply BBR to CodeArts destination routes in coding2api
+After=docker.service network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/2apis-codearts-bbr
+TimeoutStartSec=20

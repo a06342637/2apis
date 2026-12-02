@@ -1,0 +1,11 @@
+[Unit]
+Description=Restore CodeArts BBR routes after container or DNS changes
+
+[Timer]
+OnBootSec=30
+OnUnitActiveSec=60
+AccuracySec=2
+Unit=2apis-codearts-bbr.service
+
+[Install]
+WantedBy=timers.target

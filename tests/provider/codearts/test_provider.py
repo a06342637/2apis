@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import httpx
 import pytest
 
@@ -109,6 +111,46 @@ async def test_provider_probe_quota_propagates_upstream_failure():
         await provider.probe_quota(
             {"uid": "u1", "access_key_id": "AK", "secret_access_key": "SK"})
     await provider.aclose()
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_provider_closes_upstream_before_releasing_on_disconnect(cancel):
+    closed = []
+    waiting = asyncio.Event()
+
+    class Body(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'{"text":"first"}\n'
+            waiting.set()
+            await asyncio.Event().wait()
+
+        async def aclose(self):
+            closed.append("body")
+
+    class Pacer:
+        async def wait_turn(self, key=None):
+            pass
+
+        def release(self, key=None):
+            assert closed == ["body"]
+            closed.append("permit")
+
+    provider = CodeArtsProvider(client=_client(lambda request: httpx.Response(200, stream=Body())),
+                                pacer=Pacer())
+    source = provider.stream_chat(_cred().to_dict(), {"messages": []}, "m")
+    try:
+        assert (await anext(source)).content == "first"
+        if cancel:
+            task = asyncio.create_task(anext(source))
+            await waiting.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            await source.aclose()
+        assert closed == ["body", "permit"]
+    finally:
+        await provider.aclose()
+
 
 async def test_provider_stream_chat_pacer_pairing_and_release_on_error():
     def handler(_request: httpx.Request) -> httpx.Response:

@@ -70,7 +70,8 @@ def test_fit_upload_rejects_oversized_envelope(messages, trim_history):
     assert caught.value.status_code == 413
 
 
-async def test_identical_upload_retry_is_scoped_to_key_and_expires(monkeypatch):
+@pytest.mark.parametrize("upload_budget", [0, DEFAULT_UPLOAD_MAX_BYTES])
+async def test_identical_upload_retry_is_scoped_to_key_and_expires(monkeypatch, upload_budget):
     calls = []
     monkeypatch.setattr(client_module, "UPLOAD_TIMEOUT_RETRY_WINDOW_SECONDS", 10)
     monkeypatch.setattr(client_module, "UPLOAD_TIMEOUT_CACHE_SIZE", 1)
@@ -89,7 +90,7 @@ async def test_identical_upload_retry_is_scoped_to_key_and_expires(monkeypatch):
             raise httpx.WriteTimeout("test write timeout")
         return httpx.Response(200, text='{"text":"[DONE]"}\n')
 
-    ca = client(upstream)
+    ca = client(upstream, upload_max_bytes=upload_budget)
 
     async def send(text="original", *, account="a"):
         body = {"messages": [{"role": "user", "content": text}]}
@@ -163,4 +164,67 @@ async def test_codearts_signs_and_sends_the_compacted_body(monkeypatch):
         assert events[0].content == "ok"
         assert len(signed) == 1
     finally:
+        await ca.aclose()
+
+
+async def test_retry_after_timeout_reduces_history_and_signs_new_body():
+    requests = []
+    recent = [{"role": "user", "content": "continue"}, *tool_round("current", "answer"),
+              {"role": "assistant", "content": "acknowledged"}]
+    # Long user history cannot be shortened by the tool-text compressor.
+    old = [{"role": "user", "content": "a" * 400000},
+           {"role": "assistant", "content": "b" * 400000}]
+    body = {"messages": [*old, *recent]}
+
+    def upstream(request):
+        requests.append(request)
+        if len(requests) == 1:
+            raise httpx.WriteTimeout("synthetic timeout")
+        return httpx.Response(200, text=sse_text({"text": "success"}, {"text": "[DONE]"}))
+
+    ca = client(upstream)
+    set_api_key_id("retry-key")
+    try:
+        with pytest.raises(UpstreamUploadTimeout):
+            _ = [event async for event in ca.stream_chat(cred(), body, "m")]
+        events = [event async for event in ca.stream_chat(cred(user_name="another"), body, "m")]
+        assert events[0].content == "success"
+        assert len(requests) == 2
+        assert len(requests[1].content) <= len(requests[0].content) // 2
+        assert json.loads(requests[1].content)["messages"][-4:] == recent
+        from hashlib import sha256
+        assert requests[1].headers["X-Sdk-Content-Sha256"] == sha256(
+            requests[1].content).hexdigest()
+        assert body["messages"] == [*old, *recent]
+    finally:
+        set_api_key_id(None)
+        await ca.aclose()
+
+
+async def test_repeated_timeout_reduces_budget_again_then_recovers():
+    sent = []
+    recent = [{"role": "user", "content": "continue"}, *tool_round("last", "ok"),
+              {"role": "assistant", "content": "ready"}]
+    history = [{"role": "assistant", "content": letter * 300000} for letter in "abc"]
+
+    def upstream(request):
+        sent.append(request.content)
+        if len(sent) <= 2:
+            raise httpx.WriteTimeout("synthetic timeout")
+        return httpx.Response(200, text=sse_text({"text": "done"}, {"text": "[DONE]"}))
+
+    ca = client(upstream)
+    set_api_key_id("progressive-key")
+    try:
+        for _ in range(2):
+            with pytest.raises(UpstreamUploadTimeout):
+                _ = [event async for event in ca.stream_chat(
+                    cred(), {"messages": [*history, *recent]}, "m")]
+        events = [event async for event in ca.stream_chat(
+            cred(), {"messages": [*history, *recent]}, "m")]
+        assert events[0].content == "done"
+        assert len(sent[0]) > len(sent[1]) > len(sent[2])
+        assert json.loads(sent[2])["messages"] == recent
+    finally:
+        set_api_key_id(None)
         await ca.aclose()

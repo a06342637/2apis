@@ -252,6 +252,15 @@ def test_events_role_invalid_is_request_side_not_other():
     assert classify("Message role cannot empty") is ErrKind.INVALID
 
 
+def test_events_credit_exhausted_code_in_http_and_stream():
+    body = b'{"text":"[DONE]", "error_code" : "TM.00001050", "error_msg":"credits exhausted"}'
+    assert codearts_events.classify_status(400, body) is ErrKind.CREDIT
+    event, = codearts_events.parse_line(body.decode(), codearts_events.TextSnapshot())
+    assert event.kind is EventKind.ERROR and event.error_kind is ErrKind.CREDIT
+    assert codearts_events.classify_status(400, body.replace(b"1050", b"10501")) is ErrKind.INVALID
+    assert codearts_events.classify_status(400, b'{"error_msg":"TM.00001050"}') is ErrKind.INVALID
+
+
 def test_events_param_invalid_status_path_is_invalid():
     """HTTP 400 形态的同一错误也判 INVALID（`classify_status` 与流内同口径）。"""
     body = (b'{"error_code":"InferHub.001001005.400",'

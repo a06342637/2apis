@@ -80,6 +80,7 @@ logger = logging.getLogger(__name__)
 
 UPLOAD_TIMEOUT_RETRY_WINDOW_SECONDS = 120
 UPLOAD_TIMEOUT_CACHE_SIZE = 4096
+UPLOAD_RETRY_MIN_BYTES = 256 * 1024
 
 # 流式无总超时防长流截断；短请求 30s 防悬挂（与 TRAE / Kilo 同策略）
 # 写超时覆盖的是上传请求体阶段，不是首字等待：大上下文请求体可达数 MB，
@@ -266,6 +267,12 @@ class UpstreamHTTPError(base.UpstreamHTTPError):
 
     classify_status = staticmethod(codearts_events.classify_status)
 
+    @property
+    def summary(self) -> str:
+        if codearts_events.has_credit_exhausted_code(self.body):
+            return "CodeArts account credits exhausted (TM.00001050)"
+        return ""
+
 
 class _WebCookieExpired(Exception):
     """portal 会话失效（未登录）。
@@ -308,7 +315,7 @@ class CodeArtsClient(LazyClients):
         self._short_client = short_client
         self._proxy = proxy
         self._upload_max_bytes = upload_max_bytes
-        self._upload_timeouts: OrderedDict[tuple[str, bytes], float] = OrderedDict()
+        self._upload_timeouts: OrderedDict[tuple[str, bytes], tuple[float, int]] = OrderedDict()
 
     def chat_url(self) -> str:
         """本次聊天要用的完整地址（legacy 走 `/v1/chat/chat`）。"""
@@ -333,12 +340,20 @@ class CodeArtsClient(LazyClients):
         api_key_id = get_api_key_id()
         upload_key = (api_key_id, hashlib.sha256(raw).digest()) if api_key_id else None
         if upload_key is not None:
-            expires = self._upload_timeouts.get(upload_key, 0)
+            expires, retry_budget = self._upload_timeouts.get(upload_key, (0, 0))
             if time.monotonic() < expires:
-                raise UpstreamUploadRepeat(
-                    "This CodeArts upload recently timed out. Compact the conversation, "
-                    "reduce attachments, or retry in two minutes.")
-            self._upload_timeouts.pop(upload_key, None)
+                smaller = fit_upload(body, retry_budget if self._upload_max_bytes else 0,
+                                     trim_history=not self._legacy)
+                if smaller == raw:
+                    raise UpstreamUploadRepeat(
+                        "This CodeArts upload recently timed out and its protected content "
+                        "cannot be reduced. Compact the conversation, reduce attachments, "
+                        "or retry in two minutes.")
+                logger.info("CodeArts retry upload reduced: request_bytes=%d sent_bytes=%d",
+                            len(raw), len(smaller))
+                raw = smaller
+            else:
+                self._upload_timeouts.pop(upload_key, None)
         path, query = request_path(url)
         headers = signer.sign_headers(
             _sign_credential(credential), method="POST", path=path, raw_query=query,
@@ -357,8 +372,12 @@ class CodeArtsClient(LazyClients):
                         yield event
         except httpx.WriteTimeout as error:
             if upload_key is not None:
+                retry_budget = max(len(raw) // 2, UPLOAD_RETRY_MIN_BYTES)
+                retry_budget = min(
+                    retry_budget, self._upload_timeouts.get(upload_key, (0, retry_budget))[1])
                 self._upload_timeouts[upload_key] = (
-                    time.monotonic() + UPLOAD_TIMEOUT_RETRY_WINDOW_SECONDS)
+                    time.monotonic() + UPLOAD_TIMEOUT_RETRY_WINDOW_SECONDS,
+                    retry_budget)
                 self._upload_timeouts.move_to_end(upload_key)
                 if len(self._upload_timeouts) > UPLOAD_TIMEOUT_CACHE_SIZE:
                     self._upload_timeouts.popitem(last=False)
