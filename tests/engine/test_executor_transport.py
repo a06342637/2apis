@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import ssl
 import time
 
@@ -19,12 +20,18 @@ import httpx
 import pytest
 
 from src.compat.openai.request import parse_chat_request
+from src.compat.responses.response import ResponsesStreamTranslator
+from src.db.conn import Database
+from src.db.crypto import CredentialCipher
+from src.db.migrate import apply_schema
+from src.db.repo import CredentialRepository
 from src.engine.executor import Executor, ExecutorDeps, NoHealthyCredential
 from src.engine.scheduler import Scheduler
 from src.engine.sse import SSE_DONE
 from src.provider.base import ErrKind, UpstreamTransportError, UpstreamUploadTimeout
 from src.provider.codearts import CodeArtsProvider
 from src.stats.collector import StatsCollector
+from tests.helpers.constants import SECRET
 from tests.helpers.events import TRAE_GOOD
 from tests.helpers.http import sse_text
 from tests.provider.codearts._support import client as codearts_client
@@ -210,6 +217,117 @@ async def test_codearts_write_timeout_ends_turn_without_rotating(repo, caplog, s
         assert result["choices"][0]["message"]["content"] == "accepted"
         assert request_sizes == [request_sizes[0]] * 2
     finally:
+        await client.aclose()
+        db.close()
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("has_group_backup", [True, False])
+@pytest.mark.parametrize("http_error", [True, False])
+async def test_codearts_credit_exhaustion_stays_within_group(stream, has_group_backup, http_error):
+    db = Database(":memory:")
+    apply_schema(db.connect())
+    credentials = CredentialRepository(db, CredentialCipher(SECRET))
+    ids = {account: credentials.add(provider="codearts", credential_data=codearts_credential(
+        uid=account, access_key_id=account).to_dict())
+        for account in ("depleted", "backup", "outside")}
+    # A group key uses health tiers before round-robin ordering.
+    db.connect().execute("UPDATE credentials SET health=100 WHERE id=?", (ids["depleted"],))
+    group = (ids["depleted"], ids["backup"]) if has_group_backup else (ids["depleted"],)
+    attempts = []
+
+    def upstream(request):
+        account = request.headers["authorization"].split("Access=", 1)[1].split(",", 1)[0]
+        attempts.append(account)
+        if account == "depleted":
+            failure = {"text": "[DONE]", "error_code": "TM.00001050",
+                       "error_msg": "credits exhausted"}
+            return (httpx.Response(400, json=failure) if http_error
+                    else httpx.Response(200, text=sse_text(failure)))
+        return httpx.Response(200, text=sse_text({"text": "accepted"}, {"text": "[DONE]"}))
+
+    client = codearts_client(upstream)
+    model = "deepseek-v4.1-flash-1017"
+    executor = Executor(ExecutorDeps(
+        providers={"codearts": CodeArtsProvider(client)}, credentials=credentials,
+        scheduler=Scheduler(), stats=StatsCollector(db),
+        model_aliases={"codearts": {model: model}}))
+    request = parse_chat_request({"model": model, "stream": stream,
+                                  "messages": [{"role": "user", "content": "hi"}]})
+    try:
+        if stream:
+            body = b"".join([frame async for frame in executor.stream(
+                request, credential_ids=group)])
+            expected = b"accepted" if has_group_backup else b"all credentials unavailable"
+            assert expected in body
+        elif has_group_backup:
+            result = await executor.complete(request, credential_ids=group)
+            assert result["choices"][0]["message"]["content"] == "accepted"
+        else:
+            with pytest.raises(NoHealthyCredential, match="all credentials unavailable"):
+                await executor.complete(request, credential_ids=group)
+
+        assert attempts == (["depleted", "backup"] if has_group_backup else ["depleted"])
+        cooling = {c.credential_id: c.cooling_kind for c in credentials.candidates()}
+        assert cooling == {ids["depleted"]: "credit", ids["backup"]: None, ids["outside"]: None}
+        rows = db.connect().execute("SELECT ok, error_type FROM usage_events").fetchall()
+        assert [tuple(row) for row in rows] == ([(1, None)] if has_group_backup
+                                                else [(0, "rate_limit")])
+    finally:
+        await client.aclose()
+        db.close()
+
+
+async def test_codearts_responses_disconnect_closes_stream_and_next_turn_works(caplog):
+    db = Database(":memory:")
+    apply_schema(db.connect())
+    credentials = CredentialRepository(db, CredentialCipher(SECRET))
+    credential_id = credentials.add(
+        provider="codearts", credential_data=codearts_credential().to_dict())
+    closed = []
+    calls = []
+
+    class Body(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'{"text":"partial answer"}\n'
+            await asyncio.Event().wait()
+
+        async def aclose(self):
+            closed.append(True)
+
+    def upstream(request):
+        calls.append(True)
+        if len(calls) == 1:
+            return httpx.Response(200, stream=Body())
+        return httpx.Response(200, text=sse_text({"text": "accepted"}, {"text": "[DONE]"}))
+
+    client = codearts_client(upstream)
+    model = "deepseek-v4.1-flash-1017"
+    executor = Executor(ExecutorDeps(
+        providers={"codearts": CodeArtsProvider(client)}, credentials=credentials,
+        scheduler=Scheduler(), stats=StatsCollector(db),
+        model_aliases={"codearts": {model: model}}))
+    request = parse_chat_request({"model": model, "stream": True,
+                                  "messages": [{"role": "user", "content": "hi"}]})
+    caplog.set_level("INFO", logger="src.engine.executor")
+    source = executor.stream(request, translator=ResponsesStreamTranslator(model),
+                             credential_ids=(credential_id,))
+    try:
+        while b"response.output_text.delta" not in await anext(source):
+            pass
+        await source.aclose()
+        assert closed == [True]
+        assert "Client stream disconnected" in caplog.text
+        assert "partial answer" not in caplog.text
+        row = db.connect().execute("SELECT ok,error_type FROM usage_events").fetchone()
+        assert tuple(row) == (0, "client_disconnect")
+        candidate, = credentials.candidates()
+        assert candidate.err_count == 0 and candidate.cooling_until is None
+        result = await executor.complete(request, credential_ids=(credential_id,))
+        assert result["choices"][0]["message"]["content"] == "accepted"
+        assert len(calls) == 2
+    finally:
+        await source.aclose()
         await client.aclose()
         db.close()
 

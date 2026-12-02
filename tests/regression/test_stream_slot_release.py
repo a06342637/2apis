@@ -83,12 +83,16 @@ class _ErrorStreamClient:
 class _HangingClient:
     """吐一个正文后永久挂起：只能靠外部关闭结束，用于模拟客户端断开。"""
 
+    def __init__(self):
+        self.closed = False
+
     async def stream_chat(self, credential, payload, model) -> AsyncIterator[Event]:
         try:
             yield Event(kind=EventKind.CONTENT, content="hi")
             await asyncio.sleep(3600)
         finally:
-            yield Event(kind=EventKind.FINISH, finish_reason="stop")   # pragma: no cover
+            # A closed upstream cannot send another frame during GeneratorExit.
+            self.closed = True
 
 
 def _request(index: int = 0, *, stream: bool = True) -> ChatRequest:
@@ -169,25 +173,29 @@ async def test_three_concurrent_requests_really_run_in_parallel():
 @pytest.mark.asyncio
 async def test_client_disconnect_releases_slot():
     """只取首帧就 aclose（客户端断开）：上游挂起的流也必须被关闭。"""
-    pacer, executor = _build(_HangingClient())
+    client = _HangingClient()
+    pacer, executor = _build(client)
 
     frames = executor.stream_guarded(_request(), username="u")
     async for _ in frames:
         break
     await frames.aclose()
     assert _inflight(pacer) == 0
+    assert client.closed
 
 
 @pytest.mark.asyncio
 async def test_client_disconnect_with_continuation_releases_slot():
     """开启截断续写时断开：ContinuationStream 内层的 provider 流也要关闭。"""
-    pacer, executor = _build(_HangingClient(), max_auto_continues=3)
+    client = _HangingClient()
+    pacer, executor = _build(client, max_auto_continues=3)
 
     frames = executor.stream_guarded(_request(), username="u")
     async for _ in frames:
         break
     await frames.aclose()
     assert _inflight(pacer) == 0
+    assert client.closed
 
 
 @pytest.mark.asyncio

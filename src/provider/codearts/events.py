@@ -113,6 +113,9 @@ _MODEL_ABSENT_MARKERS = ("002002009", "not registered", "4004.200", "benefit not
 # 并发会话打满：上游点名「在途满了」（`TM.00001041`、并发），排空即恢复，
 # 走 CONCURRENCY 的 60s 首枪冷却，不套 MODEL 的翻倍退避（一次打满锁 10min 太久）。
 _CONCURRENCY_MARKERS = ("00001041", "并发")
+# TM.00001050 is an account-level credit error, including when sent with HTTP 400.
+_CREDIT_EXHAUSTED_CODE = "tm.00001050"
+_CREDIT_EXHAUSTED_FIELD = re.compile(r'"error_code"\s*:\s*"tm\.00001050"', re.IGNORECASE)
 # 模型级限流：上游点名当前模型（TPM、429 等），配额类限流恢复慢，走 MODEL。
 _MODEL_THROTTLE_MARKERS = ("tpm", "429", "rate limit", "throttl")
 # 请求与**模型能力**不匹配（换账号没用、重试也没用）→ INVALID，跳过该上游。
@@ -374,6 +377,8 @@ def classify_error_code(code: str | None) -> ErrKind:
     text = (code or "").strip().lower()
     if not text or text == "0":
         return ErrKind.OTHER
+    if text == _CREDIT_EXHAUSTED_CODE:
+        return ErrKind.CREDIT
     if any(marker in text for marker in _MODEL_ABSENT_MARKERS):
         return ErrKind.BLOCKED
     if any(marker in text for marker in _CONCURRENCY_MARKERS):
@@ -418,6 +423,11 @@ def relogin_required(body: bytes) -> str:
     return ""
 
 
+def has_credit_exhausted_code(body: bytes) -> bool:
+    """Match the CodeArts error_code field without matching longer codes or message text."""
+    return _CREDIT_EXHAUSTED_FIELD.search(body.decode("utf-8", errors="replace")) is not None
+
+
 def classify_status(status: int, body: bytes = b"") -> ErrKind:
     """HTTP 状态码 + body 业务码分类（判定顺序即优先级）。
 
@@ -427,7 +437,7 @@ def classify_status(status: int, body: bytes = b"") -> ErrKind:
     text = body.decode("utf-8", errors="replace")
     lowered = text.lower()
     codes = business_codes(text)
-    if status == 402 or 14018 in codes:
+    if status == 402 or 14018 in codes or has_credit_exhausted_code(body):
         return ErrKind.CREDIT
     if 1005 in codes:
         return ErrKind.PLAN

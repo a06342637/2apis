@@ -8,6 +8,15 @@ export type ReleaseNote = {
 // Add one entry for every 2apis release. Grouping and ordering are derived from the version.
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: "0.1.28", title: "CodeArts 恢复与断流清理", categories: ["CodeArts", "网关"],
+    changes: [
+      "账号积分耗尽时按账号处理，分组 Key 继续尝试组内可用账号。",
+      "上传超时后的新请求可缩小旧历史后再次尝试，保留近期对话和工具配对。",
+      "客户端提前断开时及时关闭上游 HTTP 流并归还并发名额，日志记录断开阶段。",
+      "提供 Linux Docker 主机的 CodeArts BBR 路由配置和定时恢复工具。",
+    ],
+  },
+  {
     version: "0.1.27", title: "CodeArts 长对话上传保护", categories: ["CodeArts", "网关"],
     changes: [
       "发送前按 JSON 字节数处理过大的请求，优先压缩旧工具输出，保留系统指令、最新提问和近期消息。",

@@ -28,7 +28,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any
 
-from ...provider.base import CheckinResult, ErrKind, Event, Model, Quota
+from ...provider.base import CheckinResult, ErrKind, Event, Model, Quota, aclose_stream
 from ...tasks.pacer import paced
 from ..login_identity import login_identity_for
 from . import dpop
@@ -108,8 +108,12 @@ class CodeArtsProvider:
         credential = CodeArtsCredential.from_dict(credential_data)
         key = credential_key(credential)
         async with paced(self.pacer, key):
-            async for event in self.client.stream_chat(credential, payload, model):
-                yield event
+            source = self.client.stream_chat(credential, payload, model)
+            try:
+                async for event in source:
+                    yield event
+            finally:
+                await aclose_stream(source)
 
     async def refresh(self, credential_data: dict) -> dict:
         """预刷新：回写新 refresh_token 与临时凭证（一次性 token 必须轮转）。"""

@@ -351,6 +351,8 @@ def test_client_parse_credits_unknown_and_edge_shapes():
 def test_client_upstream_error_kind():
     error = UpstreamHTTPError(401, b"")
     assert error.kind() is ErrKind.DEAD
+    assert error.summary == ""
+
 
 def test_client_defaults_and_chat_url():
     client = CodeArtsClient(endpoint="https://snap.test/", sts_host="https://sts.test/")

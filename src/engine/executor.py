@@ -1567,7 +1567,7 @@ class Executor:
                         attributed = self._note_upstream_error(
                             credential_id, kind, provider_id, target.model, event,
                             username=state.username, started=state.started) or attributed
-                        last_error = UpstreamStreamError(event)
+                        last_error, last_kind = UpstreamStreamError(event), kind
                         broken = True
                         break
                     if event.kind is EventKind.FINISH:
@@ -2013,6 +2013,10 @@ class Executor:
         """
         state.recorded = True
         usage = state.translator.usage
+        logger.info("Client stream disconnected: provider=%s model=%s elapsed_ms=%d "
+                    "ttfb_ms=%s usage_reported=%s",
+                    state.provider, target.model, _elapsed_ms(state.started),
+                    state.ttfb_ms(), usage is not None)
         self._deps.record(
             username=state.username, provider=state.provider,
             credential_id=state.credential_id, model=target.model, ok=False,
