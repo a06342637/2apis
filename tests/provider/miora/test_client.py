@@ -13,6 +13,7 @@ from src.provider.base import (
     EventKind,
     InvalidModelName,
     Model,
+    UpstreamIncompleteResponse,
     UpstreamProtocolViolation,
     UpstreamReloginRequired,
     UpstreamTurnFailure,
@@ -1083,5 +1084,99 @@ async def test_bad_terminal_fails_once_and_preserves_usage(acp, api, terminal):
             assert [method for method, _ in acp.calls].count("session/prompt") == 1
             assert [method for method, _ in acp.calls].count("session/cancel") == 1
             assert not client._account(account).lock.locked()
+        finally:
+            await client.aclose()
+
+
+@pytest.mark.parametrize(("model", "frames", "expected"), [
+    (
+        "primary-model",
+        [{"error": {"code": -32603, "message": "internal"}}],
+        True,
+    ),
+    (
+        "primary-model",
+        [
+            {"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": "session", "update": {
+                    "sessionUpdate": "usage_update",
+                    "usage": {"inputTokens": 0, "outputTokens": 0, "cachedReadTokens": 0},
+                }}},
+            {"result": {"stopReason": "refusal"}},
+        ],
+        True,
+    ),
+    (
+        "hy4flash-free",
+        [{"result": {"stopReason": "refusal"}}],
+        False,
+    ),
+    (
+        "primary-model",
+        [update("agent_message_chunk", "partial"), {"result": {"stopReason": "refusal"}}],
+        False,
+    ),
+    (
+        "primary-model",
+        [
+            {"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": "session", "update": {
+                    "sessionUpdate": "usage_update",
+                    "usage": {"inputTokens": 12, "outputTokens": 0},
+                }}},
+            {"result": {"stopReason": "refusal"}},
+        ],
+        False,
+    ),
+    (
+        "primary-model",
+        [{"result": {"stopReason": "cancelled"}}],
+        False,
+    ),
+])
+async def test_zero_progress_paid_turn_failure_marks_credit_exhaustion_candidate(
+    acp, api, model, frames, expected,
+):
+    _, transport = api
+    acp.frames = frames
+    account = MioraCredential("fixture", uid="account")
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = MioraClient(short_client=http, stream_client=http)
+        try:
+            with pytest.raises(UpstreamIncompleteResponse) as caught:
+                async for _ in client.stream_chat(account, {"messages": []}, model):
+                    pass
+            assert caught.value.may_be_credit_exhausted is expected
+        finally:
+            await client.aclose()
+
+
+@pytest.mark.parametrize(("model", "progressed", "expected"), [
+    ("primary-model", False, True),
+    ("primary-model", True, False),
+    ("hy4flash-free", False, False),
+])
+async def test_acp_end_turn_refusal_respects_paid_and_progress_guards(
+    acp, api, monkeypatch, model, progressed, expected,
+):
+    _, transport = api
+
+    async def refusal_frames(self, method, params):
+        if method != "session/prompt":
+            yield {"jsonrpc": "2.0", "id": 1, "result": RAW if method == "session/load" else {}}
+            return
+        if progressed:
+            yield update("agent_thought_chunk", "thinking")
+        raise UpstreamIncompleteResponse("Miora ACP 对话未成功结束", may_be_credit_exhausted=True)
+
+    monkeypatch.setattr(FakeAcp, "rpc_frames", refusal_frames)
+    account = MioraCredential("fixture", uid="account")
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = MioraClient(short_client=http, stream_client=http)
+        try:
+            with pytest.raises(UpstreamIncompleteResponse) as caught:
+                async for _ in client.stream_chat(account, {"messages": []}, model):
+                    pass
+            assert caught.value.may_be_credit_exhausted is expected
         finally:
             await client.aclose()

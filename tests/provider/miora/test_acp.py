@@ -762,3 +762,33 @@ async def test_unknown_terminal_reason_is_not_written_to_logs(monkeypatch, caplo
                 "session/prompt", {"sessionId": "s"})]
     assert "Miora ACP turn failed: stop_reason=unknown" in caplog.text
     assert "sensitive-upstream-detail" not in caplog.text
+
+
+@pytest.mark.parametrize(("reason", "with_callback", "expected"), [
+    ("refusal", False, True),
+    ("refusal", True, False),
+    ("error", False, False),
+    ("cancelled", False, False),
+])
+async def test_refusal_before_callbacks_marks_credit_exhaustion_candidate(
+    monkeypatch, reason, with_callback, expected,
+):
+    async with httpx.AsyncClient() as client:
+        connection = AcpConnection(client, URL, "synthetic")
+
+        async def post(_request):
+            if with_callback:
+                await connection._queue.put({"id": "cb", "method": "session/request_permission"})
+            await connection._queue.put({"method": "session/endTurn", "params": {
+                "sessionId": "s", "stopReason": reason,
+            }})
+
+        async def reject(_frame):
+            return None
+
+        monkeypatch.setattr(connection, "_post", post)
+        monkeypatch.setattr(connection, "_reject_request", reject)
+        with pytest.raises(UpstreamIncompleteResponse) as caught:
+            _ = [frame async for frame in connection.rpc_frames(
+                "session/prompt", {"sessionId": "s"})]
+    assert caught.value.may_be_credit_exhausted is expected

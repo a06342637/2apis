@@ -738,6 +738,11 @@ class UpstreamIncompleteResponse(UpstreamTurnFailure):
 
     error_code = "upstream_incomplete_response"
 
+    def __init__(self, message: str, *, public: str | None = None,
+                 may_be_credit_exhausted: bool = False) -> None:
+        super().__init__(message, public=public)
+        self.may_be_credit_exhausted = may_be_credit_exhausted
+
 
 class UpstreamUploadTimeout(UpstreamTurnFailure):
     """The upstream may have received the request, so do not send it again."""

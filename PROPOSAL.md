@@ -1,5 +1,10 @@
 # Coding2API 设计文档
 
+## 2apis v0.1.30 Miora 零积分拒单复探与换号
+
+- Miora 付费模型在无正文、无思考分片、无工具回调/原生工具尝试且无正数 token 用量时，若收到 `session/endTurn` 的 `stopReason="refusal"` 或 `session/prompt` 的 JSON-RPC `error`，将其标为待核实额度的前置拒单候选；免费 `x0` 模型、续写后续轮次及已有进展的回合不标记。
+- 执行器在流式未出帧或非流式无正文事件时捕获该候选，复用带并发去重的现场探额：确认余额耗尽时立即触发 Miora 自动暂停落库，清空本轮零值用量快照，按 `CREDIT` 记录并轮换到允许范围内的下一个健康账号，成功后迁移会话亲和；全池耗尽时返回 `Miora account credits exhausted`。若复探仍有正余额则保持原 `upstream_incomplete_response` 报错收尾，不冷却账号也不重放。Miora 积分恢复自动启用时同步清除 `credit` 冷却。
+
 ## 2apis v0.1.29 Miora 客户端工具交接
 
 - 完整 Conversation JSON 之后明确工具协议：其中的 system/developer 执行要求属于调用端任务，模型通过普通最终文本返回 JSON 函数提案。原目录中的客户端函数在调用端仍可用，不因 ACP 运行时不认识同名函数而宣告不可用；末尾重复函数名列表，保留原 schema、历史顺序和调用 ID。

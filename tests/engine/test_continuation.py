@@ -11,7 +11,13 @@ from src.engine.continuation import (
     continues,
     extend_payload,
 )
-from src.provider.base import Event, EventKind, UpstreamTurnFailure, Usage
+from src.provider.base import (
+    Event,
+    EventKind,
+    UpstreamIncompleteResponse,
+    UpstreamTurnFailure,
+    Usage,
+)
 
 
 def test_continues_only_on_length():
@@ -352,3 +358,29 @@ async def test_cumulative_usage_within_round_is_not_added_twice():
     assert [event.usage for event in events if event.kind is EventKind.USAGE] == [
         Usage(10, 5, cached_tokens=3), Usage(30, 13, cached_tokens=3)]
     assert len(provider.payloads) == 2
+
+
+@pytest.mark.parametrize(("rounds_before_error", "expected"), [(0, True), (1, False)])
+async def test_continuation_clears_credit_candidate_after_completed_round(
+    rounds_before_error, expected,
+):
+    class _FailingProvider:
+        def __init__(self):
+            self.calls = 0
+
+        async def stream_chat(self, _data, _payload, _model):
+            self.calls += 1
+            if self.calls <= rounds_before_error:
+                yield Event(kind=EventKind.FINISH, finish_reason="length")
+                return
+            raise UpstreamIncompleteResponse(
+                "Miora ACP 对话未成功结束", may_be_credit_exhausted=True,
+            )
+
+    stream = ContinuationStream(
+        _FailingProvider(), {}, {"messages": []}, "m", max_continues=3,
+    )
+    with pytest.raises(UpstreamIncompleteResponse) as caught:
+        async for _ in stream:
+            pass
+    assert caught.value.may_be_credit_exhausted is expected

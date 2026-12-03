@@ -175,6 +175,28 @@ def _rate(value: Any) -> float | None:
     return float(value) if math.isfinite(value) and value >= 0 else None
 
 
+def _event_progressed(event: Event) -> bool:
+    if event.kind in (EventKind.CONTENT, EventKind.REASONING, EventKind.FINISH):
+        return True
+    usage = event.usage
+    return event.kind == EventKind.USAGE and usage is not None and any(
+        (value or 0) > 0
+        for value in (
+            usage.input_tokens,
+            usage.output_tokens,
+            usage.cached_tokens,
+            usage.reasoning_tokens,
+        )
+    )
+
+
+def _credit_error_frame(frame: dict) -> bool:
+    if "error" in frame:
+        return True
+    result = frame.get("result")
+    return isinstance(result, dict) and result.get("stopReason") == "refusal"
+
+
 def validate_payload(payload: dict) -> None:
     """ACP 没有采样参数入口，显式拒绝不能兑现的参数。"""
     messages = payload.get("messages", [])
@@ -543,6 +565,10 @@ class MioraClient(LazyClients):
                               payload: dict, prompt: list[dict],
                               selected: tuple[str, str]) -> AsyncIterator[Event]:
         raw_model, tier = selected
+        paid = next(
+            (item.credit_rate != 0 for item in account.models if item.id == raw_model),
+            True,
+        )
         tier = tier or account.default_tier
         endpoint, token = await self._runtime(credential, account)
         session = await self._session(credential, account)
@@ -559,6 +585,7 @@ class MioraClient(LazyClients):
         text: list[str] = []
         text_length = 0
         has_reply = False
+        progressed = False
         finish: Event | None = None
         async with self._connection(credential, account, endpoint, token) as connection:
             loaded = await self._initialize(connection, session)
@@ -573,6 +600,7 @@ class MioraClient(LazyClients):
                         "sessionId": session, "prompt": prompt})) as frames:
                     async for frame in frames:
                         if isinstance(frame, AcpPermissionDenied):
+                            progressed = True
                             handoff.deny(frame.tool_call_id)
                             continue
                         params = frame.get("params")
@@ -583,6 +611,7 @@ class MioraClient(LazyClients):
                         if update is not None:
                             if params.get("sessionId") != session:
                                 raise handoff.blocked("session_mismatch")
+                            progressed = True
                             handoff.observe(update)
                             # Discard any draft before the native attempt or while it was pending.
                             text.clear()
@@ -593,6 +622,18 @@ class MioraClient(LazyClients):
                                 if event.kind in (EventKind.FINISH, EventKind.ERROR):
                                     raise handoff.blocked("pending_at_terminal")
                                 continue
+                            if event.kind == EventKind.ERROR:
+                                # One terminal failure, with no partial tool proposals or replay.
+                                raise UpstreamIncompleteResponse(
+                                    "Miora 对话未成功结束",
+                                    may_be_credit_exhausted=(
+                                        paid
+                                        and not progressed
+                                        and not getattr(connection, "prompt_callback_seen", False)
+                                        and _credit_error_frame(frame)
+                                    ),
+                                )
+                            progressed = progressed or _event_progressed(event)
                             if tools and event.kind == EventKind.CONTENT:
                                 text_length += len(event.content or "")
                                 if text_length > MAX_TOOL_RESPONSE_CHARS:
@@ -600,14 +641,15 @@ class MioraClient(LazyClients):
                                 text.append(event.content or "")
                             elif event.kind == EventKind.FINISH:
                                 finish = event
-                            elif event.kind == EventKind.ERROR:
-                                # One terminal failure, with no partial tool proposals or replay.
-                                raise UpstreamIncompleteResponse("Miora 对话未成功结束")
                             else:
                                 if (event.kind == EventKind.CONTENT
                                         and (event.content or "").strip()):
                                     has_reply = True
                                 yield event
+            except UpstreamIncompleteResponse as error:
+                if not paid or progressed:
+                    error.may_be_credit_exhausted = False
+                raise
             finally:
                 if finish is None:
                     await connection.notify("session/cancel", {"sessionId": session})

@@ -972,8 +972,15 @@ class CredentialRepository:
         if balance > 0:
             if paused is None:
                 return None
-            conn.execute("UPDATE credentials SET enabled = 1, miora_exhausted_at = NULL "
-                         "WHERE id = ?", (credential_id,))
+            conn.execute(
+                "UPDATE credentials SET enabled = 1, miora_exhausted_at = NULL, "
+                "cooling_until = CASE WHEN cooling_kind = 'credit' "
+                "THEN NULL ELSE cooling_until END, "
+                "cooling_kind = CASE WHEN cooling_kind = 'credit' "
+                "THEN NULL ELSE cooling_kind END "
+                "WHERE id = ?",
+                (credential_id,),
+            )
             _record_credential_event(conn, credential_id, "enabled", detail="Miora 积分恢复")
             return "积分恢复，自动启用", ""
         if previous["enabled"]:

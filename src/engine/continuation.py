@@ -153,7 +153,9 @@ class ContinuationStream:
                 content_parts, reasoning_parts = [], []
                 source = self._provider.stream_chat(
                     self._credential_data, self._payload, self._model)
-        except UpstreamTurnFailure:
+        except UpstreamTurnFailure as error:
+            if self.continues_done and isinstance(error, UpstreamIncompleteResponse):
+                error.may_be_credit_exhausted = False
             # The submitted turn cannot be replayed, but its reported usage still counts.
             usage = _add_usage(completed_usage, round_usage)
             if not _usage_is_empty(usage):

@@ -40,6 +40,7 @@ from ..provider.base import (
     Event,
     EventKind,
     Model,
+    UpstreamIncompleteResponse,
     UpstreamProtocolViolation,
     UpstreamReloginRequired,
     UpstreamTransportError,
@@ -288,6 +289,18 @@ class _StreamTimeout(Exception):
 
     def kind(self) -> ErrKind:
         return ErrKind.SOFT
+
+
+class _CreditExhaustedTurn(Exception):
+    """零进展前置拒单经现场复探确认为零余额：按 CREDIT 冷却并轮换。"""
+
+    def __init__(self, provider_id: str) -> None:
+        label = {"miora": "Miora"}.get(provider_id, provider_id)
+        self.summary = f"{label} account credits exhausted"
+        super().__init__(self.summary)
+
+    def kind(self) -> ErrKind:
+        return ErrKind.CREDIT
 
 
 class _TimedReader:
@@ -1601,13 +1614,26 @@ class Executor:
                         yield frame
                     return
             except UpstreamTurnFailure as error:
-                self._record_unclassified_failure(
-                    username=state.username, provider_id=provider_id, credential_id=credential_id,
-                    model=target.model, started=state.started, error=error,
-                    usage=state.translator.usage)
-                # Do not record a successful turn if the client closes on the error frame.
-                state.recorded = True
-                raise
+                credit_error = await self._credit_turn_failure(
+                    error, credential_id, provider_id, allow_rotate=not emitted)
+                if credit_error is None:
+                    self._record_unclassified_failure(
+                        username=state.username, provider_id=provider_id,
+                        credential_id=credential_id,
+                        model=target.model, started=state.started, error=error,
+                        usage=state.translator.usage)
+                    # Do not record a successful turn if the client closes on the error frame.
+                    state.recorded = True
+                    raise
+                state.translator.usage = None
+                logger.warning("上游 %s 错误（凭证 %s，kind=%s）: %s",
+                               provider_id, credential_id, ErrKind.CREDIT,
+                               _error_detail(credit_error))
+                attributed = self._note_upstream_error(
+                    credential_id, ErrKind.CREDIT, provider_id, target.model,
+                    credit_error, username=state.username,
+                    started=state.started) or attributed
+                last_error, last_kind = credit_error, ErrKind.CREDIT
             except Exception as error:  # noqa: BLE001 - 统一转为冷却或上抛
                 reason = _content_rejection_reason(error)
                 if reason is not None:
@@ -2259,10 +2285,22 @@ class Executor:
                             # 错误已经终结本轮；不能继续等上游EOF，把失败请求占号到超时。
                             break
             except UpstreamTurnFailure as error:
-                self._record_unclassified_failure(
-                    username=username, provider_id=provider_id, credential_id=credential_id,
-                    model=target.model, started=started, error=error, usage=_last_usage(events))
-                raise
+                credit_error = await self._credit_turn_failure(
+                    error, credential_id, provider_id,
+                    allow_rotate=all(e.kind is EventKind.USAGE for e in events))
+                if credit_error is None:
+                    self._record_unclassified_failure(
+                        username=username, provider_id=provider_id, credential_id=credential_id,
+                        model=target.model, started=started, error=error, usage=_last_usage(events))
+                    raise
+                first_event_at = None
+                logger.warning("上游 %s 错误（凭证 %s，kind=%s）: %s",
+                               provider_id, credential_id, ErrKind.CREDIT,
+                               _error_detail(credit_error))
+                attributed = self._note_upstream_error(
+                    credential_id, ErrKind.CREDIT, provider_id, target.model,
+                    credit_error, username=username, started=started) or attributed
+                last_error, last_kind = credit_error, ErrKind.CREDIT
             except ContentRejected:
                 # 已记账；直接交给上层（不进入冷却/换号/回退）
                 raise
@@ -2821,6 +2859,21 @@ class Executor:
             return ErrKind.CREDIT
         return _dead_as_credit(
             quota_exhausted=await self._probe_quota_now(credential_id, provider_id))
+
+    async def _credit_turn_failure(
+        self, error: UpstreamTurnFailure, credential_id: str, provider_id: str,
+        *, allow_rotate: bool,
+    ) -> _CreditExhaustedTurn | None:
+        """零进展前置拒单：仅在未交付正文且现场复探确认零余额时转 CREDIT 轮换。"""
+        if (not allow_rotate
+                or not isinstance(error, UpstreamIncompleteResponse)
+                or not error.may_be_credit_exhausted):
+            return None
+        exhausted = (
+            self._quota_exhausted(credential_id, provider_id)
+            or await self._probe_quota_now(credential_id, provider_id)
+        )
+        return _CreditExhaustedTurn(provider_id) if exhausted else None
 
     async def _probe_quota_now(self, credential_id: str,
                                provider_id: str) -> bool:

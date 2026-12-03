@@ -8,6 +8,14 @@ export type ReleaseNote = {
 // Add one entry for every 2apis release. Grouping and ordering are derived from the version.
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: "0.1.30", title: "Miora 零积分拒单复探与换号", categories: ["Miora", "调度"],
+    changes: [
+      "Miora 付费模型零进展下收到 ACP refusal 或 prompt RPC 错误时，在出帧前现场复探账号额度。",
+      "确认零积分时当场自动暂停空号，并在同一请求内无感切至组内健康账号及迁移会话粘性。",
+      "账号仍有正积分或已有生成进展时保持原受控错误，不误停健康账号也不重放。",
+    ],
+  },
+  {
     version: "0.1.29", title: "Miora 客户端工具交接", categories: ["Miora", "工具调用"],
     changes: [
       "长历史和大量工具定义下，明确将工具调用作为 JSON 提案交给客户端执行。",

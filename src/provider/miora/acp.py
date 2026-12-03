@@ -113,6 +113,7 @@ class AcpConnection:
         self._queue: asyncio.Queue[dict | Exception | _PromptPostEOF] = asyncio.Queue(maxsize=4)
         self._next_id = 0
         self._active_method = ""
+        self.prompt_callback_seen = False
         self._context: Any = None
         self._reader: asyncio.Task | None = None
 
@@ -255,6 +256,7 @@ class AcpConnection:
         request_id = self._next_id
         request = {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}
         self._active_method = method
+        self.prompt_callback_seen = False
         task = asyncio.create_task(self._post(request))
         result: dict | None = None
         end_params: dict | None = None
@@ -285,6 +287,7 @@ class AcpConnection:
                         post_eof = True
                 else:
                     if "method" in frame and "id" in frame:
+                        self.prompt_callback_seen = True
                         if is_prompt and frame["method"] == "session/request_permission":
                             # A failed denial ACK is not permission to replay this submitted turn.
                             try:
@@ -334,7 +337,12 @@ class AcpConnection:
                                     # POST 的成功 result 将本轮部分回答收成成功。
                                     label = reason if reason in _FAILED_STOP_REASONS else "unknown"
                                     logger.warning("Miora ACP turn failed: stop_reason=%s", label)
-                                    raise UpstreamIncompleteResponse("Miora ACP 对话未成功结束")
+                                    raise UpstreamIncompleteResponse(
+                                        "Miora ACP 对话未成功结束",
+                                        may_be_credit_exhausted=(
+                                            not self.prompt_callback_seen and reason == "refusal"
+                                        ),
+                                    )
                         yield frame
                 # GET endTurn 是内容已全部送达的栅栏；POST result 先到也不丢尾帧。
                 if result is not None and end_params is not None:
