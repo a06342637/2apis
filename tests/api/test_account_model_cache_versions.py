@@ -293,3 +293,21 @@ def test_other_channel_catalog_timeout_keeps_original_cache_interval(miora_app, 
     assert fetch() == {cid: {}} and attempts == 1
     now = 1_000.0 + account_models.ACCOUNT_MODEL_TTL_SECONDS
     assert fetch() == {cid: {"refreshed": refreshed}} and attempts == 2
+
+
+def test_frozen_miora_account_is_disabled_during_catalog_refresh(miora_app):
+    app, client, network = miora_app
+    services = app.state.services
+    cid, = add_accounts(services, 1)
+
+    async def frozen(_credential):
+        raise MioraHTTPError(
+            403, '{"code":11006,"message":"您的账号已被冻结，请联系管理员解冻。"}'.encode(),
+        )
+
+    network.fetch_models = frozen
+    assert client.portal.call(account_model_tables, services, (cid,)) == {}
+    row = next(r for r in services.credentials.list_all() if r["id"] == cid)
+    assert row["disabled"] == 1
+    assert row["disabled_reason"] == "Miora 账号已被冻结"
+    assert cid not in services.credential_model_cache

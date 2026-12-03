@@ -12,10 +12,18 @@ SUCCESS_STOP_REASONS = NORMAL_STOP_REASONS + LENGTH_STOP_REASONS
 _MAX_TOKEN_COUNT = 2**63 - 1  # SQLite INTEGER limit.
 
 
+_FROZEN_MARKERS = ("11006", "账号已被冻结", "account is frozen", "account frozen")
+
+
+def is_frozen_body(body: bytes) -> bool:
+    text = body.decode("utf-8", errors="replace").lower()
+    return any(marker in text for marker in _FROZEN_MARKERS)
+
+
 def classify_status(status: int, body: bytes = b"") -> ErrKind:
     """长登录票失效、短运行时票、额度与模型权限由调用路径进一步分流。"""
     text = body.decode("utf-8", errors="replace").lower()
-    if status == 401:
+    if status == 401 or is_frozen_body(body):
         return ErrKind.DEAD
     if status == 429:
         return ErrKind.SOFT

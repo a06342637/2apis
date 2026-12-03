@@ -1,6 +1,6 @@
 import { ApiError } from "./client";
 
-/** 一行服务端日志（已脱敏；`request_id` 仅在有请求上下文时下发）。 */
+/** 一行服务端日志（已脱敏；`request_id` 与渠道/账号归属仅在有上下文时下发）。 */
 export interface LogLine {
   seq: number;
   ts: number;
@@ -8,6 +8,9 @@ export interface LogLine {
   logger: string;
   message: string;
   request_id?: string;
+  provider?: string;
+  credential_id?: string;
+  credential_name?: string;
 }
 
 export interface LogsResponse {

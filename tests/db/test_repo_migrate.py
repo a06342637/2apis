@@ -828,3 +828,29 @@ def test_migrate_creates_rescue_covering_index(tmp_path):
         apply_schema(db.connect())
     finally:
         db.close()
+
+
+def test_migrate_adds_log_attribution_columns_to_legacy_db(tmp_path):
+    from src.db.migrate import SCHEMA_VERSION
+
+    sub = tmp_path / "db"
+    sub.mkdir()
+    db = Database(sub / "legacy-logs.sqlite3")
+    try:
+        conn = db.connect()
+        apply_schema(conn)
+        conn.execute("ALTER TABLE log_events DROP COLUMN provider")
+        conn.execute("ALTER TABLE log_events DROP COLUMN credential_id")
+        conn.execute("PRAGMA user_version = 46")
+        conn.execute(
+            "INSERT INTO log_events (ts, level, logger, message, request_id) "
+            "VALUES (100, 'WARNING', 'src.x', 'legacy line', 'req-1')"
+        )
+        apply_schema(conn)
+        row = conn.execute(
+            "SELECT message, provider, credential_id FROM log_events WHERE request_id = 'req-1'"
+        ).fetchone()
+        assert tuple(row) == ("legacy line", None, None)
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+    finally:
+        db.close()

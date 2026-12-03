@@ -17,6 +17,8 @@ from ..request_context import (
     resolve_request_id,
     session_id_from_headers,
     set_api_key_id,
+    set_credential_id,
+    set_log_provider,
     set_request_id,
     set_session_id,
 )
@@ -62,6 +64,8 @@ class RequestIdMiddleware:
             # 调用，最可靠。
             set_api_key_id(None)
             set_session_id(None)
+            set_credential_id(None)
+            set_log_provider(None)
             # request_id 也要复原：超时/后台任务可能比请求活得久，残留旧 ID 会
             # 让后续写入落进别人的 request_id（归因的「换号救回」按它关联）。
             set_request_id(None)

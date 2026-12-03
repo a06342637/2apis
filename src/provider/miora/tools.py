@@ -8,12 +8,17 @@ Miora 网页 ACP 没有公开的 OpenAI tools 注册入口。本适配器明确�
 from __future__ import annotations
 
 import json
+import logging
 import math
 import re
 import uuid
 from typing import Any
 
 from ..base import ErrKind, Event, EventKind, UpstreamTurnFailure
+
+logger = logging.getLogger(__name__)
+_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
+_VALID_ESCAPES = frozenset('"\\/bfnrt')
 
 _FENCED_JSON = re.compile(r"\A```(?:json)?\s*\n(.*)\n```\s*\Z", re.DOTALL)
 _STRUCTURED_REPLY = re.compile(r'\A(?:\{|```json\b|[^\n`{}]*\{\s*"tool_calls"\s*:)',
@@ -193,6 +198,10 @@ def prepare_prompt(payload: dict) -> list[dict]:
             "For an operation that needs a caller function, your entire final text must be "
             'exactly {"content":null,"tool_calls":[{"name":"declared function",'
             '"arguments":{"parameter":"value"}}]}. '
+            "Historical assistant.tool_calls in Conversation JSON store wire-encoded string "
+            'arguments, but in your reply each tool_calls item\'s "arguments" must be a direct '
+            "JSON object (never a JSON-encoded string, and never inline parameters outside "
+            '"arguments"). '
             "Use the real declared name and schema-valid arguments from Client functions. "
             "Printing this JSON is the complete tool handoff for this turn; stop and wait "
             "for the caller's matching tool result."
@@ -208,7 +217,8 @@ class MioraToolResponseError(UpstreamTurnFailure):
     summary = "Miora returned an invalid client tool response"
 
 
-def _response_error() -> MioraToolResponseError:
+def _response_error(reason: str = "invalid_format") -> MioraToolResponseError:
+    logger.warning("Miora client tool response rejected: reason=%s", reason)
     return MioraToolResponseError("Miora 客户端工具响应不符合约定的 JSON 格式")
 
 
@@ -313,28 +323,119 @@ def _matches(value: Any, schema: Any, root: dict, depth: int = 0) -> bool:
     return True
 
 
-def _client_call_fields(call: Any) -> tuple[Any, Any]:
+def _escape_invalid_backslashes(raw: str) -> str:
+    """Repair lone invalid JSON backslash escapes inside string literals (e.g. regex/paths)."""
+    out: list[str] = []
+    in_string = False
+    index = 0
+    length = len(raw)
+    while index < length:
+        char = raw[index]
+        if not in_string:
+            if char == '"':
+                in_string = True
+            out.append(char)
+            index += 1
+            continue
+        if char == '"':
+            in_string = False
+            out.append(char)
+            index += 1
+            continue
+        if char != "\\":
+            out.append(char)
+            index += 1
+            continue
+        if index + 1 >= length:
+            out.append("\\\\")
+            index += 1
+            continue
+        nxt = raw[index + 1]
+        if nxt in _VALID_ESCAPES:
+            out.append(char)
+            out.append(nxt)
+            index += 2
+            continue
+        if (
+            nxt == "u"
+            and index + 5 < length
+            and all(c in _HEX_CHARS for c in raw[index + 2 : index + 6])
+        ):
+            out.append(raw[index : index + 6])
+            index += 6
+            continue
+        out.append("\\\\")
+        index += 1
+    return "".join(out)
+
+
+def _load_json(raw: str, *, allow_missing_list_close: bool = False) -> Any:
+    try:
+        return json.loads(raw, parse_constant=_reject_json_constant,
+                          parse_float=_finite_json_float)
+    except (ValueError, RecursionError) as error:
+        repaired = _escape_invalid_backslashes(raw)
+        if repaired != raw:
+            try:
+                return json.loads(repaired, parse_constant=_reject_json_constant,
+                                  parse_float=_finite_json_float)
+            except (ValueError, RecursionError):
+                pass
+        trimmed = repaired.rstrip()
+        if allow_missing_list_close and trimmed.endswith("}}"):
+            try:
+                parsed = json.loads(trimmed[:-1] + "]}",
+                                    parse_constant=_reject_json_constant,
+                                    parse_float=_finite_json_float)
+            except (ValueError, RecursionError):
+                raise error from None
+            if (isinstance(parsed, dict) and set(parsed) == {"content", "tool_calls"}
+                    and isinstance(parsed["tool_calls"], list)):
+                return parsed
+        raise error
+
+
+def _decode_arguments(arguments: Any) -> Any:
+    if not isinstance(arguments, str):
+        return arguments
+    try:
+        return _load_json(arguments)
+    except (ValueError, RecursionError) as error:
+        raise _response_error("invalid_arguments_json") from error
+
+
+def _client_call_fields(call: Any, definitions: dict[str, dict]) -> tuple[Any, Any]:
     """Decode a text-bridge proposal, never a native ACP tool notification."""
     if not isinstance(call, dict):
-        raise _response_error()
-    if set(call) == {"name", "arguments"}:
-        return call["name"], call["arguments"]
+        raise _response_error("invalid_call_shape")
+    if "name" in call and "arguments" in call:
+        if call.keys() - {"name", "arguments", "id", "index", "type"} or (
+            "type" in call and call["type"] != "function"
+        ):
+            raise _response_error("invalid_call_shape")
+        return call["name"], _decode_arguments(call["arguments"])
+    if "name" in call and "function" not in call:
+        name = call["name"]
+        if not isinstance(name, str) or name not in definitions or (
+            "type" in call and call["type"] != "function"
+        ):
+            raise _response_error("invalid_call_shape")
+        inlined = {k: v for k, v in call.items() if k not in {"name", "id", "index", "type"}}
+        props = definitions[name].get("parameters", {}).get("properties")
+        if not inlined or not isinstance(props, dict) or not (set(inlined) <= set(props)):
+            raise _response_error("invalid_call_shape")
+        return name, inlined
     if call.keys() - {"type", "function", "id", "index"} or call.get("type") != "function":
-        raise _response_error()
+        raise _response_error("invalid_call_shape")
     # The text bridge owns downstream correlation: ignore upstream IDs and positions.
     # Only the declared name and schema-validated arguments can become a client proposal.
     function = call.get("function")
     if not isinstance(function, dict) or set(function) != {"name", "arguments"}:
-        raise _response_error()
+        raise _response_error("invalid_call_shape")
     arguments = function["arguments"]
     if not isinstance(arguments, str):
-        raise _response_error()
-    try:
-        value = json.loads(arguments, parse_constant=_reject_json_constant,
-                           parse_float=_finite_json_float)
-    except (ValueError, RecursionError) as error:
-        raise _response_error() from error
-    return function["name"], value
+        raise _response_error("invalid_call_shape")
+    return function["name"], _decode_arguments(arguments)
 
 
 def parse_response(text: str, payload: dict) -> list[Event]:
@@ -346,37 +447,36 @@ def parse_response(text: str, payload: dict) -> list[Event]:
     match = _FENCED_JSON.fullmatch(text.strip())
     raw = match.group(1) if match else text
     try:
-        response = json.loads(raw, parse_constant=_reject_json_constant,
-                              parse_float=_finite_json_float)
-    except ValueError as error:
+        response = _load_json(raw, allow_missing_list_close=True)
+    except (ValueError, RecursionError) as error:
         # auto/none 不承诺调用工具；正常终态的普通文本可以直接返回。
         # 疑似桥接信封（含截断、混有前后缀）不得降级成正文，更不能放行调用。
         if (choice in ("auto", "none") and text.strip()
                 and not _STRUCTURED_REPLY.search(raw.lstrip())):
             return [Event(kind=EventKind.CONTENT, content=text)]
-        raise _response_error() from error
+        raise _response_error("invalid_json") from error
     if not isinstance(response, dict) or set(response) != {"content", "tool_calls"}:
-        raise _response_error()
+        raise _response_error("envelope_mismatch")
     content, calls = response["content"], response["tool_calls"]
     if content is not None and not isinstance(content, str) or not isinstance(calls, list):
-        raise _response_error()
+        raise _response_error("envelope_mismatch")
     if choice == "none" and calls or choice in ("required", "forced") and not calls:
-        raise _response_error()
+        raise _response_error("choice_violation")
     if payload.get("parallel_tool_calls") is False and len(calls) > 1:
-        raise _response_error()
+        raise _response_error("parallel_violation")
     events: list[Event] = []
     if content:
         events.append(Event(kind=EventKind.CONTENT, content=content))
     tools: list[dict[str, Any]] = []
     for index, call in enumerate(calls):
-        name, arguments = _client_call_fields(call)
+        name, arguments = _client_call_fields(call, definitions)
         if not isinstance(name, str) or name not in definitions or not isinstance(arguments, dict):
-            raise _response_error()
+            raise _response_error("undeclared_or_non_object_args")
         if forced is not None and name != forced:
-            raise _response_error()
+            raise _response_error("choice_violation")
         schema = definitions[name].get("parameters", {})
         if not _matches(arguments, schema, schema):
-            raise _response_error()
+            raise _response_error("schema_mismatch")
         tools.append(
             {
                 "index": index,

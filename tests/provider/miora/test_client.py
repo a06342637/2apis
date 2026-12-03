@@ -1180,3 +1180,28 @@ async def test_acp_end_turn_refusal_respects_paid_and_progress_guards(
             assert caught.value.may_be_credit_exhausted is expected
         finally:
             await client.aclose()
+
+
+async def test_fetch_models_clears_stale_catalog_session_on_protocol_error(acp, api, monkeypatch):
+    _, transport = api
+    account_cred = MioraCredential("fixture", uid="account")
+    calls = 0
+
+    async def init_once_bad(_conn, session_id):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise UpstreamProtocolViolation("Miora ACP 控制请求失败")
+        return RAW
+
+    monkeypatch.setattr(MioraClient, "_initialize", staticmethod(init_once_bad))
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = MioraClient(short_client=http, stream_client=http)
+        try:
+            with pytest.raises(UpstreamProtocolViolation):
+                await client.fetch_models(account_cred)
+            assert client._account(account_cred).catalog_session_id == ""
+            models = await client.fetch_models(account_cred)
+            assert models and client._account(account_cred).catalog_session_id != ""
+        finally:
+            await client.aclose()

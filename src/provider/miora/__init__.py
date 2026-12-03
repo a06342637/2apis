@@ -16,7 +16,7 @@ from ..base import ErrKind, Event, InvalidModelName, Model, Quota, UpstreamProto
 from ..model_policy import MIORA_RETIRED_MESSAGE, model_retired
 from .client import CHAT_QUEUE_TIMEOUT_SECONDS, MioraClient, MioraHTTPError, MioraQueueTimeout
 from .credential import MioraCredential
-from .events import classify_status
+from .events import classify_status, is_frozen_body
 from .live import CredentialReader, current_credential
 from .media import MioraMediaClient
 
@@ -51,6 +51,9 @@ class MioraProvider:
 
     def classify(self, status: int, body: bytes) -> ErrKind:
         return classify_status(status, body)
+
+    def disabled_reason(self, body: bytes) -> str:
+        return "Miora 账号已被冻结" if is_frozen_body(body) else ""
 
     def queue_delay(self, credential_data: dict) -> float | None:
         """纯本地容量快照；相同账号的项目别名仍共享运行时锁。"""

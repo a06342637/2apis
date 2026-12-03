@@ -8,6 +8,16 @@ export type ReleaseNote = {
 // Add one entry for every 2apis release. Grouping and ordering are derived from the version.
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: "0.1.31", title: "Miora 工具兼容、CodeArts 压缩与日志归属",
+    categories: ["Miora", "CodeArts", "日志"],
+    changes: [
+      "兼容 Miora 多轮工具调用中的字符串参数、顶层参数平铺与转义修复，保留函数白名单与 schema 校验。",
+      "放行 Miora 原生工具被拒后的取消提示文本以完成客户端工具恢复；自动硬禁用 11006 冻结账号。",
+      "CodeArts 近尾超大工具输出支持兜底压缩；媒体内容接口补充支持 HEAD 预检。",
+      "服务端日志每行显示渠道与账号昵称标签，并支持按渠道筛选。",
+    ],
+  },
+  {
     version: "0.1.30", title: "Miora 零积分拒单复探与换号", categories: ["Miora", "调度"],
     changes: [
       "Miora 付费模型零进展下收到 ACP refusal 或 prompt RPC 错误时，在出帧前现场复探账号额度。",

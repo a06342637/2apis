@@ -291,3 +291,47 @@ async def test_stream_dedups_by_seq_not_counts(capacity):
         FakeRequest(disconnect_after=1), buffer, subscription, limit=1)]
     assert [frame for frame in frames if frame.startswith("data: ")] \
         == [_sse_frame(payload)]
+
+
+async def test_enrich_line_and_stream_attach_provider_and_credential_nickname():
+    from src.api.logs import _enrich_batch, _enrich_line
+
+    class CredStub:
+        def list_all(self):
+            return [{"id": "cred_1111222233334444", "provider": "miora", "nickname": "a@b.com"}]
+
+        def provider_of(self, cid):
+            return "miora" if cid == "cred_1111222233334444" else None
+
+        def nickname_of(self, cid):
+            return "a@b.com" if cid == "cred_1111222233334444" else None
+
+    creds = CredStub()
+    batch = _enrich_batch([
+        {"seq": 1, "logger": "src.api.account_models",
+         "message": "失败 cred_1111222233334444: err"},
+        {"seq": 2, "logger": "src.provider.codearts.upload", "message": "compacted"},
+        {"seq": 3, "logger": "src.access", "message": "plain"},
+        {"seq": 4, "logger": "src.x", "message": "已删 cred_9999999999999999"},
+    ], creds)
+    assert batch[0]["provider"] == "miora"
+    assert batch[0]["credential_name"] == "a@b.com"
+    assert batch[1]["provider"] == "codearts"
+    assert "provider" not in batch[2]
+    assert batch[3]["credential_id"] == "cred_9999999999999999" and "provider" not in batch[3]
+
+    direct = _enrich_line(
+        {"seq": 4, "logger": "src.x", "message": "cred_1111222233334444"},
+        credentials=creds,
+    )
+    assert direct["provider"] == "miora" and direct["credential_name"] == "a@b.com"
+
+    buffer = _buffer()
+    subscription = buffer.hub.subscribe()
+    buffer.hub.publish({
+        "seq": 5, "logger": "src.x", "message": "实时行 cred_1111222233334444",
+    })
+    frames = [frame async for frame in _stream_logs(
+        FakeRequest(disconnect_after=1), buffer, subscription, limit=5, credentials=creds)]
+    data = json.loads(frames[1].removeprefix("data: "))
+    assert data["provider"] == "miora" and data["credential_name"] == "a@b.com"

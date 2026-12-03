@@ -339,6 +339,16 @@ def test_query_filters_by_request_id_since_and_level(db):
 
     assert [row["message"] for row in repo.query(limit=1)] == ["c"]
 
+    repo.append(
+        ts=40.0, level="WARNING", logger_name="src.provider.miora.acp",
+        message="turn failed", request_id="r3", provider="miora",
+        credential_id="cred_aaaaaaaaaaaaaaaa",
+    )
+    assert repo.flush(2)
+    attributed = repo.query(request_id="r3")[0]
+    assert attributed["provider"] == "miora"
+    assert attributed["credential_id"] == "cred_aaaaaaaaaaaaaaaa"
+
 
 def test_query_limit_is_at_least_one(db):
     repo = _repo(db, capacity=10)
@@ -468,7 +478,7 @@ def test_append_inside_outer_transaction_does_not_commit_it(tmp_path):
         conn.executescript(
             "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
             "CREATE TABLE log_events(seq INTEGER PRIMARY KEY, ts INTEGER, level TEXT,"
-            " logger TEXT, message TEXT, request_id TEXT);")
+            " logger TEXT, message TEXT, request_id TEXT, provider TEXT, credential_id TEXT);")
         logs = LogRepository(db, capacity=lambda: 100, flush_interval=0.01)
         conn.execute("INSERT INTO t(id, v) VALUES (1, 'first')")
         conn.commit()
@@ -497,7 +507,7 @@ def test_purge_inside_outer_transaction_does_not_commit_it(tmp_path):
         conn.executescript(
             "CREATE TABLE t(id INTEGER PRIMARY KEY);"
             "CREATE TABLE log_events(seq INTEGER PRIMARY KEY, ts INTEGER, level TEXT,"
-            " logger TEXT, message TEXT, request_id TEXT);")
+            " logger TEXT, message TEXT, request_id TEXT, provider TEXT, credential_id TEXT);")
         logs = LogRepository(db, capacity=lambda: 100, flush_interval=0.01)
         conn.execute("INSERT INTO t(id) VALUES (1)")
         conn.commit()

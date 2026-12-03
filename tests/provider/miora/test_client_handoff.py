@@ -159,3 +159,33 @@ async def test_block_logs_identify_cause_without_native_details(acp, api, caplog
     assert caplog.messages == ["Miora ACP turn blocked: upstream_tool_blocked "
         f"(client_functions=True reason={reason} pending={pending})"]
     assert "PRIVATE FIXTURE" not in caplog.text
+
+
+async def test_denial_recovers_across_placeholder_and_interrupted_notices(acp, api):
+    from src.provider.miora.client import _native_notice_texts
+
+    assert _native_notice_texts([1]) is None
+    assert _native_notice_texts([{"type": "image"}]) is None
+    assert _native_notice_texts([{"type": "text", "text": 1}]) is None
+
+    frames = [
+        native(tool_id="exec-1"),
+        native(
+            "tool_call_update", "exec-1", "in_progress",
+            content=[{"type": "content", "content": {"type": "text", "text": "No-op placeholder"}}],
+            rawOutput=None,
+        ),
+        AcpPermissionDenied("exec-1"),
+        native(
+            "tool_call_update", "exec-1", "failed",
+            content=[{
+                "type": "content",
+                "content": {"type": "text", "text": "Interrupted by user"},
+            }],
+            rawOutput=[{"type": "text", "text": "Interrupted by user"}],
+        ),
+        update("agent_message_chunk", PROPOSAL),
+        FINISH,
+    ]
+    events = await collect(acp, api, frames)
+    assert [e.kind for e in events] == [EventKind.TOOL_CALLS, EventKind.FINISH]

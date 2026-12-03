@@ -116,10 +116,13 @@ SCHEMA_NAME = "schema.sql"
 
 # 45：Miora 自动暂停标记；历史手动暂停账号不回填。
 # 46：破坏性清理只认新版渠道解析器给出的零余额证据，旧展示值不回填。
-SCHEMA_VERSION = 46
+# 47：log_events 新增 provider / credential_id；老库历史行保留 NULL，读路径按需补齐展示。
+SCHEMA_VERSION = 47
 
 # (表, 列定义)：历史库升级时逐条补列
 _MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("log_events", "provider TEXT"),
+    ("log_events", "credential_id TEXT"),
     ("usage_events", "group_attribution TEXT"),
     ("usage_events",
      "cached_tokens INTEGER"),  # 输入中命中缓存的 token（上游可选，NULL=未上报）

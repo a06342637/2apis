@@ -74,6 +74,8 @@ async def test_provider_lifecycle():
     assert provider.credential_expires_at(raw) == 2000
     assert provider.login_identity(raw) == "u"
     assert provider.classify(401, b"") == ErrKind.DEAD
+    assert provider.disabled_reason("您的账号已被冻结".encode()) == "Miora 账号已被冻结"
+    assert provider.disabled_reason(b"other error") == ""
     models = await provider.list_models(raw)
     assert [model.id for model in models] == ["hy4flash-free", "gem-3.1"]
     assert models[1].gateway_endpoints == ("/v1/images/generations",)

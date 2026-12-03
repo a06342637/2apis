@@ -52,6 +52,20 @@ def fit_upload(body: dict[str, Any], max_bytes: int, *, trim_history: bool = Tru
         size -= sum(len(part) + 1 for part in parts[index])
         parts[index] = []
     if size > max_bytes:
+        older_set = set(older_groups)
+        for index, group in enumerate(groups):
+            if index in older_set or not parts[index] or group[0].get("role") == "system":
+                continue
+            compacted_parts = [_encode(message) for message in compress_tool_outputs(group)]
+            delta = sum(len(part) + 1 for part in parts[index]) - sum(
+                len(part) + 1 for part in compacted_parts
+            )
+            if delta > 0:
+                parts[index] = compacted_parts
+                size -= delta
+                if size <= max_bytes:
+                    break
+    if size > max_bytes:
         raise _too_large(max_bytes)
 
     compacted = envelope[:-2] + b",".join(part for group in parts for part in group) + b"]}"

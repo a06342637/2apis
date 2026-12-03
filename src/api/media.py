@@ -143,7 +143,7 @@ def create_router(services: Services) -> APIRouter:
             },
         )
 
-    @router.get("/v1/videos/{job_id}/content")
+    @router.api_route("/v1/videos/{job_id}/content", methods=["GET", "HEAD"])
     async def video_content(job_id: str, principal: ApiKeyPrincipal = Depends(api_key_user)):
         manager = service()
         job = manager.owned(job_id, principal)
@@ -151,7 +151,7 @@ def create_router(services: Services) -> APIRouter:
             raise HTTPException(404, "video not found")
         return await content(job, principal, 0)
 
-    @router.get("/v1/media/{job_id}/content")
+    @router.api_route("/v1/media/{job_id}/content", methods=["GET", "HEAD"])
     async def signed_content(
         request: Request, job_id: str, expires: int, signature: str, index: int = 0
     ):

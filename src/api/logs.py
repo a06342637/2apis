@@ -31,7 +31,12 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from ..auth.rbac import require_admin
 from ..compat.openai.errors import error_payload
 from ..stats.live import Subscription, TooManySubscribers
-from ..webapp.log_buffer import LogBuffer, sync_root_handler
+from ..webapp.log_buffer import (
+    LogBuffer,
+    extract_credential_id,
+    infer_logger_provider,
+    sync_root_handler,
+)
 from .deps import Services, principal_from_request
 
 # 心跳间隔：与统计实时流同一口径（代理通常在 60s 断静默连接）。
@@ -50,6 +55,43 @@ CATEGORIES = {
 _DISABLED = error_payload("log page disabled", "not_found", 404)
 
 
+def _enrich_line(
+    line: dict[str, Any],
+    lookup: dict[str, tuple[str, str | None]] | None = None,
+    credentials: Any | None = None,
+) -> dict[str, Any]:
+    cid = line.get("credential_id") or extract_credential_id(str(line.get("message") or ""))
+    provider = line.get("provider")
+    name: str | None = None
+    if cid:
+        if lookup is not None and cid in lookup:
+            known_provider, name = lookup[cid]
+            provider = provider or known_provider
+        elif credentials is not None:
+            provider = provider or credentials.provider_of(cid)
+            name = credentials.nickname_of(cid)
+    provider = provider or infer_logger_provider(str(line.get("logger") or ""))
+    if not provider and not cid and not name:
+        return line
+    enriched = dict(line)
+    if provider:
+        enriched["provider"] = provider
+    if cid:
+        enriched["credential_id"] = cid
+    if name:
+        enriched["credential_name"] = name
+    return enriched
+
+
+def _enrich_batch(lines: list[dict[str, Any]], credentials: Any | None) -> list[dict[str, Any]]:
+    lookup = (
+        {row["id"]: (row["provider"], row["nickname"] or None) for row in credentials.list_all()}
+        if credentials is not None
+        else None
+    )
+    return [_enrich_line(line, lookup=lookup) for line in lines]
+
+
 def _sse_frame(line: dict[str, Any]) -> str:
     """一帧 SSE：与统计实时流同格式（单行 `data:` + 空行）。"""
     return f"data: {json.dumps(line, ensure_ascii=False, separators=(',', ':'))}\n\n"
@@ -57,6 +99,7 @@ def _sse_frame(line: dict[str, Any]) -> str:
 
 async def _stream_logs(request: Request, buffer: LogBuffer,
                        subscription: Subscription, *, limit: int,
+                       credentials: Any | None = None,
                        heartbeat: float = HEARTBEAT_SECONDS) -> AsyncIterator[str]:
     """SSE 主体：注释帧 → 回放快照 → 实时推送（按 seq 去重）→ 断开即注销。
 
@@ -67,7 +110,7 @@ async def _stream_logs(request: Request, buffer: LogBuffer,
         # 首条注释帧：让 EventSource 立刻进入 OPEN，页面不必等到第一行真实日志。
         yield ": connected\n\n"
         last_seq = 0
-        for line in buffer.snapshot(limit=limit):
+        for line in _enrich_batch(buffer.snapshot(limit=limit), credentials):
             last_seq = max(last_seq, int(line.get("seq") or 0))
             yield _sse_frame(line)
         while True:
@@ -84,7 +127,7 @@ async def _stream_logs(request: Request, buffer: LogBuffer,
                     if seq <= last_seq:
                         continue
                     last_seq = seq
-                    yield _sse_frame(line)
+                    yield _sse_frame(_enrich_line(line, credentials=credentials))
                 continue
             try:
                 await asyncio.wait_for(subscription.wakeup.wait(), timeout=heartbeat)
@@ -120,11 +163,13 @@ def create_router(services: Services) -> APIRouter:
         sync_root_handler(buffer)          # 热更从 0 打开后无需重启即可挂上
         loggers = CATEGORIES.get(category, ())
         repo = services.log_repo
+        creds = getattr(services, "credentials", None)
         if repo is not None and repo.enabled:
             capacity = repo.capacity()
             clamped = max(1, min(limit, capacity))
-            return {"lines": repo.query(limit=clamped, request_id=request_id,
-                                        since=since, level=level, loggers=loggers),
+            rows = repo.query(limit=clamped, request_id=request_id,
+                              since=since, level=level, loggers=loggers)
+            return {"lines": _enrich_batch(rows, creds),
                     "capacity": capacity, "limit": clamped,
                     "persisted": True}
         if not buffer.enabled:
@@ -137,7 +182,8 @@ def create_router(services: Services) -> APIRouter:
         if request_id:
             lines = [line for line in lines
                      if line.get("request_id") == request_id]
-        return {"lines": lines, "capacity": capacity, "limit": clamped,
+        return {"lines": _enrich_batch(lines, creds),
+                "capacity": capacity, "limit": clamped,
                 "persisted": False}
 
     @router.get("/api/logs/stream")
@@ -161,7 +207,8 @@ def create_router(services: Services) -> APIRouter:
         capacity = buffer.capacity()
         return StreamingResponse(
             _stream_logs(request, buffer, subscription,
-                         limit=max(1, min(limit, capacity))),
+                         limit=max(1, min(limit, capacity)),
+                         credentials=getattr(services, "credentials", None)),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no",
                      "Connection": "keep-alive"},

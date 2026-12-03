@@ -54,7 +54,13 @@ from ..provider.base import (
 )
 from ..provider.model_policy import MIORA_RETIRED_MESSAGE, model_retired
 from ..provider.naming import normalize_model_key
-from ..request_context import credential_scope, get_api_key_id, set_credential_id
+from ..request_context import (
+    credential_scope,
+    get_api_key_id,
+    log_provider_scope,
+    set_credential_id,
+    set_log_provider,
+)
 from . import privacy
 from .affinity import resolve_explicit
 from .context_stream import ContextBoundIterator
@@ -1437,17 +1443,19 @@ class Executor:
                             _reject_message(target.model, last_error,
                                             self._suggestions(target.model)),
                             "invalid_request")
+                    attr_provider = self._attribution_provider(target, state.provider)
                     if not attributed:
                         self._deps.record(
                             username=state.username,
-                            provider=self._attribution_provider(target, state.provider),
+                            provider=attr_provider,
                             credential_id=state.credential_id, model=target.model, ok=False,
                             error_type=self._exhaust_error_type(
                                 target, last_kind, last_error),
                             latency_ms=_elapsed_ms(state.started))
                     hint = self._pool_hint(target, tried)
                     if hint:
-                        logger.warning("选不到号 %s：%s", target.model, hint)
+                        with log_provider_scope(attr_provider if attr_provider != "-" else None):
+                            logger.warning("选不到号 %s：%s", target.model, hint)
                     raise _ModelExhausted(
                         _with_pool_hint(self._unavailable_text(target, last_error), hint),
                         "no_healthy_credential")
@@ -1958,6 +1966,7 @@ class Executor:
         换号重试时每次调用都会重设，不会沿用上一个凭证的出口。
         """
         set_credential_id(credential_id)
+        set_log_provider(provider_id)
         upstream_model = self._upstream_model(provider_id, model, credential_id)
         stream = self._deps.providers[provider_id].stream_chat(
             credential_data, payload, upstream_model)
@@ -2176,10 +2185,11 @@ class Executor:
                         # 所有候选上游都拒绝了该模型：400 而非 503
                         raise InvalidRequest(_reject_message(
                             target.model, last_error, self._suggestions(target.model)))
+                    attr_provider = self._attribution_provider(target, last_provider)
                     if not attributed:
                         self._deps.record(
                             username=username,
-                            provider=self._attribution_provider(target, last_provider),
+                            provider=attr_provider,
                             credential_id=last_credential,
                             model=target.model, ok=False,
                             error_type=self._exhaust_error_type(
@@ -2187,7 +2197,8 @@ class Executor:
                             latency_ms=_elapsed_ms(started))
                     hint = self._pool_hint(target, tried)
                     if hint:
-                        logger.warning("选不到号 %s：%s", target.model, hint)
+                        with log_provider_scope(attr_provider if attr_provider != "-" else None):
+                            logger.warning("选不到号 %s：%s", target.model, hint)
                     raise NoHealthyCredential(
                         _with_pool_hint(self._unavailable_text(target, last_error), hint),
                         retry_after=self._recovery_seconds(target))

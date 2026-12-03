@@ -1,10 +1,17 @@
-# 2apis · v0.1.30
+# 2apis · v0.1.31
 
 基于 [RobbsLuo/coding2api](https://github.com/RobbsLuo/coding2api) 二次开发，保留原有渠道，新增 **Miora 多账号模型反代**。原项目作者与 MIT 许可证保留。
 
 ## 未发布
 
 - 添加凭证、完成 OAuth 登录或批量导入后，会自动查询额度。新增账号按顺序逐个查询，关闭导入窗口不影响后台查询。凭证页显示「额度查询中」，查到后自动显示余额；查询失败不按零余额处理，无额度接口的渠道仍显示「无探测」。账号标签可悬浮、聚焦或点击查看全文。
+
+## v0.1.31 Miora 工具兼容、CodeArts 压缩与日志归属
+
+- 修复 Miora 多轮工具调用中模型模仿历史字符串 `arguments`、参数平铺、正则/路径单反斜杠转义及长列表末尾漏 `]` 导致的客户端工具 JSON 格式报错；拒绝日志补充固定原因码。
+- 修复 Miora 拒绝原生工具权限后，上游返回的 `No-op placeholder` / `Interrupted by user` 取消提示被误判为原生输出而中断本轮恢复的问题；识别 `403 code=11006` 冻结账号并自动硬禁用，自动清理失效目录会话。
+- CodeArts 在丢弃旧历史后若近期大工具输出仍超出上传预算，自动对近期工具输出做压缩兜底；媒体文件端点补充支持 `HEAD` 预检。
+- 服务端日志页每行新增 `[渠道 · 账号昵称]` 归属标签，支持按渠道下拉筛选及点击标签快速过滤该账号/渠道日志。
 
 ## v0.1.30 Miora 零积分拒单复探与换号
 
@@ -409,7 +416,7 @@ docker compose up -d --build
 docker compose exec coding2api python scripts/create_user.py admin --role admin
 ```
 
-拉镜像：`docker compose pull`（或 `docker pull ghcr.io/a06342637/2apis:v0.1.30`，同时支持 Linux AMD64 / ARM64）。tag `v*` 推 main → `.github/workflows/publish.yml` → 发 `<tag>`、`:latest` 和 `:sha-<commit>`。有公网 IP 的 VPS 要 https → 见「[公网部署](#公网部署docker--caddy-自动-https)」。
+拉镜像：`docker compose pull`（或 `docker pull ghcr.io/a06342637/2apis:v0.1.31`，同时支持 Linux AMD64 / ARM64）。tag `v*` 推 main → `.github/workflows/publish.yml` → 发 `<tag>`、`:latest` 和 `:sha-<commit>`。有公网 IP 的 VPS 要 https → 见「[公网部署](#公网部署docker--caddy-自动-https)」。
 
 ## 用户与角色
 

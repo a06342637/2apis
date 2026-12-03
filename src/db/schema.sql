@@ -407,12 +407,14 @@ CREATE INDEX IF NOT EXISTS idx_alert_rule_scope ON alert_events(rule, scope);
 -- 容量由 `LOG_PERSIST_LINES` 控制（0 = 不落库，只保留内存环），超出时按
 -- `seq` 从旧到新删除——保留最近 N 行而不是按时间，重启前后口径一致。
 CREATE TABLE IF NOT EXISTS log_events (
-    seq        INTEGER PRIMARY KEY AUTOINCREMENT,
-    ts         INTEGER NOT NULL,           -- epoch 秒（整数：够排障，省空间）
-    level      TEXT NOT NULL,              -- DEBUG / INFO / WARNING / ERROR
-    logger     TEXT NOT NULL,
-    message    TEXT NOT NULL,
-    request_id TEXT                        -- 无请求上下文（后台任务）时为 NULL
+    seq           INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts            INTEGER NOT NULL,        -- epoch 秒（整数：够排障，省空间）
+    level         TEXT NOT NULL,           -- DEBUG / INFO / WARNING / ERROR
+    logger        TEXT NOT NULL,
+    message       TEXT NOT NULL,
+    request_id    TEXT,                    -- 无请求上下文（后台任务）时为 NULL
+    provider      TEXT,                    -- 归属渠道（无渠道上下文时为 NULL）
+    credential_id TEXT                     -- 归属凭证 ID（无具体账号时为 NULL）
 );
 
 -- 按 request_id 回溯一次请求的全部日志（`GET /api/logs?request_id=…`）

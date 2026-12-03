@@ -246,6 +246,11 @@ async def test_json_video_creation_is_asynchronous_and_status_and_content_can_be
     app.manager.store.save({**stored, "status": "completed", "progress": 100})
     status = await app.client.get(f"/v1/videos/{result['id']}")
     content = await app.client.get(f"/v1/videos/{result['id']}/content")
+    head_video = await app.client.head(f"/v1/videos/{result['id']}/content")
+    assert head_video.status_code == 200 and head_video.content == b""
+    signed_url = app.manager.store.signed_url(stored, "http://testserver", 0)
+    head_signed = await app.client.head(signed_url.removeprefix("http://testserver"))
+    assert head_signed.status_code == 200 and head_signed.content == b""
     assert status.json()["status"] == "completed" and content.content == VIDEO
     assert content.headers["content-type"] == "video/mp4"
     assert content.headers["cache-control"] == "private, no-store"

@@ -1,5 +1,12 @@
 # Coding2API 设计文档
 
+## 2apis v0.1.31 Miora 工具兼容、CodeArts 压缩与日志归属
+
+- Miora 工具桥在 `Client handoff` 明确区分历史消息中的字符串 `arguments` 与出站直接 JSON 对象，同时解析器兼容扁平字符串 `arguments`、已声明属性的顶层平铺参数、字符串内孤立非法反斜杠转义及末尾漏写 `]` 的 `tool_calls` 信封，仍强制执行函数白名单与 JSON Schema 校验，并按固定原因码记录拒绝告警。
+- Miora 原生工具拦截允许已由网关确认取消的尝试忽略等待期 `No-op placeholder` 与终态 `failed` 自带的 `Interrupted by user` 取消文本，继续由 `validate_recovery` 校验恢复提案；真实工具输出仍阻断。Miora `403 code=11006` 冻结响应归为 `DEAD` 并在目录刷新或调用时硬禁用；目录拉取遇到 ACP 协议异常时清空失效 `catalog_session_id`。
+- CodeArts 上传裁剪在丢弃旧历史后仍超预算时，对保留尾部中的工具输出执行压缩兜底；媒体资源内容端点同时开放 `HEAD` 预检。
+- Schema v47 为 `log_events` 增加 `provider` 与 `credential_id`。日志处理器从记录、请求上下文、logger 命名及消息凭证标识提取渠道与账号，`/api/logs` 与实时流补齐账号昵称，管理台日志页展示渠道图标与账号归属并支持按渠道及点击标签筛选。
+
 ## 2apis v0.1.30 Miora 零积分拒单复探与换号
 
 - Miora 付费模型在无正文、无思考分片、无工具回调/原生工具尝试且无正数 token 用量时，若收到 `session/endTurn` 的 `stopReason="refusal"` 或 `session/prompt` 的 JSON-RPC `error`，将其标为待核实额度的前置拒单候选；免费 `x0` 模型、续写后续轮次及已有进展的回合不标记。

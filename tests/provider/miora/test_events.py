@@ -21,6 +21,8 @@ def update(kind: str, **values) -> dict:
     ("status", "body", "expected"),
     [
         (401, b"", ErrKind.DEAD),
+        (403, '{"code":11006,"message":"您的账号已被冻结"}'.encode(), ErrKind.DEAD),
+        (400, b"account is frozen", ErrKind.DEAD),
         (402, b"", ErrKind.CREDIT),
         (403, b"insufficient credits", ErrKind.CREDIT),
         (500, "积分不足".encode(), ErrKind.CREDIT),

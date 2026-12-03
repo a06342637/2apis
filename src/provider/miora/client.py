@@ -80,6 +80,35 @@ class MioraCloudToolBlocked(UpstreamTurnFailure):
     status_code = 422
 
 
+_BENIGN_PLACEHOLDER_TEXTS = frozenset({"no-op placeholder"})
+_BENIGN_DENIAL_TEXTS = frozenset({
+    "interrupted by user",
+    "cancelled by user",
+    "canceled by user",
+    "permission denied",
+})
+
+
+def _native_notice_texts(value: Any) -> list[str] | None:
+    """Extract plain UI notice strings; return None when non-notice output is present."""
+    if value is None or value == []:
+        return []
+    if not isinstance(value, list):
+        return None
+    texts: list[str] = []
+    for item in value:
+        if not isinstance(item, dict):
+            return None
+        nested = item.get("content") if item.get("type") == "content" else item
+        if not isinstance(nested, dict) or nested.get("type") != "text":
+            return None
+        text = nested.get("text")
+        if not isinstance(text, str):
+            return None
+        texts.append(text.strip().lower())
+    return texts
+
+
 @dataclass(slots=True)
 class _ToolHandoff:
     """Wait only for a proven denial; never map native tool names or arguments."""
@@ -98,9 +127,34 @@ class _ToolHandoff:
             raise self.blocked("invalid_tool_id")
         if not self.allowed:
             raise self.blocked("client_functions_disabled")
-        if update.get("rawOutput") is not None or update.get("content"):
+        is_start = update["sessionUpdate"] == "tool_call"
+        raw_texts = _native_notice_texts(update.get("rawOutput"))
+        content_texts = _native_notice_texts(update.get("content"))
+        if (
+            not is_start
+            and update.get("status") == "in_progress"
+            and self.attempts.get(tool_id) in ("pending", "denied")
+            and raw_texts == []
+            and bool(content_texts)
+            and set(content_texts) <= _BENIGN_PLACEHOLDER_TEXTS
+        ):
+            return
+        confirmed_denial = (
+            not is_start
+            and self.attempts.get(tool_id) == "denied"
+            and update.get("status") == "failed"
+        )
+        denial_notices_only = (
+            confirmed_denial
+            and raw_texts is not None
+            and content_texts is not None
+            and set(raw_texts + content_texts) <= _BENIGN_DENIAL_TEXTS
+        )
+        if not denial_notices_only and (
+            update.get("rawOutput") is not None or update.get("content")
+        ):
             raise self.blocked("native_output_present")
-        if update["sessionUpdate"] == "tool_call":
+        if is_start:
             if update.get("status") != "pending":
                 raise self.blocked("native_start_not_pending")
             if tool_id in self.attempts or len(self.attempts) >= MAX_NATIVE_TOOL_ATTEMPTS:
@@ -108,7 +162,7 @@ class _ToolHandoff:
             self.attempts[tool_id] = "pending"
             self.pending += 1
             return
-        if self.attempts.get(tool_id) != "denied" or update.get("status") != "failed":
+        if not confirmed_denial:
             raise self.blocked("unconfirmed_native_failure")
         self.attempts[tool_id] = "failed"
         self.pending -= 1
@@ -462,8 +516,12 @@ class MioraClient(LazyClients):
             endpoint, token = await self._runtime(credential, account)
             if not account.catalog_session_id:
                 account.catalog_session_id = await self._session(credential, account)
-            async with self._connection(credential, account, endpoint, token) as connection:
-                loaded = await self._initialize(connection, account.catalog_session_id)
+            try:
+                async with self._connection(credential, account, endpoint, token) as connection:
+                    loaded = await self._initialize(connection, account.catalog_session_id)
+            except UpstreamProtocolViolation:
+                account.catalog_session_id = ""
+                raise
             models, selections = catalog_models(loaded, tiers)
             account.models, account.selections = models, selections
             account.default_tier = default_tier(tiers)

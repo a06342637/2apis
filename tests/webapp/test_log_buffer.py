@@ -301,6 +301,45 @@ def test_sync_root_handler_detaches_when_disabled(clean_root):
     assert not any(isinstance(h, LogBufferHandler) for h in clean_root.handlers)
 
 
+def test_handler_captures_provider_and_credential_from_record_context_and_message():
+    from src.request_context import credential_scope, log_provider_scope
+    from src.webapp.log_buffer import extract_credential_id, infer_logger_provider
+
+    assert infer_logger_provider("src.credentials.miora_lifecycle") == "miora"
+    assert infer_logger_provider("src.provider.codearts.upload") == "codearts"
+    assert infer_logger_provider("src.provider.base") is None
+    assert infer_logger_provider("src.engine.executor") is None
+    assert extract_credential_id("失败 cred_dddddddddddddddd: err") == "cred_dddddddddddddddd"
+    assert extract_credential_id("普通消息") is None
+
+    seen_persist: list[dict] = []
+
+    class PersistStub:
+        def append(self, **kwargs):
+            seen_persist.append(kwargs)
+
+    buffer = LogBuffer(capacity=lambda: 10, persist=PersistStub())
+    handler = LogBufferHandler(buffer)
+    handler.emit(_record("显式归属", provider="miora", credential_id="cred_aaaaaaaaaaaaaaaa"))
+    with credential_scope("cred_bbbbbbbbbbbbbbbb"), log_provider_scope("raccoon"):
+        handler.emit(_record("上下文归属"))
+    handler.emit(_record(
+        "消息解析 cred_cccccccccccccccc", name="src.provider.codearts.client",
+    ))
+    handler.emit(_record("无归属普通行", name="src.api.chat"))
+    snap = buffer.snapshot()
+    assert [(row.get("provider"), row.get("credential_id")) for row in snap] == [
+        ("miora", "cred_aaaaaaaaaaaaaaaa"),
+        ("raccoon", "cred_bbbbbbbbbbbbbbbb"),
+        ("codearts", "cred_cccccccccccccccc"),
+        (None, None),
+    ]
+    assert seen_persist[0]["provider"] == "miora"
+    assert seen_persist[0]["credential_id"] == "cred_aaaaaaaaaaaaaaaa"
+    assert "provider" not in seen_persist[3]
+    assert "credential_id" not in seen_persist[3]
+
+
 def test_detach_root_handler_is_idempotent(clean_root):
     buffer = LogBuffer(capacity=lambda: 5)
     sync_root_handler(buffer, clean_root)

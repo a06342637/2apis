@@ -263,7 +263,16 @@ def test_calls_text_and_fenced_json():
         envelope([{**call(path="x"), "extra": 1}]),
         envelope([{"name": 1, "arguments": {}}]),
         envelope([call("unknown")]),
-        envelope([{"name": "search", "arguments": "{}"}]),
+        envelope([{"name": "search", "arguments": "not-json"}]),
+        envelope([{"name": "search", "arguments": "[]"}]),
+        envelope([{"name": "search", "arguments": "{}", "type": "cloud"}]),
+        envelope([{"name": "read_file", "type": "cloud", "path": "x"}]),
+        envelope([{"name": "read_file", "unknown_prop": "x"}]),
+        envelope([{"name": "search"}]),
+        '{"extra":[{}}',
+        '{"tool_calls":1,"content":[1}}',
+        r'{"broken":"\s"',
+        "{{}}",
         envelope([call()]),
         envelope([call(path=3)]),
         envelope([call(path="x", unknown=True)]),
@@ -510,3 +519,46 @@ def test_schema_definitions_refs_and_unknown_keywords():
     request["tools"][0]["function"]["parameters"] = deep
     with pytest.raises(MioraToolRequestError, match="32"):
         prepare_prompt(request)
+
+
+def test_real_world_flat_string_args_inlined_props_and_escape_repairs(caplog):
+    from src.provider.miora.tools import _escape_invalid_backslashes
+
+    # 1. Flat call with stringified JSON arguments (including unescaped regex/Windows backslashes)
+    raw_args = r'{"path":"C:\Users\demo\spec.txt"}'
+    events = parse_response(
+        envelope([{"name": "read_file", "arguments": raw_args, "id": "ignored", "index": 4}]),
+        payload(),
+    )
+    assert events[0].kind == EventKind.TOOL_CALLS
+    assert json.loads(events[0].tool_calls[0]["function"]["arguments"]) == {
+        "path": r"C:\Users\demo\spec.txt",
+    }
+
+    # 2. Top-level inlined properties matching declared schema
+    inlined = parse_response(
+        envelope([{"name": "read_file", "path": "src/main.py", "type": "function"}]),
+        payload(),
+    )
+    assert json.loads(inlined[0].tool_calls[0]["function"]["arguments"]) == {"path": "src/main.py"}
+
+    # 3. Missing closing ']' before final '}' on long tool_calls envelope + valid escapes kept
+    missing_bracket = (
+        r'{"content":null,"tool_calls":[{"name":"read_file",'
+        r'"arguments":{"path":"line1\n\u0041\\\tC:\work"}}}'
+    )
+    repaired = parse_response(missing_bracket, payload())
+    assert json.loads(repaired[0].tool_calls[0]["function"]["arguments"]) == {
+        "path": "line1\nA\\\tC:\\work",
+    }
+
+    # 4. Trailing lone backslash and invalid \u short sequence inside string literal
+    assert _escape_invalid_backslashes('"\\u12\\') == '"\\\\u12\\\\'
+
+    # 5. Rejection logs a controlled reason without echoing upstream text
+    caplog.clear()
+    with pytest.raises(UpstreamProtocolViolation):
+        parse_response('{"content":null,"tool_calls":[{"name":"secret_fn","arguments":{}}]}',
+                       payload())
+    assert "Miora client tool response rejected: reason=" in caplog.text
+    assert "secret_fn" not in caplog.text

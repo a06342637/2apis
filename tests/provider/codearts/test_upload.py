@@ -228,3 +228,18 @@ async def test_repeated_timeout_reduces_budget_again_then_recovers():
     finally:
         set_api_key_id(None)
         await ca.aclose()
+
+
+def test_fit_upload_compacts_oversized_recent_tool_output_as_last_resort():
+    system = {"role": "system", "content": "System instructions"}
+    question = {"role": "user", "content": "Inspect the big build logs"}
+    giant_first = tool_round("recent-1", "一 " * 200000 + "\n" + "a" * 500000)
+    giant_second = tool_round("recent-2", "二 " * 200000 + "\n" + "b" * 500000)
+    body = {"messages": [system, question, *giant_first, *giant_second], "model": "m"}
+    raw = fit_upload(body, DEFAULT_UPLOAD_MAX_BYTES)
+    assert len(raw) <= DEFAULT_UPLOAD_MAX_BYTES
+    compacted = json.loads(raw)
+    assert compacted["messages"][0] == system
+    assert compacted["messages"][1] == question
+    assert "省略" in compacted["messages"][3]["content"]
+    assert "省略" in compacted["messages"][5]["content"]

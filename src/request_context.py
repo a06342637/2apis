@@ -124,6 +124,29 @@ def credential_scope(credential_id: str | None) -> Iterator[None]:
         _credential_id.reset(token)
 
 
+_log_provider: ContextVar[str | None] = ContextVar("log_provider", default=None)
+
+
+def set_log_provider(value: str | None) -> None:
+    """设置当前日志归属渠道（执行器选号或无可用候选归因时调用；None = 复原）。"""
+    _log_provider.set(value)
+
+
+def get_log_provider() -> str | None:
+    """读当前上下文的日志归属渠道；无上下文返回 None。"""
+    return _log_provider.get()
+
+
+@contextmanager
+def log_provider_scope(provider: str | None) -> Iterator[None]:
+    """临时设置当前日志归属渠道，退出时还原。"""
+    token = _log_provider.set(provider)
+    try:
+        yield
+    finally:
+        _log_provider.reset(token)
+
+
 # 入站请求头带来的会话标识（E1）：客户端（Codex / Claude Code / opencode 等）
 # 用 `x-session-id` 这类头声明「这是同一段对话」，比消息前缀兜底可靠得多。
 # 与 request_id 同一套纪律：**入站头是客户端可写输入**，按白名单字符集与长度

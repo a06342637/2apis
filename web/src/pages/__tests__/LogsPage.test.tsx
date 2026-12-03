@@ -294,4 +294,47 @@ describe("LogsPage", () => {
     expect(rendered[1]).toContain("中间序号");
     expect(rendered[2]).toContain("后到的更小序号");
   });
+
+  it("展示渠道与账号昵称标签，并支持按渠道下拉和点击标签筛选", async () => {
+    mockFetch({
+      "/api/logs": {
+        capacity: 100,
+        limit: 100,
+        lines: [
+          line({
+            seq: 1,
+            level: "WARNING",
+            logger: "src.api.account_models",
+            message: "绑定账号目录拉取失败",
+            provider: "miora",
+            credential_id: "cred_aaaaaaaaaaaaaaaa",
+            credential_name: "nancy@mexta.vip",
+          }),
+          line({
+            seq: 2,
+            level: "WARNING",
+            logger: "src.engine.executor",
+            message: "选不到号 deepseek-v4.1-flash",
+            provider: "raccoon",
+          }),
+        ],
+      },
+    });
+    renderPage(<LogsPage />, { username: "root", is_admin: true });
+    await settle();
+
+    const badges = screen.getAllByTestId("log-attribution");
+    expect(badges).toHaveLength(2);
+    expect(badges[0]).toHaveTextContent("Miora · nancy@mexta.vip");
+    expect(badges[1]).toHaveTextContent("小浣熊");
+
+    await userEvent.selectOptions(screen.getByTestId("logs-provider"), "miora");
+    expect(screen.getAllByTestId("log-row")).toHaveLength(1);
+    expect(screen.getByTestId("logs-list")).toHaveTextContent("nancy@mexta.vip");
+
+    await userEvent.selectOptions(screen.getByTestId("logs-provider"), "");
+    await userEvent.click(screen.getAllByTestId("log-attribution")[0]);
+    expect(screen.getByTestId("logs-keyword")).toHaveValue("cred_aaaaaaaaaaaaaaaa");
+    expect(screen.getAllByTestId("log-row")).toHaveLength(1);
+  });
 });

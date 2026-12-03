@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { FileTerminal, Pause, Play, Trash2 } from "lucide-react";
 import { ApiError } from "../api/client";
+import { providerLabel, providerRank } from "../api/providers";
 import {
   LOG_LEVELS,
   logMatchesCategory,
@@ -13,6 +14,7 @@ import {
 import { errorText } from "../lib/errors";
 import { PageHeader } from "../components/PageHeader";
 import { PageSkeleton } from "../components/PageSkeleton";
+import { ProviderIcon } from "../components/ProviderIcon";
 import { Badge, Button, Checkbox, EmptyState, Field, Input, Notice, Panel, Select } from "../ui";
 import type { Tone } from "../ui";
 
@@ -49,15 +51,21 @@ const LEVEL_TONE: Record<string, Tone> = {
  * 该请求的全部服务端日志——executor 每次换号、冷却、降级都带同一个上下文。
  */
 export function filterLines(lines: LogLine[], levels: ReadonlySet<string>,
-                             keyword: string): LogLine[] {
+                             keyword: string, provider = ""): LogLine[] {
   const needle = keyword.trim().toLowerCase();
   const bare = needle.replace(/^#/, "");
   return lines.filter((line) => {
     if (!levels.has(line.level)) return false;
+    if (provider && (line.provider ?? "") !== provider) return false;
     if (!needle) return true;
+    const providerText = line.provider ? providerLabel(line.provider).toLowerCase() : "";
     return line.message.toLowerCase().includes(needle)
       || line.logger.toLowerCase().includes(needle)
-      || (line.request_id ?? "").toLowerCase().includes(bare);
+      || (line.request_id ?? "").toLowerCase().includes(bare)
+      || (line.provider ?? "").toLowerCase().includes(needle)
+      || providerText.includes(needle)
+      || (line.credential_name ?? "").toLowerCase().includes(needle)
+      || (line.credential_id ?? "").toLowerCase().includes(needle);
   });
 }
 
@@ -79,6 +87,7 @@ function logIdentity(line: LogLine): string {
 export function LogsPage() {
   const [params] = useSearchParams();
   const [category, setCategory] = useState(params.get("category") ?? "");
+  const [providerFilter, setProviderFilter] = useState("");
   const [lines, setLines] = useState<LogLine[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -163,8 +172,23 @@ export function LogsPage() {
     bottomRef.current?.scrollIntoView?.({ block: "end" });
   }, [lines, follow, paused]);
 
-  const visible = useMemo(() => filterLines(lines.filter(line => logMatchesCategory(line, category)), levels, keyword),
-    [lines, levels, keyword, category]);
+  const providerOptions = useMemo(() => {
+    const seen = new Set<string>();
+    for (const line of lines) {
+      if (line.provider) seen.add(line.provider);
+    }
+    return [...seen].sort((a, b) => providerRank(a) - providerRank(b) || a.localeCompare(b));
+  }, [lines]);
+
+  const visible = useMemo(
+    () => filterLines(
+      lines.filter(line => logMatchesCategory(line, category)),
+      levels,
+      keyword,
+      providerFilter,
+    ),
+    [lines, levels, keyword, category, providerFilter],
+  );
 
   const toggleLevel = (level: LogLevel) => {
     setLevels((previous) => {
@@ -232,13 +256,26 @@ export function LogsPage() {
                 <option value="maintenance-queue">账号维护队列</option>
               </Select>
             </Field>
+            <Field label="渠道" htmlFor="logs-provider">
+              <Select
+                id="logs-provider"
+                data-testid="logs-provider"
+                value={providerFilter}
+                onChange={(event) => setProviderFilter(event.target.value)}
+              >
+                <option value="">全部渠道</option>
+                {providerOptions.map((item) => (
+                  <option key={item} value={item}>{providerLabel(item)}</option>
+                ))}
+              </Select>
+            </Field>
             <div className="w-64">
               <Field label="关键字" htmlFor="logs-keyword">
                 <Input
                   id="logs-keyword"
                   data-testid="logs-keyword"
                   value={keyword}
-                  placeholder="按消息 / logger / request_id 过滤"
+                  placeholder="按消息 / 渠道 / 账号 / request_id 过滤"
                   onChange={(event) => setKeyword(event.target.value)}
                 />
               </Field>
@@ -306,6 +343,27 @@ export function LogsPage() {
                   <span className="w-16 shrink-0">
                     <Badge tone={LEVEL_TONE[line.level] ?? "muted"}>{line.level}</Badge>
                   </span>
+                  {(line.provider || line.credential_name || line.credential_id) && (
+                    <button
+                      type="button"
+                      data-testid="log-attribution"
+                      className="inline-flex max-w-56 shrink-0 items-center gap-1 rounded border border-border bg-background/80 px-1.5 py-0.5 text-[11px] text-foreground hover:bg-muted"
+                      title={[
+                        line.provider ? `渠道：${providerLabel(line.provider)} (${line.provider})` : "",
+                        line.credential_name ? `账号：${line.credential_name}` : "",
+                        line.credential_id ? `ID：${line.credential_id}` : "",
+                      ].filter(Boolean).join(" | ")}
+                      onClick={() => setKeyword(line.credential_id ?? line.provider ?? "")}
+                    >
+                      {line.provider && <ProviderIcon provider={line.provider} size={12} />}
+                      <span className="truncate">
+                        {[
+                          line.provider ? providerLabel(line.provider) : "",
+                          line.credential_name ?? line.credential_id ?? "",
+                        ].filter(Boolean).join(" · ")}
+                      </span>
+                    </button>
+                  )}
                   <span className="shrink-0 text-muted-foreground">{line.logger}</span>
                   <span className="min-w-0 flex-1 break-words whitespace-pre-wrap">
                     {line.message}

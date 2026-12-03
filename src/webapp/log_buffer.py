@@ -37,7 +37,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from ..request_context import get_request_id
+from ..request_context import get_credential_id, get_log_provider, get_request_id
 from ..stats.live import MAX_BUFFERED, LiveEventHub
 
 # 单行上限：异常 traceback / 上游响应片段可能很长，缓冲里 500 行 × 无上限
@@ -103,6 +103,8 @@ class LogLine:
     logger: str
     message: str
     request_id: str | None = None
+    provider: str | None = None
+    credential_id: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -115,6 +117,10 @@ class LogLine:
         # 没有请求上下文（后台任务）时不带该键：前端据此显示「—」。
         if self.request_id is not None:
             payload["request_id"] = self.request_id
+        if self.provider is not None:
+            payload["provider"] = self.provider
+        if self.credential_id is not None:
+            payload["credential_id"] = self.credential_id
         return payload
 
 
@@ -164,7 +170,8 @@ class LogBuffer:
     # ---------------------------------------------------------------- 写入
 
     def append(self, *, level: str, logger_name: str, message: str,
-               request_id: str | None = None, ts: float | None = None
+               request_id: str | None = None, ts: float | None = None,
+               provider: str | None = None, credential_id: str | None = None,
                ) -> dict[str, Any] | None:
         """写入一行；关闭状态下清空缓冲并返回 `None`（不推送）。"""
         capacity = self.capacity()
@@ -178,7 +185,8 @@ class LogBuffer:
             line = LogLine(seq=self._seq,
                            ts=self._clock() if ts is None else ts,
                            level=level, logger=logger_name, message=message,
-                           request_id=request_id)
+                           request_id=request_id, provider=provider,
+                           credential_id=credential_id)
             self._lines.append(line)
             while len(self._lines) > capacity:
                 self._lines.popleft()
@@ -187,9 +195,14 @@ class LogBuffer:
         # 这里常在事件循环线程上，同步写 SQLite 会被后台任务的写锁卡到
         # `busy_timeout`（5s），把整个服务拖停。真正的批量落库在消费者线程上。
         if self._persist is not None:
+            extra: dict[str, Any] = {}
+            if line.provider is not None:
+                extra["provider"] = line.provider
+            if line.credential_id is not None:
+                extra["credential_id"] = line.credential_id
             self._persist.append(ts=line.ts, level=line.level,
                                  logger_name=line.logger, message=line.message,
-                                 request_id=line.request_id)
+                                 request_id=line.request_id, **extra)
         self._publish(payload)
         return payload
 
@@ -253,12 +266,48 @@ class LogBuffer:
             self.hub.publish(payload)
 
 
+_CREDENTIAL_ID_IN_MESSAGE = re.compile(r"\b(cred_[0-9a-f]{16})\b")
+_PROVIDER_LOGGER = re.compile(r"^src\.provider\.([a-z0-9_]+)(?:\.|$)")
+_NON_PROVIDER_MODULES = frozenset({
+    "base", "http_json", "lazy_clients", "login_identity", "model_policy",
+    "naming", "probe_failure", "proxy", "tos",
+})
+
+
+def infer_logger_provider(logger_name: str) -> str | None:
+    if logger_name == "src.credentials.miora_lifecycle":
+        return "miora"
+    match = _PROVIDER_LOGGER.match(logger_name)
+    if match is None or match.group(1) in _NON_PROVIDER_MODULES:
+        return None
+    return match.group(1)
+
+
+def extract_credential_id(message: str) -> str | None:
+    match = _CREDENTIAL_ID_IN_MESSAGE.search(message)
+    return match.group(1) if match is not None else None
+
+
 def _record_request_id(record: logging.LogRecord) -> str | None:
     """优先读记录自带的 `request_id`，否则回落 contextvar（后台任务为 None）。"""
     value = getattr(record, "request_id", None)
     if value:
         return str(value)
     return get_request_id()
+
+
+def _record_credential_id(record: logging.LogRecord, message: str) -> str | None:
+    value = getattr(record, "credential_id", None)
+    if value:
+        return str(value)
+    return get_credential_id() or extract_credential_id(message)
+
+
+def _record_provider(record: logging.LogRecord) -> str | None:
+    value = getattr(record, "provider", None)
+    if value:
+        return str(value)
+    return get_log_provider() or infer_logger_provider(record.name)
 
 
 class LogBufferHandler(logging.Handler):
@@ -283,9 +332,15 @@ class LogBufferHandler(logging.Handler):
                 return
             if len(message) > MAX_LINE_CHARS:
                 message = message[:MAX_LINE_CHARS] + "…（已截断）"
-            self.buffer.append(level=record.levelname, logger_name=record.name,
-                               message=message, request_id=_record_request_id(record),
-                               ts=record.created)
+            self.buffer.append(
+                level=record.levelname,
+                logger_name=record.name,
+                message=message,
+                request_id=_record_request_id(record),
+                ts=record.created,
+                provider=_record_provider(record),
+                credential_id=_record_credential_id(record, message),
+            )
         except Exception:  # noqa: BLE001 - 日志缓冲故障不得影响业务
             self.handleError(record)
 

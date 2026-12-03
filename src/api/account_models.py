@@ -12,12 +12,12 @@ from typing import Any
 
 from ..auth.access import model_allowed
 from ..db.crypto import CredentialDecryptError
-from ..engine.scheduler import Candidate
+from ..engine.scheduler import Candidate, ErrorOutcome
 from ..model_alias import parse_model_aliases
 from ..provider.base import Model
 from ..provider.miora.subscription import subscription_signature
 from ..provider.naming import normalize_model_key
-from ..request_context import credential_scope
+from ..request_context import credential_scope, log_provider_scope
 from .deps import Services
 from .model_merge import _build_aliases, _merge_provider, _model_label, _sort_key, _visible
 
@@ -97,26 +97,40 @@ async def account_model_tables(
                     and now - previous[0] < ACCOUNT_MODEL_TTL_SECONDS):
                 _remember(services, account_id, previous, version, previous_display)
                 return previous_display if include_unavailable else previous[1]
-            try:
-                with credential_scope(account_id):
-                    provider = services.registry[candidate.provider]
+            with credential_scope(account_id), log_provider_scope(candidate.provider):
+                provider = services.registry[candidate.provider]
+                try:
                     if candidate.provider == "miora":
                         async with services.miora_catalog_slots:
                             async with asyncio.timeout(MIORA_ACCOUNT_CATALOG_SECONDS):
                                 models = await provider.list_models(data)
                     else:
                         models = await provider.list_models(data)
-                display = {model.id.lower(): model for model in models}
-                table = {lower: model for lower, model in display.items()
-                         if model.account_available is not False}
-            except Exception as error:  # noqa: BLE001 - 单账号失败不能扩大账号范围
-                logger.warning("绑定账号目录拉取失败 %s: %s", account_id, type(error).__name__)
-                table = previous[1] if previous is not None and same else {}
-                display = previous_display if previous is not None and same else {}
-                if candidate.provider == "miora" and isinstance(error, TimeoutError):
-                    # Do not mark a timed-out refresh (including stale fallback) fresh for 5 min.
-                    now = (time.monotonic() + MIORA_CATALOG_TIMEOUT_RETRY_SECONDS
-                           - ACCOUNT_MODEL_TTL_SECONDS)
+                    display = {model.id.lower(): model for model in models}
+                    table = {lower: model for lower, model in display.items()
+                             if model.account_available is not False}
+                except Exception as error:  # noqa: BLE001 - 单账号失败不能扩大账号范围
+                    logger.warning("绑定账号目录拉取失败 %s: %s", account_id, type(error).__name__)
+                    body = getattr(error, "body", None)
+                    resolver = getattr(provider, "disabled_reason", None)
+                    reason = (
+                        str(resolver(body) or "")
+                        if isinstance(body, bytes) and callable(resolver)
+                        else ""
+                    )
+                    if reason:
+                        services.credentials.save_error(
+                            account_id,
+                            ErrorOutcome(disabled=True, disabled_reason=reason, err_count=0),
+                        )
+                        _forget(services, account_id)
+                        return None
+                    table = previous[1] if previous is not None and same else {}
+                    display = previous_display if previous is not None and same else {}
+                    if candidate.provider == "miora" and isinstance(error, TimeoutError):
+                        # Do not mark a timed-out refresh (including stale fallback) fresh for 5m.
+                        now = (time.monotonic() + MIORA_CATALOG_TIMEOUT_RETRY_SECONDS
+                               - ACCOUNT_MODEL_TTL_SECONDS)
             _remember(services, account_id, (now, table), version, display)
             return display if include_unavailable else table
 
