@@ -106,11 +106,13 @@ async def _stream_logs(request: Request, buffer: LogBuffer,
     `finally` 注销是硬要求：客户端关标签页时生成器被取消，漏注销会把
     订阅槽位耗到全员 429。
     """
+    services = getattr(getattr(getattr(request, "app", None), "state", None), "services", None)
+    creds = credentials if credentials is not None else getattr(services, "credentials", None)
     try:
         # 首条注释帧：让 EventSource 立刻进入 OPEN，页面不必等到第一行真实日志。
         yield ": connected\n\n"
         last_seq = 0
-        for line in _enrich_batch(buffer.snapshot(limit=limit), credentials):
+        for line in _enrich_batch(buffer.snapshot(limit=limit), creds):
             last_seq = max(last_seq, int(line.get("seq") or 0))
             yield _sse_frame(line)
         while True:
@@ -127,7 +129,7 @@ async def _stream_logs(request: Request, buffer: LogBuffer,
                     if seq <= last_seq:
                         continue
                     last_seq = seq
-                    yield _sse_frame(_enrich_line(line, credentials=credentials))
+                    yield _sse_frame(_enrich_line(line, credentials=creds))
                 continue
             try:
                 await asyncio.wait_for(subscription.wakeup.wait(), timeout=heartbeat)
@@ -207,8 +209,7 @@ def create_router(services: Services) -> APIRouter:
         capacity = buffer.capacity()
         return StreamingResponse(
             _stream_logs(request, buffer, subscription,
-                         limit=max(1, min(limit, capacity)),
-                         credentials=getattr(services, "credentials", None)),
+                         limit=max(1, min(limit, capacity))),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no",
                      "Connection": "keep-alive"},
