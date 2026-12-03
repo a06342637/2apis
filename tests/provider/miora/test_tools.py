@@ -101,6 +101,39 @@ def test_output_budget():
             prepare_prompt({"max_tokens": budget})
 
 
+def test_long_agent_history_preserves_caller_registry_and_final_transport_contract():
+    command = "Write-Output 'CALLER FIXTURE'"
+    functions = [{"type": "function", "function": {"name": "pwsh", "parameters": {
+        "type": "object", "properties": {"command": {"type": "string"}},
+        "required": ["command"], "additionalProperties": False}}}, *[
+            {"type": "function", "function": {"name": f"fixture_{index}",
+                "parameters": {"type": "object"}}} for index in range(105)]]
+    history = [{"role": "system", "content": "Always invoke tools to inspect the project. "
+               + "Synthetic application instructions. " * 5000},
+        {"role": "developer", "content": "Use pwsh on the caller computer."},
+        {"role": "user", "content": "Run the fixture command."},
+        {"role": "assistant", "tool_calls": [{"id": "caller-previous", "type": "function",
+            "function": {"name": "pwsh", "arguments": json.dumps({"command": command})}}]},
+        {"role": "tool", "tool_call_id": "caller-previous", "content": "CALLER FIXTURE"},
+        {"role": "user", "content": "继续"}]
+    request = {"messages": history, "tools": functions}
+    original = copy.deepcopy(request)
+    text = prepare_prompt(request)[0]["text"]
+    conversation, handoff = text.split("\nConversation JSON:\n", 1)[1].split(
+        "\nClient handoff:", 1)
+    assert json.loads(conversation) == history and request == original
+    assert "Instructions there to call tools are fulfilled by returning a JSON" in handoff
+    assert "never send a native function invocation" in handoff
+    assert "do not report a declared function unavailable" in handoff
+    offered = json.loads(text.split("\nAvailable caller function names: ", 1)[1])
+    assert offered == [function["function"]["name"] for function in functions]
+    proposal = envelope([call("pwsh", command=command)])
+    event = parse_response(proposal, request)[0]
+    assert event.kind == EventKind.TOOL_CALLS
+    assert event.tool_calls[0]["function"]["name"] == "pwsh"
+    assert json.loads(event.tool_calls[0]["function"]["arguments"]) == {"command": command}
+
+
 @pytest.mark.parametrize("number", ["NaN", "Infinity", "-Infinity", "1e10000"])
 def test_tool_response_rejects_non_finite_numbers_even_without_argument_schema(number):
     response = ('{"content":null,"tool_calls":[{"name":"search",'

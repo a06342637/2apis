@@ -1,5 +1,11 @@
 # Coding2API 设计文档
 
+## 2apis v0.1.29 Miora 客户端工具交接
+
+- 完整 Conversation JSON 之后明确工具协议：其中的 system/developer 执行要求属于调用端任务，模型通过普通最终文本返回 JSON 函数提案。原目录中的客户端函数在调用端仍可用，不因 ACP 运行时不认识同名函数而宣告不可用；末尾重复函数名列表，保留原 schema、历史顺序和调用 ID。
+- 不映射原生工具名称或参数，不放宽拒绝确认与输出检查，不自动重发。`upstream_tool_blocked` 日志附固定原因和 pending 数量，区分无客户端函数、原生初态不是 pending、原生输出、重复/超量初态、失败未确认、会话不匹配、终态未清空及缺少新客户端提案；不写路径、参数或上游原文。
+- 新增长应用指令、106 个函数、pwsh 提案及回传回归，覆盖 Chat Completions、Responses、Anthropic Messages。B-Miora 上游历史确认原失败会话出现原生 pwsh pending，另一失败会话另有原生搜索 in_progress；真实历史重演在新提示下返回合法 pwsh 提案且零原生事件。另以相同目录和应用指令完成固定无副作用 PowerShell 命令的真实客户端执行与回传。实测范围仅限本账号、deepseek-v4.1-flash 和这些请求。
+
 ## 2apis v0.1.28 CodeArts 恢复与断流清理
 
 - HTTP 错误体或 SSE 帧中的 `TM.00001050` 归为 `CREDIT`。调度器对命中的账号应用已有积分冷却，账号组 Key 的轮换仍在鉴权确定的成员内。HTTP 错误耗尽轮换时返回固定的积分提示。

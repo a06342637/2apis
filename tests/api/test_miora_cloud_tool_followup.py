@@ -272,7 +272,8 @@ def test_client_tool_followup_with_native_cloud_attempt(wire_app, anthropic, tur
     assert logs.status_code == 200
     assert [row["message"] for row in logs.json()["lines"]
             if row["logger"] == "src.provider.miora.client"] == [
-                "Miora ACP turn blocked: upstream_tool_blocked (client_functions=True)"]
+                "Miora ACP turn blocked: upstream_tool_blocked "
+                "(client_functions=True reason=invalid_tool_id pending=0)"]
     if status == 422:
         assert response.json()["error"]["code"] == "upstream_tool_blocked"
     else:

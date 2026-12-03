@@ -8,6 +8,14 @@ export type ReleaseNote = {
 // Add one entry for every 2apis release. Grouping and ordering are derived from the version.
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: "0.1.29", title: "Miora 客户端工具交接", categories: ["Miora", "工具调用"],
+    changes: [
+      "长历史和大量工具定义下，明确将工具调用作为 JSON 提案交给客户端执行。",
+      "避免把客户端的 pwsh、read、grep 等函数当作 Miora 原生工具调用。",
+      "工具拦截日志增加具体原因及待确认数量，便于按请求 ID 排查。",
+    ],
+  },
+  {
     version: "0.1.28", title: "CodeArts 恢复与断流清理", categories: ["CodeArts", "网关"],
     changes: [
       "账号积分耗尽时按账号处理，分组 Key 继续尝试组内可用账号。",
