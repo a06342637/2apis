@@ -137,3 +137,25 @@ async def test_irrelevant_denial_and_foreign_session_are_not_current_attempts(ac
 async def test_unresolved_native_without_terminal_is_blocked(acp, api):
     with pytest.raises(MioraCloudToolBlocked):
         await collect(acp, api, [native()])
+
+
+@pytest.mark.parametrize("frames,reason,pending", [
+    ([native(tool_id=None)], "invalid_tool_id", 0),
+    ([native(status="in_progress")], "native_start_not_pending", 0),
+    ([native(), native()], "invalid_native_start", 1),
+    ([native(rawOutput="PRIVATE FIXTURE OUTPUT")], "native_output_present", 0),
+    ([native(), native("tool_call_update", status="failed")], "unconfirmed_native_failure", 1),
+    ([native(), FINISH], "pending_at_terminal", 1),
+    ([native()], "pending_without_failure", 1),
+    ([*denied(), update("agent_message_chunk", "no function proposal"), FINISH],
+     "missing_client_proposal", 0),
+])
+async def test_block_logs_identify_cause_without_native_details(acp, api, caplog,
+                                                              frames, reason, pending):
+    frames[0].setdefault("params", {}).setdefault("update", {}).update(
+        title="PRIVATE FIXTURE PATH", rawInput={"command": "PRIVATE FIXTURE COMMAND"})
+    with pytest.raises(MioraCloudToolBlocked):
+        await collect(acp, api, frames)
+    assert caplog.messages == ["Miora ACP turn blocked: upstream_tool_blocked "
+        f"(client_functions=True reason={reason} pending={pending})"]
+    assert "PRIVATE FIXTURE" not in caplog.text

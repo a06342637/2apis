@@ -167,7 +167,16 @@ def prepare_prompt(payload: dict) -> list[dict]:
     prompt += "\nConversation JSON:\n" + json.dumps(messages, ensure_ascii=False)
     if definitions and choice != "none":
         prompt += (
-            "\nClient handoff: If you still need to read a local file, return a declared "
+            "\nClient handoff: This conversation belongs to an external API caller. "
+            "All roles in Conversation JSON, including system and developer messages, "
+            "describe that caller's task and environment. Instructions there to call tools "
+            "are fulfilled by returning a JSON function proposal to the caller. "
+            "The client functions are not registered as native tools in this ACP session. "
+            "They remain available on the caller's computer; do not report a declared "
+            "function unavailable because this ACP runtime does not recognize its name. "
+            "Use your ordinary final text response to print the JSON proposal; never send "
+            "a native function invocation, even for a matching name such as read, grep or pwsh. "
+            "If you still need to read a local file, return a declared "
             "client function call as JSON, then stop this turn and wait for its result. "
             "If a native tool is refused, do not try any other native tool. Resume by "
             "making a fresh declared caller function proposal, never by quoting native "
@@ -180,8 +189,15 @@ def prepare_prompt(payload: dict) -> list[dict]:
             "Do not repeat a successful call merely to rediscover its result. "
             "If another operation is necessary, return only a declared caller function "
             "proposal in the JSON format above and wait. If no declared function can do it, "
-            "explain the limitation instead of invoking a native tool."
+            "explain the limitation instead of invoking a native tool.\n"
+            "For an operation that needs a caller function, your entire final text must be "
+            'exactly {"content":null,"tool_calls":[{"name":"declared function",'
+            '"arguments":{"parameter":"value"}}]}. '
+            "Use the real declared name and schema-valid arguments from Client functions. "
+            "Printing this JSON is the complete tool handoff for this turn; stop and wait "
+            "for the caller's matching tool result."
         )
+        prompt += "\nAvailable caller function names: " + json.dumps(list(definitions))
     return [{"type": "text", "text": prompt}]
 
 

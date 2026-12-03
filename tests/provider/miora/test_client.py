@@ -287,7 +287,8 @@ async def test_cloud_tool_block_cancels_without_replaying_turn(
                 seen.append(event.kind)
         assert blocked.value.error_code == "upstream_tool_blocked"
         assert caplog.messages == [
-            f"Miora ACP turn blocked: upstream_tool_blocked (client_functions={with_tools})"
+            "Miora ACP turn blocked: upstream_tool_blocked "
+            f"(client_functions={with_tools} reason=invalid_tool_id pending=0)"
         ]
         assert seen == ([EventKind.REASONING] if emitted else [])
         assert sum(r.url.path.endswith("/sessions") for r in requests) == 2

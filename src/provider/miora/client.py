@@ -95,18 +95,21 @@ class _ToolHandoff:
     def observe(self, update: dict) -> None:
         tool_id = update.get("toolCallId")
         if not isinstance(tool_id, str) or not 0 < len(tool_id) <= 256:
-            raise self.blocked()
+            raise self.blocked("invalid_tool_id")
+        if not self.allowed:
+            raise self.blocked("client_functions_disabled")
+        if update.get("rawOutput") is not None or update.get("content"):
+            raise self.blocked("native_output_present")
         if update["sessionUpdate"] == "tool_call":
-            if (not self.allowed or update.get("status") != "pending"
-                    or tool_id in self.attempts or len(self.attempts) >= MAX_NATIVE_TOOL_ATTEMPTS
-                    or update.get("rawOutput") is not None or update.get("content")):
-                raise self.blocked()
+            if update.get("status") != "pending":
+                raise self.blocked("native_start_not_pending")
+            if tool_id in self.attempts or len(self.attempts) >= MAX_NATIVE_TOOL_ATTEMPTS:
+                raise self.blocked("invalid_native_start")
             self.attempts[tool_id] = "pending"
             self.pending += 1
             return
-        if (self.attempts.get(tool_id) != "denied" or update.get("status") != "failed"
-                or update.get("rawOutput") is not None or update.get("content")):
-            raise self.blocked()
+        if self.attempts.get(tool_id) != "denied" or update.get("status") != "failed":
+            raise self.blocked("unconfirmed_native_failure")
         self.attempts[tool_id] = "failed"
         self.pending -= 1
 
@@ -116,11 +119,12 @@ class _ToolHandoff:
         calls = [call for event in events for call in (event.tool_calls or [])]
         if not calls or any(call["function"]["name"] in GATEWAY_MEDIA_TOOLS.values()
                             for call in calls):
-            raise self.blocked()
+            raise self.blocked("missing_client_proposal")
 
-    def blocked(self) -> MioraCloudToolBlocked:
+    def blocked(self, reason: str) -> MioraCloudToolBlocked:
         logger.warning("Miora ACP turn blocked: upstream_tool_blocked "
-                       "(client_functions=%s)", self.allowed)
+                       "(client_functions=%s reason=%s pending=%s)",
+                       self.allowed, reason, self.pending)
         return MioraCloudToolBlocked(
             "Miora requested cloud tool execution; the gateway blocked it")
 
@@ -578,7 +582,7 @@ class MioraClient(LazyClients):
                         update = native_tool_update(frame)
                         if update is not None:
                             if params.get("sessionId") != session:
-                                raise handoff.blocked()
+                                raise handoff.blocked("session_mismatch")
                             handoff.observe(update)
                             # Discard any draft before the native attempt or while it was pending.
                             text.clear()
@@ -587,7 +591,7 @@ class MioraClient(LazyClients):
                         for event in parse_update(frame):
                             if handoff.pending and event.kind != EventKind.USAGE:
                                 if event.kind in (EventKind.FINISH, EventKind.ERROR):
-                                    raise handoff.blocked()
+                                    raise handoff.blocked("pending_at_terminal")
                                 continue
                             if tools and event.kind == EventKind.CONTENT:
                                 text_length += len(event.content or "")
@@ -608,7 +612,7 @@ class MioraClient(LazyClients):
                 if finish is None:
                     await connection.notify("session/cancel", {"sessionId": session})
         if handoff.pending:
-            raise handoff.blocked()
+            raise handoff.blocked("pending_without_failure")
         if finish is None:
             raise UpstreamIncompleteResponse("Miora 对话缺少终态")
         if tools:

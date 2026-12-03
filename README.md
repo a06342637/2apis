@@ -1,10 +1,16 @@
-# 2apis · v0.1.28
+# 2apis · v0.1.29
 
 基于 [RobbsLuo/coding2api](https://github.com/RobbsLuo/coding2api) 二次开发，保留原有渠道，新增 **Miora 多账号模型反代**。原项目作者与 MIT 许可证保留。
 
 ## 未发布
 
 - 添加凭证、完成 OAuth 登录或批量导入后，会自动查询额度。新增账号按顺序逐个查询，关闭导入窗口不影响后台查询。凭证页显示「额度查询中」，查到后自动显示余额；查询失败不按零余额处理，无额度接口的渠道仍显示「无探测」。账号标签可悬浮、聚焦或点击查看全文。
+
+## v0.1.29 Miora 客户端工具交接
+
+- 在完整历史之后重申客户端工具协议：对话里的工具执行要求通过最终文本中的 JSON 函数提案完成，`pwsh`、`read`、`grep` 等客户端函数仍由调用端执行。末尾保留可用函数名列表，避免长历史中的 Agent 指令把调用切到 ACP 原生工具。
+- 拦截日志增加固定原因及待确认数量，区分原生工具已开始、存在输出、拒绝未确认、终态仍有待确认工具及缺少客户端提案。日志不记录工具参数、路径或上游正文；原生工具拒绝、schema 校验及不自动重发的规则继续生效。
+- B-Miora `deepseek-v4.1-flash` 实测：原失败会话的 18 条消息、106 个函数定义在修复后返回合法 `pwsh` 提案，未出现原生工具事件；保留同一工具目录和应用指令的临时 PowerShell 命令完成客户端执行、结果回传及准确复述。这些实测不保证所有模型和任意历史都遵守文本工具协议。
 
 ## v0.1.28 CodeArts 恢复与断流清理
 
@@ -398,7 +404,7 @@ docker compose up -d --build
 docker compose exec coding2api python scripts/create_user.py admin --role admin
 ```
 
-拉镜像：`docker compose pull`（或 `docker pull ghcr.io/a06342637/2apis:v0.1.28`，同时支持 Linux AMD64 / ARM64）。tag `v*` 推 main → `.github/workflows/publish.yml` → 发 `<tag>`、`:latest` 和 `:sha-<commit>`。有公网 IP 的 VPS 要 https → 见「[公网部署](#公网部署docker--caddy-自动-https)」。
+拉镜像：`docker compose pull`（或 `docker pull ghcr.io/a06342637/2apis:v0.1.29`，同时支持 Linux AMD64 / ARM64）。tag `v*` 推 main → `.github/workflows/publish.yml` → 发 `<tag>`、`:latest` 和 `:sha-<commit>`。有公网 IP 的 VPS 要 https → 见「[公网部署](#公网部署docker--caddy-自动-https)」。
 
 ## 用户与角色
 
