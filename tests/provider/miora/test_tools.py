@@ -11,6 +11,7 @@ from src.provider.miora.tools import (
     MioraCapabilityError,
     MioraToolRequestError,
     _matches,
+    declared_tool_names,
     parse_image_block,
     parse_response,
     prepare_prompt,
@@ -652,4 +653,33 @@ def test_inline_base64_image_extraction_and_validation(monkeypatch):
             "type": "image_url",
             "image_url": {"url": f"data:image/png;base64,{b64}"},
         })
+
+
+def test_trailing_envelope_recovery_and_declared_tool_names():
+    assert declared_tool_names({}) == frozenset()
+    assert declared_tool_names({"tools": [None, {"function": {"name": "a"}}]}) == frozenset({"a"})
+
+    fenced_with_prose = (
+        "我先查看项目文件：\n```json\n"
+        '{"content":null,"tool_calls":[{"name":"caller__read_file","arguments":{"path":"a.py"}}]}\n'
+        "```"
+    )
+    events = parse_response(fenced_with_prose, payload(tool_choice="required"))
+    assert events[0].kind == EventKind.TOOL_CALLS
+    assert events[0].tool_calls[0]["function"]["name"] == "read_file"
+
+    unfenced_after_draft = (
+        'Draft mentioning {"content": 1} before retry.\n'
+        '{"content":null,"tool_calls":[{"name":"read_file","arguments":{"path":"b.py"}}]}'
+    )
+    events2 = parse_response(unfenced_after_draft, payload())
+    assert events2[0].kind == EventKind.TOOL_CALLS
+    assert json.loads(events2[0].tool_calls[0]["function"]["arguments"]) == {"path": "b.py"}
+
+    # Bad fenced JSON or empty tool_calls envelope after prose is not treated as a tool call
+    bad_fence = "Note:\n```json\n{broken}\n```"
+    assert parse_response(bad_fence, payload())[0].kind == EventKind.CONTENT
+    empty_trailing = 'Note:\n{"content":"hi","tool_calls":[]}'
+    assert parse_response(empty_trailing, payload())[0].content == empty_trailing
+
 

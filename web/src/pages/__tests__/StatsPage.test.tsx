@@ -53,7 +53,7 @@ describe("StatsPage", () => {
     expect(screen.getByTestId("group-table")).toHaveTextContent("TRAE");
   });
 
-  it("请求明细整体位于压缩收益之前", async () => {
+  it("请求明细紧随页头描述，位于筛选栏、总览卡片与压缩收益之前", async () => {
     mockFetch({
       "/api/stats/overview": OVERVIEW,
       "/api/stats/by-provider": PROVIDERS,
@@ -65,8 +65,17 @@ describe("StatsPage", () => {
     });
     renderPage(<StatsPage />, ADMIN);
     await settle();
+    const headerDesc = screen.getByText(/按时间范围查看请求量、成功率与 token 消耗/);
     const details = screen.getByTestId("events-panel");
+    const filters = screen.getByTestId("metric-tabs-requests");
+    const speedCard = screen.getByTestId("stat-speed");
     const compression = screen.getByTestId("compress-panel");
+    expect(headerDesc.compareDocumentPosition(details) & Node.DOCUMENT_POSITION_FOLLOWING)
+      .toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(details.compareDocumentPosition(filters) & Node.DOCUMENT_POSITION_FOLLOWING)
+      .toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(details.compareDocumentPosition(speedCard) & Node.DOCUMENT_POSITION_FOLLOWING)
+      .toBe(Node.DOCUMENT_POSITION_FOLLOWING);
     expect(details.compareDocumentPosition(compression) & Node.DOCUMENT_POSITION_FOLLOWING)
       .toBe(Node.DOCUMENT_POSITION_FOLLOWING);
     expect(details).toContainElement(screen.getByTestId("events-table"));

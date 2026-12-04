@@ -74,6 +74,9 @@ CONCURRENCY_CHAIN_GAP_SECONDS = 240
 # 故该渠道封顶抬到 30min：首枪仍 60s（快速试错），链式翻倍收敛到实测恢复量级。
 CONCURRENCY_LONG_WINDOW_PROVIDERS = frozenset({"raccoon"})
 CONCURRENCY_LONG_WINDOW_MAX_SECONDS = 30 * 60
+# CodeArts 的 TM.00001041 是单账号并发会话槽位（3个）独立上限，流结束后会话滞留十余秒，
+# 并非跨账号风控；第 2 个号碰壁不应将整组升级到 5 分钟封顶。
+CONCURRENCY_PER_ACCOUNT_PROVIDERS = frozenset({"codearts"})
 # 同一 (provider, model) 的并发打满在短窗口内被**第二个不同凭证**再命中：
 # 是上游对整组限流（raccoon 实测 2026-11-15：14 波三凭证同秒 429），单凭证链式
 # 冷却治不了——升到封顶档，别让剩余号逐个白撞。窗口用 90s：burst 三号常在同秒
@@ -564,8 +567,12 @@ class Scheduler:
                 chained = (same_reason and existing is not None
                            and now - existing.cooling_until
                            <= CONCURRENCY_CHAIN_GAP_SECONDS)
-                if self._concurrency_burst(candidate.provider, model,
-                                           candidate.credential_id, now):
+                if (
+                    candidate.provider not in CONCURRENCY_PER_ACCOUNT_PROVIDERS
+                    and self._concurrency_burst(
+                        candidate.provider, model, candidate.credential_id, now
+                    )
+                ):
                     # 同一 (provider, model) 已被另一个不同凭证打满：整组限流，
                     # 直接升封顶档，避免剩余号逐个白撞（小浣熊整组同秒 429 实测）
                     hits = 3

@@ -470,6 +470,14 @@ def test_concurrency_burst_second_credential_escalates_to_cap():
         cand("d", provider="trae"), ErrKind.CONCURRENCY, NOW + 5, model="m")
     assert (other.model_cooldowns["m"].cooling_until
             == NOW + 5 + CONCURRENCY_COOLDOWN_SECONDS)
+    # CodeArts 的 TM.00001041 是单账号并发槽位独立上限，第二个账号命中不升 5min 封顶
+    ca1 = s.note_error(
+        cand("ca1", provider="codearts"), ErrKind.CONCURRENCY, NOW + 10, model="m")
+    ca2 = s.note_error(
+        cand("ca2", provider="codearts"), ErrKind.CONCURRENCY, NOW + 12, model="m")
+    assert ca1.model_cooldowns["m"].cooling_until == NOW + 10 + CONCURRENCY_COOLDOWN_SECONDS
+    assert (ca2.model_cooldowns["m"].cooling_until, ca2.model_cooldowns["m"].hits) == (
+        NOW + 12 + CONCURRENCY_COOLDOWN_SECONDS, 1)
 
 
 def test_concurrency_long_window_provider_caps_at_thirty_minutes():

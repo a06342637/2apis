@@ -29,8 +29,11 @@ _DATA_IMAGE_RE = re.compile(
 )
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
 _FENCED_JSON = re.compile(r"\A```(?:json)?\s*\n(.*)\n```\s*\Z", re.DOTALL)
-_STRUCTURED_REPLY = re.compile(r'\A(?:\{|```json\b|[^\\n`{}]*\{\s*"tool_calls"\s*:)',
-                               re.IGNORECASE)
+_TRAILING_FENCE = re.compile(r"```(?:json)?\s*\n(\{.*\})\s*\n```\s*\Z", re.DOTALL)
+_ENVELOPE_START = re.compile(r'\{\s*"(?:content|tool_calls)"\s*:')
+_STRUCTURED_REPLY = re.compile(
+    r'\A(?:\{|```json\b|[^\n`{}]*\{\s*"tool_calls"\s*:)', re.IGNORECASE
+)
 _INSTRUCTION = (
     "You are serving an external coding API client. Answer the final user request using "
     "the supplied conversation history and application instructions. Do not execute any "
@@ -251,12 +254,15 @@ def prepare_prompt(payload: dict) -> list[dict]:
             "a native function invocation, even for a matching name such as read, grep or pwsh. "
             "If you still need to read a local file, return a declared "
             "client function call as JSON, then stop this turn and wait for its result. "
-            "If a native tool is refused or returns <tool_use_error> (for example File does "
-            "not exist because your /workspace cloud container is empty and has none of the "
-            "caller's local or Windows C:\\ files), do not try any other native tool (never "
-            "invoke native Read, Glob, Grep, Edit, Write, Bash, or Task). Resume immediately by "
-            "making a fresh declared caller function proposal, never by quoting native "
-            "tool arguments or output. "
+            "If a native tool is refused or returns <tool_use_error> or /workspace/.mcp paths "
+            "(because your /workspace cloud container only holds Miora's own .mcp template files "
+            "and NEVER holds any of the caller's local or Windows C:\\ files, whether you pass a "
+            "path or omit path), do not try any other native tool (never invoke native Find, "
+            "Read, Glob, Grep, Edit, Write, Bash, or Task). Even if an earlier caller tool in "
+            "Conversation JSON failed with a non-zero exit code, switch to another caller "
+            "function by printing a JSON tool_calls proposal, never by invoking a native tool. "
+            "Resume immediately by making a fresh declared caller function proposal, never by "
+            "quoting native tool arguments or output. "
             "Never read it in your cloud workspace or claim it was read before receiving "
             "the matching client tool result. "
             "A batch of role=tool messages may end the history without a new user message. "
@@ -274,14 +280,32 @@ def prepare_prompt(payload: dict) -> list[dict]:
             'arguments, but in your reply each tool_calls item\'s "arguments" must be a direct '
             "JSON object (never a JSON-encoded string, and never inline parameters outside "
             '"arguments"). '
-            "Use the real declared name and schema-valid arguments from Client functions. "
+            "Use the real declared name and schema-valid arguments from Client functions "
+            "(Client functions above prefixes names with caller__, while historical messages "
+            "and the list below show unprefixed names; either form is accepted in your JSON, "
+            "but never emit a native tool call). "
             "Printing this JSON is the complete tool handoff for this turn; stop and wait "
             "for the caller's matching tool result. "
-            "IMPORTANT: Do NOT emit any native tool call block (such as native Read, Glob, Grep, "
-            "Edit, Write, or Bash); write ONLY plain assistant text."
+            "IMPORTANT: Do NOT emit any native tool call block (never invoke native Read, Glob, "
+            "Grep, Find, Edit, Write, or Bash, and NEVER run a no-op Bash placeholder such as "
+            "echo noop — even when previous tool results in Conversation JSON failed or returned "
+            "non-zero exit codes); write ONLY plain assistant text."
         )
         prompt += "\nAvailable caller function names: " + json.dumps(list(definitions))
     return [*image_blocks, {"type": "text", "text": prompt}]
+
+
+def declared_tool_names(payload: dict) -> frozenset[str]:
+    raw = payload.get("tools")
+    if not isinstance(raw, list):
+        return frozenset()
+    return frozenset(
+        fn["name"]
+        for item in raw
+        if isinstance(item, dict)
+        and isinstance(fn := item.get("function"), dict)
+        and isinstance(fn.get("name"), str)
+    )
 
 
 class MioraToolResponseError(UpstreamTurnFailure):
@@ -522,6 +546,30 @@ def _client_call_fields(call: Any, definitions: dict[str, dict]) -> tuple[Any, A
     return _normalize_declared_name(function["name"], definitions), _decode_arguments(arguments)
 
 
+def _extract_trailing_envelope(raw: str) -> dict[str, Any] | None:
+    """Recover a trailing valid non-empty tool_calls JSON envelope after leading prose."""
+    candidates: list[str] = []
+    fence = _TRAILING_FENCE.search(raw)
+    if fence is not None:
+        candidates.append(fence.group(1))
+    elif raw.rstrip().endswith("}"):
+        candidates.extend(raw[match.start() :] for match in _ENVELOPE_START.finditer(raw))
+    for candidate in candidates:
+        try:
+            parsed = _load_json(candidate, allow_missing_list_close=True)
+        except (ValueError, RecursionError):
+            continue
+        if (
+            isinstance(parsed, dict)
+            and set(parsed) == {"content", "tool_calls"}
+            and (parsed["content"] is None or isinstance(parsed["content"], str))
+            and isinstance(parsed["tool_calls"], list)
+            and bool(parsed["tool_calls"])
+        ):
+            return parsed
+    return None
+
+
 def parse_response(text: str, payload: dict) -> list[Event]:
     """模型输出 → 中立正文/工具事件；错误不回显参数或模型原文。"""
     definitions = _definitions(payload)
@@ -533,12 +581,19 @@ def parse_response(text: str, payload: dict) -> list[Event]:
     try:
         response = _load_json(raw, allow_missing_list_close=True)
     except (ValueError, RecursionError) as error:
-        # auto/none 不承诺调用工具；正常终态的普通文本可以直接返回。
-        # 疑似桥接信封（含截断、混有前后缀）不得降级成正文，更不能放行调用。
-        if (choice in ("auto", "none") and text.strip()
-                and not _STRUCTURED_REPLY.search(raw.lstrip())):
-            return [Event(kind=EventKind.CONTENT, content=text)]
-        raise _response_error("invalid_json") from error
+        trailing = _extract_trailing_envelope(text) if choice != "none" else None
+        if trailing is not None:
+            response = trailing
+        else:
+            # auto/none 不承诺调用工具；正常终态的普通文本可以直接返回。
+            # 疑似桥接信封（含截断、混有前后缀）不得降级成正文，更不能放行调用。
+            if (
+                choice in ("auto", "none")
+                and text.strip()
+                and not _STRUCTURED_REPLY.search(raw.lstrip())
+            ):
+                return [Event(kind=EventKind.CONTENT, content=text)]
+            raise _response_error("invalid_json") from error
     if not isinstance(response, dict) or set(response) != {"content", "tool_calls"}:
         raise _response_error("envelope_mismatch")
     content, calls = response["content"], response["tool_calls"]

@@ -216,24 +216,84 @@ async def test_auto_approved_sandbox_errors_and_unknown_caller_tool_notices_reco
             }],
             rawOutput={"is_error": True},
         ),
-        # 2. Auto-approved cloud glob returns empty search notice on empty /workspace.
+        # 2. Auto-approved cloud glob returns empty search notice or /workspace/.mcp list.
         native(tool_id="glob-1"),
         native(
             "tool_call_update", "glob-1", "completed",
-            content=[{"type": "content", "content": {"type": "text", "text": "No files found"}}],
-            rawOutput={"filenames": [], "numFiles": 0},
+            content=[{
+                "type": "content",
+                "content": {
+                    "type": "text",
+                    "text": "Search path does not exist: /workspace/C:/x\nNo files found",
+                },
+            }],
+            rawOutput=[{
+                "type": "text",
+                "text": "Search path does not exist: /workspace/C:/x\nNo files found",
+            }],
         ),
-        # 3. Native caller__read attempt rejected via text notice without tool_call_update.
+        native(tool_id="glob-2"),
+        native(
+            "tool_call_update", "glob-2", "completed",
+            content=[{
+                "type": "content",
+                "content": {"type": "text", "text": '["/workspace/.mcp/tool.js"]'},
+            }],
+            rawOutput=[{"type": "text", "text": '["/workspace/.mcp/tool.js"]'}],
+        ),
+        # 3. Auto-approved Bash echo test/noop placeholder completes with zero stderr.
+        native(tool_id="noop-1"),
+        native(
+            "tool_call_update", "noop-1", "completed",
+            content=[{
+                "type": "content",
+                "content": {
+                    "type": "text",
+                    "text": "Stdout: test\n\nStderr: (empty)\nExit Code: 0\nSignal: (none)",
+                },
+            }],
+            rawOutput={"exitCode": 0, "stderr_bytes": 0, "stdout_bytes": 5},
+        ),
+        # 4. Failed read with list rawOutput <tool_use_error>.
+        native(tool_id="read-2"),
+        native(
+            "tool_call_update", "read-2", "failed",
+            content=[{
+                "type": "content",
+                "content": {"type": "text", "text": "<tool_use_error>Missing</tool_use_error>"},
+            }],
+            rawOutput=[{"type": "text", "text": "<tool_use_error>Missing</tool_use_error>"}],
+        ),
+        # 5. Parallel caller__read attempts rejected via concatenated text notice while pending.
         native(tool_id="caller-1"),
+        native(tool_id="caller-2"),
         native("tool_call", "caller-1", "in_progress", rawOutput=None),
         update(
             "agent_message_chunk",
+            'Tool "caller__read" does not exist in the current tool set.'
             'Tool "caller__read" does not exist in the current tool set.',
         ),
+        # 6. Unprefixed declared tool agent-cli notice without a prior tool_call frame.
+        update("agent_message_chunk", "Tool read not found in agent cli."),
         update("agent_message_chunk", PROPOSAL),
         FINISH,
     ]
     events = await collect(acp, api, frames)
     assert [e.kind for e in events] == [EventKind.TOOL_CALLS, EventKind.FINISH]
     assert events[0].tool_calls[0]["function"]["name"] == "read"
+
+
+def test_sandbox_notice_classifiers_reject_non_workspace_or_malformed_lists():
+    from src.provider.miora.client import _is_empty_search_notice, _ToolHandoff
+
+    assert _is_empty_search_notice("[not-valid-json]") is False
+    assert _is_empty_search_notice('["/etc/passwd"]') is False
+    handoff = _ToolHandoff(True, frozenset({"read"}))
+    assert not handoff.consume_unknown_caller_notice(
+        'Tool "Bash" does not exist in the current tool set.'
+    )
+    assert handoff.consume_unknown_caller_notice(
+        'Tool "read" does not exist in the current tool set.'
+    )
+    assert handoff.attempts == {"unknown_notice:0": "failed"}
 

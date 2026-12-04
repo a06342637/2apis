@@ -344,20 +344,6 @@ function StatsContent() {
         icon={<BarChart3 className="size-5" />}
       />
 
-      <StatsFilters
-        range={range}
-        metric={metric}
-        customFrom={customFrom}
-        customTo={customTo}
-        customInvalid={customInvalid}
-        onRangeChange={changeRange}
-        onMetricChange={setMetric}
-        onCustomFromChange={changeCustomFrom}
-        onCustomToChange={changeCustomTo}
-      />
-
-      <StatsOverviewCards overviewFailed={overviewFailed} stats={stats} />
-
       <EventsPanel
         rangeReady={rangeReady}
         totalRequests={overview.data?.requests}
@@ -382,6 +368,20 @@ function StatsContent() {
         changePageSize={changePageSize}
         onPageChange={changePage}
       />
+
+      <StatsFilters
+        range={range}
+        metric={metric}
+        customFrom={customFrom}
+        customTo={customTo}
+        customInvalid={customInvalid}
+        onRangeChange={changeRange}
+        onMetricChange={setMetric}
+        onCustomFromChange={changeCustomFrom}
+        onCustomToChange={changeCustomTo}
+      />
+
+      <StatsOverviewCards overviewFailed={overviewFailed} stats={stats} />
 
       {/* 压缩收益复用总览的同一时间窗与缓存命中率，保证两组读数口径一致。 */}
       <CompressPanel stats={stats} isOperator={session.is_operator}

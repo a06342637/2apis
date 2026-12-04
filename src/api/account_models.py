@@ -14,7 +14,7 @@ from ..auth.access import model_allowed
 from ..db.crypto import CredentialDecryptError
 from ..engine.scheduler import Candidate, ErrorOutcome
 from ..model_alias import parse_model_aliases
-from ..provider.base import Model
+from ..provider.base import Model, UpstreamProtocolViolation
 from ..provider.miora.subscription import subscription_signature
 from ..provider.naming import normalize_model_key
 from ..request_context import credential_scope, log_provider_scope
@@ -127,8 +127,10 @@ async def account_model_tables(
                         return None
                     table = previous[1] if previous is not None and same else {}
                     display = previous_display if previous is not None and same else {}
-                    if candidate.provider == "miora" and isinstance(error, TimeoutError):
-                        # Do not mark a timed-out refresh (including stale fallback) fresh for 5m.
+                    if candidate.provider == "miora" and isinstance(
+                        error, (TimeoutError, UpstreamProtocolViolation)
+                    ):
+                        # Do not mark a timed-out or broken-ACP refresh fresh for 5m.
                         now = (time.monotonic() + MIORA_CATALOG_TIMEOUT_RETRY_SECONDS
                                - ACCOUNT_MODEL_TTL_SECONDS)
             _remember(services, account_id, (now, table), version, display)

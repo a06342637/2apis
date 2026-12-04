@@ -8,6 +8,16 @@ export type ReleaseNote = {
 // Add one entry for every 2apis release. Grouping and ordering are derived from the version.
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: "0.1.33", title: "Miora 工具深度收口、489 探额暂停、CodeArts 并发优化与明细置顶",
+    categories: ["Miora", "CodeArts", "调度", "统计"],
+    changes: [
+      "兼容 Miora 免审工具列表型空路径报错、/workspace 模板路径枚举、echo noop/test 占位及多条拼接或 agent cli 未知工具纯文本回执，并支持提取散文/代码块尾部的合法工具提案。",
+      "Miora 付费模型收到 489 限流通知时现场复探额度：确认零积分当场自动暂停并换号，仍有余额则按 SOFT 冷却换号；目录协议异常改用 15 秒短重试。",
+      "CodeArts 单账号并发会话上限（TM.00001041）不再触发跨账号整组 5 分钟封顶冷却。",
+      "「用量统计」页面将「请求明细」面板移至页头描述正下方置顶展示。",
+    ],
+  },
+  {
     version: "0.1.32", title: "Miora 工具防误拦、图片多模态、限流换号与日志复制",
     categories: ["Miora", "工具调用", "多模态", "日志"],
     changes: [

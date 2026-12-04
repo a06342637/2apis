@@ -11,7 +11,7 @@ import pytest
 
 from src.api import account_models
 from src.api.account_models import MAX_ACCOUNT_MODEL_CACHES, account_model_tables
-from src.provider.base import Model
+from src.provider.base import Model, UpstreamProtocolViolation
 from src.provider.miora.client import MioraHTTPError
 from tests.api.test_miora_integration import miora_app as _miora_fixture
 from tests.api.test_miora_integration import token
@@ -225,9 +225,10 @@ def test_parallel_miora_catalog_is_bounded_and_skips_stalled_account(miora_app, 
     assert len(attempted) == 3
 
 
+@pytest.mark.parametrize("failure_kind", ["timeout", "protocol"])
 @pytest.mark.parametrize("warm", [False, True], ids=["cold", "stale"])
 def test_miora_catalog_timeout_retries_early_without_expanding_permissions(
-    miora_app, monkeypatch, warm,
+    miora_app, monkeypatch, warm, failure_kind,
 ):
     app, client, network = miora_app
     services = app.state.services
@@ -245,6 +246,8 @@ def test_miora_catalog_timeout_retries_early_without_expanding_permissions(
         attempts.append(outcome)
         if outcome == "timeout":
             raise TimeoutError
+        if outcome == "protocol":
+            raise UpstreamProtocolViolation("Miora ACP 建链超时")
         return [old, blocked] if outcome == "initial" else [refreshed]
 
     network.fetch_models = catalog
@@ -253,14 +256,14 @@ def test_miora_catalog_timeout_retries_early_without_expanding_permissions(
         outcome = "initial"
         assert fetch() == {cid: {"old": old}}
         now += account_models.ACCOUNT_MODEL_TTL_SECONDS
-    outcome = "timeout"
+    outcome = failure_kind
     expected = {cid: {"old": old} if warm else {}}
     assert fetch() == expected
     previous_version = services.credential_model_versions[cid]
     outcome = "recovered"
     now += 14
     assert fetch() == expected
-    assert attempts == (["initial"] if warm else []) + ["timeout"]
+    assert attempts == (["initial"] if warm else []) + [failure_kind]
     now += 1
     assert fetch() == {cid: {"refreshed": refreshed}}
     assert attempts[-1] == "recovered"

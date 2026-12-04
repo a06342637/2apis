@@ -1,5 +1,12 @@
 # Coding2API 设计文档
 
+## 2apis v0.1.33 Miora 工具深度收口、489 探额暂停、CodeArts 并发优化与明细置顶
+
+- Miora `_ToolHandoff` 与 `_is_sandbox_tool_error` 扩展覆盖免审只读工具的列表型 `Search path does not exist` 空回执、仅含 `/workspace/` 前缀的容器路径枚举、零副作用 `echo` 占位（`exitCode=0`、`stderr_bytes=0`、`stdout_bytes<=16` 且匹配受控占位字面量），以及已声明工具或 `caller__*` 的单条/多条连续拼接 `does not exist in the current tool set.` / `not found in agent cli.` 纯文本通知（无论有无前置 `tool_call` 事件均清空子步草稿并强制后续经过 `validate_recovery` 校验）。`tools.parse_response` 修正 `_STRUCTURED_REPLY` 换行转义并支持从前置说明文字或尾部 Markdown 代码块中提取非空 `tool_calls` 信封，仍严格执行白名单函数与 JSON Schema 校验。
+- Miora 付费模型在零输出进展下抛出的 `429/489 rate limit exceeded` 标记 `may_be_credit_exhausted=True`；`executor._credit_if_exhausted` 对带该标记的 `SOFT` 错误执行去重现场探额，确认为零余额时立即落库自动暂停并转 `CREDIT` 轮换，仍有正余额时保持 `SOFT` 冷却轮换。`account_models` 对 Miora 的 `UpstreamProtocolViolation` 与 `TimeoutError` 一致采用 15 秒短重试 TTL。
+- 调度器新增 `CONCURRENCY_PER_ACCOUNT_PROVIDERS = {"codearts"}`：CodeArts `TM.00001041` 单账号并发会话打满不再触发跨账号 `_concurrency_burst` 的 300 秒整组封顶升级。
+- 管理台「用量统计」页将 `EventsPanel`（请求明细）移至 `PageHeader` 正下方置顶展示。
+
 ## 2apis v0.1.32 Miora 工具防误拦、图片多模态、限流换号与日志复制
 
 - Miora 工具桥在 `Client functions` 中为客户端函数名添加 `caller__` 前缀隔离同名原生工具（保留末尾 `Available caller function names` 原名清单），响应解析器自动将已声明的 `caller__<name>` 还原为 `<name>`。`_ToolHandoff` 忽略 `rawOutput=None` 的 `pending`/`in_progress` 流式输入预览帧，允许吸收免审只读工具在空 `/workspace` 沙箱产生的 `<tool_use_error>` / 空搜索提示及 `'Tool "caller__..." does not exist in the current tool set.'` 文本回执，继续由 `validate_recovery` 强制校验后续客户端函数提案；任何含真实云端文件输出的事件仍阻断。

@@ -266,3 +266,37 @@ async def test_miora_non_credit_or_progressed_turn_failure_never_replays(
     assert row0["cooling_until"] is None
     logged = db.connect().execute("SELECT ok, error_type FROM usage_events").fetchone()
     assert logged["ok"] == 0 and logged["error_type"] == "upstream_protocol"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("zero_balance", [True, False])
+async def test_miora_489_rate_limit_probes_quota_to_pause_empty_or_soft_cool_funded(
+    isolated_repo, stream, zero_balance,
+):
+    from src.provider.miora.client import MioraHTTPError
+
+    executor, credentials, _db, provider, ids, uids, tables = _setup_engine(isolated_repo)
+    provider.balances[uids[0]] = 0.0 if zero_balance else 120.0
+    rate_err = MioraHTTPError(429, b"rate limit exceeded")
+    rate_err.may_be_credit_exhausted = True
+    provider.failures[uids[0]] = rate_err
+
+    req = _chat_request(f"miora-489-{zero_balance}")
+    executor._deps.affinity.remember(req.raw, "alice", ids[0])
+    scope = {"username": "alice", "credential_ids": tuple(ids), "credential_models": tables}
+    result = await _execute(executor, stream, req, **scope)
+    if stream:
+        assert f"reply from {uids[1]}".encode() in result
+    else:
+        assert result["choices"][0]["message"]["content"] == f"reply from {uids[1]}"
+
+    assert provider.calls == [uids[0], uids[1]]
+    assert provider.probes == [uids[0]]
+    row0 = {row["id"]: row for row in credentials.list_all()}[ids[0]]
+    if zero_balance:
+        assert row0["enabled"] == 0
+        assert row0["cooling_kind"] == "credit"
+    else:
+        assert row0["enabled"] == 1
+        assert row0["cooling_kind"] == "soft"
+

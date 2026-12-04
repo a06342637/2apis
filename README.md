@@ -1,10 +1,17 @@
-# 2apis · v0.1.32
+# 2apis · v0.1.33
 
 基于 [RobbsLuo/coding2api](https://github.com/RobbsLuo/coding2api) 二次开发，保留原有渠道，新增 **Miora 多账号模型反代**。原项目作者与 MIT 许可证保留。
 
 ## 未发布
 
 - 添加凭证、完成 OAuth 登录或批量导入后，会自动查询额度。新增账号按顺序逐个查询，关闭导入窗口不影响后台查询。凭证页显示「额度查询中」，查到后自动显示余额；查询失败不按零余额处理，无额度接口的渠道仍显示「无探测」。账号标签可悬浮、聚焦或点击查看全文。
+
+## v0.1.33 Miora 工具深度收口、489 探额暂停、CodeArts 并发优化与明细置顶
+
+- 彻底收口 Miora 多轮复杂工具调用边缘场景：兼容列表型 `Search path does not exist` 空搜索回执、云端 `/workspace` 模板路径枚举、零副作用 `echo noop`/`echo test` 占位、多条连续拼接及 `not found in agent cli.` 未知工具文本通知（无论有无前置 `tool_call`），并支持从说明文字或 Markdown 代码块尾部提取校验非空 `tool_calls` 信封。
+- Miora 付费模型在输出进展前收到 `489 rate limit exceeded` 时触发带去重缓存的现场探额：确认为零余额立即自动暂停并换号，仍有余额则按 `SOFT` 冷却 60 秒并换号；绑定账号目录遇到 `UpstreamProtocolViolation` 同样套用 15 秒短重试，避免冷启动断流将健康号缓存为空表 5 分钟。
+- CodeArts 单账号并发上限（`TM.00001041`）仅按该账号自身冷却，不再触发跨账号整组 5 分钟封顶冷却。
+- 管理台「用量统计」页将「请求明细」面板移至页头描述正下方置顶显示。
 
 ## v0.1.32 Miora 工具防误拦、图片多模态、限流换号与日志复制
 
@@ -423,7 +430,7 @@ docker compose up -d --build
 docker compose exec coding2api python scripts/create_user.py admin --role admin
 ```
 
-拉镜像：`docker compose pull`（或 `docker pull ghcr.io/a06342637/2apis:v0.1.32`，同时支持 Linux AMD64 / ARM64）。tag `v*` 推 main → `.github/workflows/publish.yml` → 发 `<tag>`、`:latest` 和 `:sha-<commit>`。有公网 IP 的 VPS 要 https → 见「[公网部署](#公网部署docker--caddy-自动-https)」。
+拉镜像：`docker compose pull`（或 `docker pull ghcr.io/a06342637/2apis:v0.1.33`，同时支持 Linux AMD64 / ARM64）。tag `v*` 推 main → `.github/workflows/publish.yml` → 发 `<tag>`、`:latest` 和 `:sha-<commit>`。有公网 IP 的 VPS 要 https → 见「[公网部署](#公网部署docker--caddy-自动-https)」。
 
 ## 用户与角色
 

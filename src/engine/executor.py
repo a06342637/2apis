@@ -1656,7 +1656,7 @@ class Executor:
                     content_rejected = True
                 else:
                     kind = await self._credit_if_exhausted(
-                        _classify(error), credential_id, provider_id)
+                        _classify(error), credential_id, provider_id, error=error)
                     if kind is None:
                         # 未知故障由 `stream_guarded` 兜成 internal_error；本地暂停/
                         # 请求拒绝使用受控错误类型。先留一行明细（已出帧时可能已真实
@@ -2371,7 +2371,7 @@ class Executor:
                         f"upstream rejected the request content ({reason})") from None
                 else:
                     kind = await self._credit_if_exhausted(
-                        _classify(error), credential_id, provider_id)
+                        _classify(error), credential_id, provider_id, error=error)
                     if kind is None:
                         # 同 `_stream_loop`：留痕后原样上抛，不冷却凭证。
                         if not attributed:
@@ -2531,7 +2531,7 @@ class Executor:
                     raise InvalidRequest(_reject_message(
                         target.model, last_error, self._suggestions(target.model)))
                 kind = (await self._credit_if_exhausted(
-                    _classify(last_error), credential_id, provider_id)
+                    _classify(last_error), credential_id, provider_id, error=last_error)
                     if last_error is not None else None)
                 # DEAD 尝试行已落过明细时不再落收尾行：一次请求两行会让
                 # usage_hourly.requests 虚高、成功率虚低，按 Key 计的日请求
@@ -2852,8 +2852,10 @@ class Executor:
         return (candidate.quota_remaining is not None
                 and candidate.quota_remaining <= 0)
 
-    async def _credit_if_exhausted(self, kind: ErrKind | None, credential_id: str,
-                                   provider_id: str) -> ErrKind | None:
+    async def _credit_if_exhausted(
+        self, kind: ErrKind | None, credential_id: str, provider_id: str, *,
+        error: Exception | None = None,
+    ) -> ErrKind | None:
         """DEAD 且额度证据成立 → CREDIT；证据不成立时以现场复探收口。
 
         非 DEAD 直接返回，不做候选查询：这条判据只在「凭据失效」这一分类上
@@ -2864,6 +2866,12 @@ class Executor:
         烧完的，而周期探额 60 分钟一轮，401 往往早于下一次探测（见
         `_probe_quota_now`）。复探失败＝证据仍不明 → 保持 DEAD。
         """
+        if kind is ErrKind.SOFT and getattr(error, "may_be_credit_exhausted", False):
+            exhausted = (
+                self._quota_exhausted(credential_id, provider_id)
+                or await self._probe_quota_now(credential_id, provider_id)
+            )
+            return ErrKind.CREDIT if exhausted else ErrKind.SOFT
         if kind is not ErrKind.DEAD:
             return kind
         if self._quota_exhausted(credential_id, provider_id):

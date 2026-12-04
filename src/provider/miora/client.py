@@ -55,6 +55,7 @@ from .subscription import subscription_state
 from .tools import (
     MioraCapabilityError,
     MioraToolRequestError,
+    declared_tool_names,
     parse_image_block,
     parse_response,
     prepare_prompt,
@@ -116,34 +117,86 @@ def _native_notice_texts(value: Any) -> list[str] | None:
 
 
 _EMPTY_SEARCH_TEXTS = frozenset({"no files found", "no matches found"})
-_UNKNOWN_CALLER_TOOL_NOTICE = re.compile(
-    r'\ATool "caller__[^"\r\n]{1,128}" does not exist in the current tool set\.\s*\Z'
+_NOOP_STDOUT_RE = re.compile(
+    r"\Astdout:\s*(?:\(empty\)|noop|test|ok|ping|placeholder|1|true)\Z"
+)
+_UNKNOWN_TOOL_ITEM = re.compile(
+    r'Tool\s+"?([A-Za-z0-9_.:-]{1,128})"?\s+'
+    r"(?:does not exist in the current tool set|not found in agent cli)\.\s*"
 )
 _UPSTREAM_RATE_LIMIT_NOTICE = re.compile(
     r"\A(?:429|489)\s+rate\s+limit\s+exceeded\b", re.IGNORECASE
 )
 
 
-def _is_sandbox_tool_error(update: dict, content_texts: list[str] | None) -> bool:
-    """Allow an auto-approved cloud read-only tool's empty/error notice (no file data)."""
+def _is_empty_search_notice(text: str) -> bool:
+    stripped = text.strip()
+    if stripped.startswith("[") and stripped.endswith("]"):
+        try:
+            items = json.loads(stripped)
+        except ValueError:
+            items = None
+        if isinstance(items, list) and all(
+            isinstance(item, str) and item.startswith("/workspace/") for item in items
+        ):
+            return True
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    return bool(lines) and all(
+        line in _EMPTY_SEARCH_TEXTS or line.startswith("search path does not exist:")
+        for line in lines
+    )
+
+
+def _is_noop_echo_notice(text: str) -> bool:
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    return (
+        len(lines) == 4
+        and _NOOP_STDOUT_RE.fullmatch(lines[0]) is not None
+        and lines[1] == "stderr: (empty)"
+        and lines[2] == "exit code: 0"
+        and lines[3] == "signal: (none)"
+    )
+
+
+def _is_tool_use_error_text(text: str) -> bool:
+    return text.startswith("<tool_use_error>") and text.endswith("</tool_use_error>")
+
+
+def _is_sandbox_tool_error(
+    update: dict, content_texts: list[str] | None, raw_texts: list[str] | None
+) -> bool:
+    """Allow an auto-approved cloud read-only/noop tool's empty/error notice (no data leak)."""
     raw = update.get("rawOutput")
     status = update.get("status")
     if (
         status == "failed"
-        and isinstance(raw, dict)
-        and raw.get("is_error") is True
-        and set(raw) <= {"is_error", "tool_error_code"}
         and bool(content_texts)
-        and all(
-            text.startswith("<tool_use_error>") and text.endswith("</tool_use_error>")
-            for text in content_texts
+        and all(_is_tool_use_error_text(text) for text in content_texts)
+        and (
+            (
+                isinstance(raw, dict)
+                and raw.get("is_error") is True
+                and set(raw) <= {"is_error", "tool_error_code"}
+            )
+            or (raw_texts is not None and all(_is_tool_use_error_text(t) for t in raw_texts))
         )
+    ):
+        return True
+    if (
+        status == "completed"
+        and isinstance(raw, dict)
+        and raw.get("exitCode") == 0
+        and raw.get("stderr_bytes") == 0
+        and isinstance(raw.get("stdout_bytes"), int)
+        and raw["stdout_bytes"] <= 16
+        and bool(content_texts)
+        and all(_is_noop_echo_notice(text) for text in content_texts)
     ):
         return True
     return (
         status == "completed"
         and bool(content_texts)
-        and set(content_texts) <= _EMPTY_SEARCH_TEXTS
+        and all(_is_empty_search_notice(text) for text in content_texts)
         and (
             raw is None
             or (
@@ -151,6 +204,7 @@ def _is_sandbox_tool_error(update: dict, content_texts: list[str] | None) -> boo
                 and raw.get("filenames") in (None, [])
                 and raw.get("numFiles") in (None, 0)
             )
+            or (raw_texts is not None and all(_is_empty_search_notice(t) for t in raw_texts))
         )
     )
 
@@ -160,6 +214,7 @@ class _ToolHandoff:
     """Wait only for a proven denial; never map native tool names or arguments."""
 
     allowed: bool
+    declared_names: frozenset[str] = frozenset()
     attempts: dict[str, str] = field(default_factory=dict)
     pending: int = 0
 
@@ -168,12 +223,29 @@ class _ToolHandoff:
             self.attempts[tool_id] = "denied"
 
     def consume_unknown_caller_notice(self, chunk: str) -> bool:
-        if not self.attempts or not _UNKNOWN_CALLER_TOOL_NOTICE.fullmatch(chunk):
+        stripped = chunk.strip()
+        if not self.allowed or not stripped:
             return False
+        pos = 0
+        names: list[str] = []
+        while pos < len(stripped):
+            match = _UNKNOWN_TOOL_ITEM.match(stripped, pos)
+            if match is None:
+                return False
+            names.append(match.group(1))
+            pos = match.end()
+        if not all(
+            name.startswith("caller__") or name in self.declared_names for name in names
+        ):
+            return False
+        reconciled = False
         for tool_id, state in list(self.attempts.items()):
             if state == "pending":
                 self.attempts[tool_id] = "failed"
                 self.pending -= 1
+                reconciled = True
+        if not reconciled:
+            self.attempts[f"unknown_notice:{len(self.attempts)}"] = "failed"
         return True
 
     def observe(self, update: dict) -> None:
@@ -206,7 +278,7 @@ class _ToolHandoff:
         sandbox_error = (
             not is_new
             and self.attempts.get(tool_id) in ("pending", "denied")
-            and _is_sandbox_tool_error(update, content_texts)
+            and _is_sandbox_tool_error(update, content_texts, raw_texts)
         )
         denial_notices_only = sandbox_error or (
             confirmed_denial
@@ -710,7 +782,10 @@ class MioraClient(LazyClients):
             f"{API}/cloud-agent/runtimes/{account.runtime_id}/update-effort",
             body={"effort": payload.get("reasoning_effort") or "medium"})
         tools = bool(payload.get("tools"))
-        handoff = _ToolHandoff(tools and payload.get("tool_choice") != "none")
+        handoff = _ToolHandoff(
+            tools and payload.get("tool_choice") != "none",
+            declared_tool_names(payload),
+        )
         text: list[str] = []
         text_length = 0
         has_reply = False
@@ -760,7 +835,9 @@ class MioraClient(LazyClients):
                                 and not progressed
                                 and _UPSTREAM_RATE_LIMIT_NOTICE.search(chunk_text)
                             ):
-                                raise MioraHTTPError(429, b"rate limit exceeded")
+                                rate_error = MioraHTTPError(429, b"rate limit exceeded")
+                                rate_error.may_be_credit_exhausted = paid
+                                raise rate_error
                             if handoff.pending and event.kind != EventKind.USAGE:
                                 if event.kind in (EventKind.FINISH, EventKind.ERROR):
                                     raise handoff.blocked("pending_at_terminal")
