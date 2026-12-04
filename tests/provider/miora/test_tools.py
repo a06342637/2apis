@@ -6,7 +6,15 @@ import json
 import pytest
 
 from src.provider.base import ErrKind, EventKind, UpstreamProtocolViolation
-from src.provider.miora.tools import MioraToolRequestError, _matches, parse_response, prepare_prompt
+from src.provider.miora import tools as tools_mod
+from src.provider.miora.tools import (
+    MioraCapabilityError,
+    MioraToolRequestError,
+    _matches,
+    parse_image_block,
+    parse_response,
+    prepare_prompt,
+)
 
 
 def payload(**extra):
@@ -562,3 +570,86 @@ def test_real_world_flat_string_args_inlined_props_and_escape_repairs(caplog):
                        payload())
     assert "Miora client tool response rejected: reason=" in caplog.text
     assert "secret_fn" not in caplog.text
+
+
+def test_caller_prefixed_tool_names_normalize_to_declared_functions():
+    prompt_blocks = prepare_prompt(payload())
+    text = prompt_blocks[0]["text"]
+    assert '"name": "caller__read_file"' in text
+    assert '"Available caller function names: ["read_file", "search"]' in (
+        '"Available' + text.split("Available", 1)[1]
+    )
+
+    events = parse_response(
+        envelope([{"name": "caller__read_file", "arguments": {"path": "README.md"}}]),
+        payload(),
+    )
+    assert events[0].tool_calls[0]["function"]["name"] == "read_file"
+
+    inlined = parse_response(
+        envelope([{"name": "caller__read_file", "path": "README.md"}]),
+        payload(),
+    )
+    assert inlined[0].tool_calls[0]["function"]["name"] == "read_file"
+
+    standard = parse_response(
+        envelope([{
+            "type": "function",
+            "function": {"name": "caller__read_file", "arguments": '{"path":"README.md"}'},
+        }]),
+        payload(),
+    )
+    assert standard[0].tool_calls[0]["function"]["name"] == "read_file"
+
+    with pytest.raises(UpstreamProtocolViolation):
+        parse_response(
+            envelope([{"name": "caller__undeclared", "arguments": {}}]),
+            payload(),
+        )
+
+
+def test_inline_base64_image_extraction_and_validation(monkeypatch):
+    b64 = "AQID"
+    messages = [
+        {"role": "system", "content": "Inspect image"},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "What is this?"},
+                {"type": "image_url", "image_url": {"url": f"data:IMAGE/PNG;base64, {b64}\n"}},
+            ],
+        },
+    ]
+    original = copy.deepcopy(messages)
+    blocks = prepare_prompt({"messages": messages})
+    assert messages == original
+    assert len(blocks) == 2
+    assert blocks[0] == {"type": "image", "data": b64, "mimeType": "image/png"}
+    assert "Attached image blocks correspond in order to image_index 1..1" in blocks[1]["text"]
+    assert f'"data": "{b64}"' not in blocks[1]["text"]
+    assert '"image_index": 1' in blocks[1]["text"]
+
+    for bad_cap in (
+        {"type": "image_url"},
+        {"type": "image_url", "image_url": {"url": 123}},
+        {"type": "image_url", "image_url": {"url": "https://example.org/a.png"}},
+        {"type": "image_url", "image_url": {"url": "data:text/plain;base64,QQ=="}},
+    ):
+        with pytest.raises(MioraCapabilityError) as cap_err:
+            parse_image_block(bad_cap)
+        assert cap_err.value.kind() == ErrKind.CAPABILITY
+
+    for bad_req in (
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,A"}},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,   "}},
+    ):
+        with pytest.raises(MioraToolRequestError):
+            parse_image_block(bad_req)
+
+    monkeypatch.setattr(tools_mod, "MAX_IMAGE_BYTES", 2)
+    with pytest.raises(MioraToolRequestError, match="10 MiB"):
+        parse_image_block({
+            "type": "image_url",
+            "image_url": {"url": f"data:image/png;base64,{b64}"},
+        })
+

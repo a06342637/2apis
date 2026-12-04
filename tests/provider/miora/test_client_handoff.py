@@ -189,3 +189,51 @@ async def test_denial_recovers_across_placeholder_and_interrupted_notices(acp, a
     ]
     events = await collect(acp, api, frames)
     assert [e.kind for e in events] == [EventKind.TOOL_CALLS, EventKind.FINISH]
+
+
+async def test_auto_approved_sandbox_errors_and_unknown_caller_tool_notices_recover(acp, api):
+    frames = [
+        # 1. Auto-approved cloud read streams pending input previews, transitions to in_progress,
+        #    and fails on empty /workspace with <tool_use_error>.
+        native(tool_id="read-1"),
+        native(
+            "tool_call_update", "read-1", "pending",
+            content=[{
+                "type": "content",
+                "content": {"type": "text", "text": '{"file_path":"C:\\\\x"}'},
+            }],
+            rawOutput=None,
+        ),
+        native("tool_call", "read-1", "in_progress", rawOutput=None),
+        native(
+            "tool_call_update", "read-1", "failed",
+            content=[{
+                "type": "content",
+                "content": {
+                    "type": "text",
+                    "text": "<tool_use_error>File does not exist.</tool_use_error>",
+                },
+            }],
+            rawOutput={"is_error": True},
+        ),
+        # 2. Auto-approved cloud glob returns empty search notice on empty /workspace.
+        native(tool_id="glob-1"),
+        native(
+            "tool_call_update", "glob-1", "completed",
+            content=[{"type": "content", "content": {"type": "text", "text": "No files found"}}],
+            rawOutput={"filenames": [], "numFiles": 0},
+        ),
+        # 3. Native caller__read attempt rejected via text notice without tool_call_update.
+        native(tool_id="caller-1"),
+        native("tool_call", "caller-1", "in_progress", rawOutput=None),
+        update(
+            "agent_message_chunk",
+            'Tool "caller__read" does not exist in the current tool set.',
+        ),
+        update("agent_message_chunk", PROPOSAL),
+        FINISH,
+    ]
+    events = await collect(acp, api, frames)
+    assert [e.kind for e in events] == [EventKind.TOOL_CALLS, EventKind.FINISH]
+    assert events[0].tool_calls[0]["function"]["name"] == "read"
+

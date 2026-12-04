@@ -8,6 +8,16 @@ export type ReleaseNote = {
 // Add one entry for every 2apis release. Grouping and ordering are derived from the version.
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: "0.1.32", title: "Miora 工具防误拦、图片多模态、限流换号与日志复制",
+    categories: ["Miora", "工具调用", "多模态", "日志"],
+    changes: [
+      "Miora 工具桥为客户端函数添加 caller__ 前缀隔离同名原生工具，忽略流式输入预览并吸收空沙箱报错与未知工具文本回执，消除工具调用误拦截。",
+      "开启 Miora 内联 base64 图片输入支持，按上游真实 supportsImages 暴露视觉模型能力；外链图片仍返回 400。",
+      "识别 Miora ACP 首帧 429/489 rate limit exceeded 文本通知并按可重试限流冷却账号、无感换号。",
+      "服务端日志点击归属标签仅复制纯账号并自动筛选该账号日志，同时按整秒对持久化快照与 SSE 实时流去重。",
+    ],
+  },
+  {
     version: "0.1.31", title: "Miora 工具兼容、CodeArts 压缩与日志归属",
     categories: ["Miora", "CodeArts", "日志"],
     changes: [

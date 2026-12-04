@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import { FileTerminal, Pause, Play, Trash2 } from "lucide-react";
+import { Check, Copy, FileTerminal, Pause, Play, Trash2 } from "lucide-react";
 import { ApiError } from "../api/client";
 import { providerLabel, providerRank } from "../api/providers";
 import {
@@ -69,9 +69,11 @@ export function filterLines(lines: LogLine[], levels: ReadonlySet<string>,
   });
 }
 
-// 持久化行与 SSE 行的 seq 属于不同计数器，同一条日志仍有相同内容和时间戳。
+// 持久化行（整数秒）与 SSE 行（浮点秒）的 seq 属于不同计数器，按整秒去重避免同一条出现两次。
 function logIdentity(line: LogLine): string {
-  return JSON.stringify([line.ts, line.level, line.logger, line.message, line.request_id ?? ""]);
+  return JSON.stringify([
+    Math.trunc(line.ts), line.level, line.logger, line.message, line.request_id ?? "",
+  ]);
 }
 
 /**
@@ -98,6 +100,8 @@ export function LogsPage() {
   const [follow, setFollow] = useState(true);
   const [levels, setLevels] = useState<Set<LogLevel>>(new Set(LOG_LEVELS));
   const [keyword, setKeyword] = useState("");
+  const [copiedAccountKey, setCopiedAccountKey] = useState<string | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [status, setStatus] = useState<"live" | "error" | "paused">("live");
   const [capacity, setCapacity] = useState<number | null>(null);
   // 合并函数在 SSE 回调的闭包里执行：capacity 到得比订阅晚时读 state 会拿到旧值，
@@ -343,27 +347,45 @@ export function LogsPage() {
                   <span className="w-16 shrink-0">
                     <Badge tone={LEVEL_TONE[line.level] ?? "muted"}>{line.level}</Badge>
                   </span>
-                  {(line.provider || line.credential_name || line.credential_id) && (
-                    <button
-                      type="button"
-                      data-testid="log-attribution"
-                      className="inline-flex max-w-56 shrink-0 items-center gap-1 rounded border border-border bg-background/80 px-1.5 py-0.5 text-[11px] text-foreground hover:bg-muted"
-                      title={[
-                        line.provider ? `渠道：${providerLabel(line.provider)} (${line.provider})` : "",
-                        line.credential_name ? `账号：${line.credential_name}` : "",
-                        line.credential_id ? `ID：${line.credential_id}` : "",
-                      ].filter(Boolean).join(" | ")}
-                      onClick={() => setKeyword(line.credential_id ?? line.provider ?? "")}
-                    >
-                      {line.provider && <ProviderIcon provider={line.provider} size={12} />}
-                      <span className="truncate">
-                        {[
-                          line.provider ? providerLabel(line.provider) : "",
-                          line.credential_name ?? line.credential_id ?? "",
-                        ].filter(Boolean).join(" · ")}
-                      </span>
-                    </button>
-                  )}
+                  {(line.provider || line.credential_name || line.credential_id) && (() => {
+                    const accountOnly = line.credential_name ?? line.credential_id ?? "";
+                    const rowKey = logIdentity(line);
+                    const copied = copiedAccountKey === rowKey;
+                    return (
+                      <button
+                        type="button"
+                        data-testid="log-attribution"
+                        className="inline-flex max-w-60 shrink-0 items-center gap-1 rounded border border-border bg-background/80 px-1.5 py-0.5 text-[11px] text-foreground hover:bg-muted"
+                        title={[
+                          accountOnly ? `点击复制账号「${accountOnly}」并只看该账号日志` : "",
+                          line.provider ? `渠道：${providerLabel(line.provider)} (${line.provider})` : "",
+                          line.credential_id ? `ID：${line.credential_id}` : "",
+                        ].filter(Boolean).join(" | ")}
+                        onClick={() => {
+                          if (accountOnly) {
+                            void navigator.clipboard?.writeText(accountOnly).catch(() => {});
+                            setCopiedAccountKey(rowKey);
+                            if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+                            copyTimerRef.current = setTimeout(() => setCopiedAccountKey(null), 1500);
+                          }
+                          setKeyword(accountOnly || (line.provider ?? ""));
+                        }}
+                      >
+                        {line.provider && <ProviderIcon provider={line.provider} size={12} />}
+                        <span className="truncate">
+                          {[
+                            line.provider ? providerLabel(line.provider) : "",
+                            accountOnly,
+                          ].filter(Boolean).join(" · ")}
+                        </span>
+                        {accountOnly && (
+                          copied
+                            ? <Check className="size-3 shrink-0 text-emerald-600" aria-label="已复制账号" />
+                            : <Copy className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
+                        )}
+                      </button>
+                    );
+                  })()}
                   <span className="shrink-0 text-muted-foreground">{line.logger}</span>
                   <span className="min-w-0 flex-1 break-words whitespace-pre-wrap">
                     {line.message}

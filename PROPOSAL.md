@@ -1,5 +1,12 @@
 # Coding2API 设计文档
 
+## 2apis v0.1.32 Miora 工具防误拦、图片多模态、限流换号与日志复制
+
+- Miora 工具桥在 `Client functions` 中为客户端函数名添加 `caller__` 前缀隔离同名原生工具（保留末尾 `Available caller function names` 原名清单），响应解析器自动将已声明的 `caller__<name>` 还原为 `<name>`。`_ToolHandoff` 忽略 `rawOutput=None` 的 `pending`/`in_progress` 流式输入预览帧，允许吸收免审只读工具在空 `/workspace` 沙箱产生的 `<tool_use_error>` / 空搜索提示及 `'Tool "caller__..." does not exist in the current tool set.'` 文本回执，继续由 `validate_recovery` 强制校验后续客户端函数提案；任何含真实云端文件输出的事件仍阻断。
+- Miora 适配开放内联 `data:image/...;base64,...` 图片输入（校验 base64 合法性与 10 MiB 上限，转为 ACP `image` 块发送，`Conversation JSON` 中替换为 `image_index` 占位不修改调用端入参；外链图片 URL 与音频/文件仍返回 400 `CAPABILITY`）。`catalog_models` 按上游 `supportsImages` 填充模型及对应 `miora-<tier>` 的 `supports_images`，向明确 `supports_images=False` 的模型传图时在发起 ACP 会话前返回 400。
+- Miora ACP 流在尚未产生有效输出进展前收到 `429/489 rate limit exceeded` 文本分片时，转为 `MioraHTTPError(429)`（`SOFT`），由执行器冷却当前账号并在同一请求内轮换可用账号；已有输出进展后的普通正文不误判。
+- 管理台服务端日志页按整秒对持久化整数秒快照与 SSE 浮点秒实时行去重；点击归属徽标时仅将纯账号（`credential_name ?? credential_id`）写入剪贴板并填入关键字过滤该账号日志。
+
 ## 2apis v0.1.31 Miora 工具兼容、CodeArts 压缩与日志归属
 
 - Miora 工具桥在 `Client handoff` 明确区分历史消息中的字符串 `arguments` 与出站直接 JSON 对象，同时解析器兼容扁平字符串 `arguments`、已声明属性的顶层平铺参数、字符串内孤立非法反斜杠转义及末尾漏写 `]` 的 `tool_calls` 信封，仍强制执行函数白名单与 JSON Schema 校验，并按固定原因码记录拒绝告警。

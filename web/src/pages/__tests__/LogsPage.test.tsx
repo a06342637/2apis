@@ -1,5 +1,5 @@
 import { screen, waitFor } from "@testing-library/react";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { LogsPage, filterLines, formatLogTime } from "../LogsPage";
 import { MockEventSource, mockFetch, jsonResponse, renderPage, settle, userEvent } from "@/test-utils";
 import type { LogLine } from "@/api/logs";
@@ -295,7 +295,9 @@ describe("LogsPage", () => {
     expect(rendered[2]).toContain("后到的更小序号");
   });
 
-  it("展示渠道与账号昵称标签，并支持按渠道下拉和点击标签筛选", async () => {
+  it("展示渠道与账号昵称标签，支持仅复制账号并筛选该账号日志（整秒与浮点秒去重）", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.assign(navigator, { clipboard: { writeText } });
     mockFetch({
       "/api/logs": {
         capacity: 100,
@@ -303,6 +305,7 @@ describe("LogsPage", () => {
         lines: [
           line({
             seq: 1,
+            ts: 1_700_000_010,
             level: "WARNING",
             logger: "src.api.account_models",
             message: "绑定账号目录拉取失败",
@@ -312,6 +315,7 @@ describe("LogsPage", () => {
           }),
           line({
             seq: 2,
+            ts: 1_700_000_020,
             level: "WARNING",
             logger: "src.engine.executor",
             message: "选不到号 deepseek-v4.1-flash",
@@ -321,6 +325,21 @@ describe("LogsPage", () => {
       },
     });
     renderPage(<LogsPage />, { username: "root", is_admin: true });
+    await settle();
+
+    // SSE 推送同一秒浮点时间戳的相同日志，按整秒去重不重复显示
+    MockEventSource.last().emit(
+      line({
+        seq: 99,
+        ts: 1_700_000_010.758,
+        level: "WARNING",
+        logger: "src.api.account_models",
+        message: "绑定账号目录拉取失败",
+        provider: "miora",
+        credential_id: "cred_aaaaaaaaaaaaaaaa",
+        credential_name: "nancy@mexta.vip",
+      }),
+    );
     await settle();
 
     const badges = screen.getAllByTestId("log-attribution");
@@ -333,8 +352,17 @@ describe("LogsPage", () => {
     expect(screen.getByTestId("logs-list")).toHaveTextContent("nancy@mexta.vip");
 
     await userEvent.selectOptions(screen.getByTestId("logs-provider"), "");
+    // 点击仅含渠道（无账号）的标签：按渠道关键字过滤，不写剪贴板
+    await userEvent.click(screen.getAllByTestId("log-attribution")[1]);
+    expect(screen.getByTestId("logs-keyword")).toHaveValue("raccoon");
+    expect(writeText).not.toHaveBeenCalled();
+
+    await userEvent.clear(screen.getByTestId("logs-keyword"));
+    // 点击带账号的标签：仅复制账号（不含渠道前缀），并过滤出该账号日志
     await userEvent.click(screen.getAllByTestId("log-attribution")[0]);
-    expect(screen.getByTestId("logs-keyword")).toHaveValue("cred_aaaaaaaaaaaaaaaa");
+    expect(writeText).toHaveBeenCalledWith("nancy@mexta.vip");
+    expect(screen.getByLabelText("已复制账号")).toBeInTheDocument();
+    expect(screen.getByTestId("logs-keyword")).toHaveValue("nancy@mexta.vip");
     expect(screen.getAllByTestId("log-row")).toHaveLength(1);
   });
 });

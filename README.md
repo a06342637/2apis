@@ -1,10 +1,17 @@
-# 2apis · v0.1.31
+# 2apis · v0.1.32
 
 基于 [RobbsLuo/coding2api](https://github.com/RobbsLuo/coding2api) 二次开发，保留原有渠道，新增 **Miora 多账号模型反代**。原项目作者与 MIT 许可证保留。
 
 ## 未发布
 
 - 添加凭证、完成 OAuth 登录或批量导入后，会自动查询额度。新增账号按顺序逐个查询，关闭导入窗口不影响后台查询。凭证页显示「额度查询中」，查到后自动显示余额；查询失败不按零余额处理，无额度接口的渠道仍显示「无探测」。账号标签可悬浮、聚焦或点击查看全文。
+
+## v0.1.32 Miora 工具防误拦、图片多模态、限流换号与日志复制
+
+- 修复 Miora 120 工具等长会话中云端免审只读工具（`read`/`glob`/`grep`）流式输入预览帧与空沙箱报错触发 `upstream_tool_blocked` 误拦截的问题：出站客户端函数定义加 `caller__` 前缀隔离同名原生工具、入站自动还原，并吸收无泄露的空沙箱错误与未知 `caller__*` 文本回执继续等待客户端 `tool_calls` JSON 提案。
+- 开启 Miora 内联 `data:image/...;base64,...` 图片消息支持（`Conversation JSON` 内用 `image_index` 占位避免重复膨胀，外链图片仍拒绝为 400），并按上游 `supportsImages` 真实暴露模型多模态能力。
+- 识别 Miora ACP 输出进展前的 `429/489 rate limit exceeded` 文本通知并归为可重试 `429`（`SOFT`），触发账号冷却并在同一次请求内无感切号。
+- 服务端日志页点击 `[渠道 · 账号]` 标签支持**仅复制纯账号**并自动过滤出该账号日志，同时按整秒对持久化快照与 SSE 实时流去重。
 
 ## v0.1.31 Miora 工具兼容、CodeArts 压缩与日志归属
 
@@ -416,7 +423,7 @@ docker compose up -d --build
 docker compose exec coding2api python scripts/create_user.py admin --role admin
 ```
 
-拉镜像：`docker compose pull`（或 `docker pull ghcr.io/a06342637/2apis:v0.1.31`，同时支持 Linux AMD64 / ARM64）。tag `v*` 推 main → `.github/workflows/publish.yml` → 发 `<tag>`、`:latest` 和 `:sha-<commit>`。有公网 IP 的 VPS 要 https → 见「[公网部署](#公网部署docker--caddy-自动-https)」。
+拉镜像：`docker compose pull`（或 `docker pull ghcr.io/a06342637/2apis:v0.1.32`，同时支持 Linux AMD64 / ARM64）。tag `v*` 推 main → `.github/workflows/publish.yml` → 发 `<tag>`、`:latest` 和 `:sha-<commit>`。有公网 IP 的 VPS 要 https → 见「[公网部署](#公网部署docker--caddy-自动-https)」。
 
 ## 用户与角色
 

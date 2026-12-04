@@ -11,6 +11,7 @@ import asyncio
 import json
 import logging
 import math
+import re
 import time
 import uuid
 from collections import OrderedDict
@@ -51,7 +52,13 @@ from .credits import PACKS_API, credit_packages, next_expiring_credit
 from .events import classify_status, parse_update
 from .live import CredentialReader, current_credential
 from .subscription import subscription_state
-from .tools import MioraToolRequestError, parse_response, prepare_prompt
+from .tools import (
+    MioraCapabilityError,
+    MioraToolRequestError,
+    parse_image_block,
+    parse_response,
+    prepare_prompt,
+)
 
 API = "/api/ai"
 PROJECT_TITLE = "2apis API workspace"
@@ -80,7 +87,6 @@ class MioraCloudToolBlocked(UpstreamTurnFailure):
     status_code = 422
 
 
-_BENIGN_PLACEHOLDER_TEXTS = frozenset({"no-op placeholder"})
 _BENIGN_DENIAL_TEXTS = frozenset({
     "interrupted by user",
     "cancelled by user",
@@ -109,6 +115,46 @@ def _native_notice_texts(value: Any) -> list[str] | None:
     return texts
 
 
+_EMPTY_SEARCH_TEXTS = frozenset({"no files found", "no matches found"})
+_UNKNOWN_CALLER_TOOL_NOTICE = re.compile(
+    r'\ATool "caller__[^"\r\n]{1,128}" does not exist in the current tool set\.\s*\Z'
+)
+_UPSTREAM_RATE_LIMIT_NOTICE = re.compile(
+    r"\A(?:429|489)\s+rate\s+limit\s+exceeded\b", re.IGNORECASE
+)
+
+
+def _is_sandbox_tool_error(update: dict, content_texts: list[str] | None) -> bool:
+    """Allow an auto-approved cloud read-only tool's empty/error notice (no file data)."""
+    raw = update.get("rawOutput")
+    status = update.get("status")
+    if (
+        status == "failed"
+        and isinstance(raw, dict)
+        and raw.get("is_error") is True
+        and set(raw) <= {"is_error", "tool_error_code"}
+        and bool(content_texts)
+        and all(
+            text.startswith("<tool_use_error>") and text.endswith("</tool_use_error>")
+            for text in content_texts
+        )
+    ):
+        return True
+    return (
+        status == "completed"
+        and bool(content_texts)
+        and set(content_texts) <= _EMPTY_SEARCH_TEXTS
+        and (
+            raw is None
+            or (
+                isinstance(raw, dict)
+                and raw.get("filenames") in (None, [])
+                and raw.get("numFiles") in (None, 0)
+            )
+        )
+    )
+
+
 @dataclass(slots=True)
 class _ToolHandoff:
     """Wait only for a proven denial; never map native tool names or arguments."""
@@ -121,30 +167,48 @@ class _ToolHandoff:
         if self.attempts.get(tool_id) == "pending":
             self.attempts[tool_id] = "denied"
 
+    def consume_unknown_caller_notice(self, chunk: str) -> bool:
+        if not self.attempts or not _UNKNOWN_CALLER_TOOL_NOTICE.fullmatch(chunk):
+            return False
+        for tool_id, state in list(self.attempts.items()):
+            if state == "pending":
+                self.attempts[tool_id] = "failed"
+                self.pending -= 1
+        return True
+
     def observe(self, update: dict) -> None:
         tool_id = update.get("toolCallId")
         if not isinstance(tool_id, str) or not 0 < len(tool_id) <= 256:
             raise self.blocked("invalid_tool_id")
         if not self.allowed:
             raise self.blocked("client_functions_disabled")
-        is_start = update["sessionUpdate"] == "tool_call"
-        raw_texts = _native_notice_texts(update.get("rawOutput"))
-        content_texts = _native_notice_texts(update.get("content"))
+        is_new = tool_id not in self.attempts
+        is_repeat_pending_start = (
+            not is_new
+            and update["sessionUpdate"] == "tool_call"
+            and update.get("status") == "pending"
+        )
         if (
-            not is_start
-            and update.get("status") == "in_progress"
+            not is_new
+            and not is_repeat_pending_start
+            and update.get("status") in ("pending", "in_progress")
             and self.attempts.get(tool_id) in ("pending", "denied")
-            and raw_texts == []
-            and bool(content_texts)
-            and set(content_texts) <= _BENIGN_PLACEHOLDER_TEXTS
+            and update.get("rawOutput") is None
         ):
             return
+        raw_texts = _native_notice_texts(update.get("rawOutput"))
+        content_texts = _native_notice_texts(update.get("content"))
         confirmed_denial = (
-            not is_start
+            not is_new
             and self.attempts.get(tool_id) == "denied"
             and update.get("status") == "failed"
         )
-        denial_notices_only = (
+        sandbox_error = (
+            not is_new
+            and self.attempts.get(tool_id) in ("pending", "denied")
+            and _is_sandbox_tool_error(update, content_texts)
+        )
+        denial_notices_only = sandbox_error or (
             confirmed_denial
             and raw_texts is not None
             and content_texts is not None
@@ -154,15 +218,17 @@ class _ToolHandoff:
             update.get("rawOutput") is not None or update.get("content")
         ):
             raise self.blocked("native_output_present")
-        if is_start:
+        if is_new or is_repeat_pending_start:
+            if update["sessionUpdate"] != "tool_call":
+                raise self.blocked("unconfirmed_native_failure")
             if update.get("status") != "pending":
                 raise self.blocked("native_start_not_pending")
-            if tool_id in self.attempts or len(self.attempts) >= MAX_NATIVE_TOOL_ATTEMPTS:
+            if not is_new or len(self.attempts) >= MAX_NATIVE_TOOL_ATTEMPTS:
                 raise self.blocked("invalid_native_start")
             self.attempts[tool_id] = "pending"
             self.pending += 1
             return
-        if not confirmed_denial:
+        if not (confirmed_denial or sandbox_error):
             raise self.blocked("unconfirmed_native_failure")
         self.attempts[tool_id] = "failed"
         self.pending -= 1
@@ -191,13 +257,6 @@ class MioraEmptyResponse(UpstreamTurnFailure):
 
 class MioraHTTPError(UpstreamHTTPError):
     classify_status = staticmethod(classify_status)
-
-
-class MioraCapabilityError(ValueError):
-    """当前通路只接受文本，不把图片或文件内容静默变成文本转发。"""
-
-    def kind(self) -> ErrKind:
-        return ErrKind.CAPABILITY
 
 
 @dataclass(slots=True)
@@ -266,9 +325,14 @@ def validate_payload(payload: dict) -> None:
             raise MioraToolRequestError("Miora 消息 content 必须是文本或文本块列表")
         for block in content:
             if not isinstance(block, dict) or not isinstance(block.get("type"), str):
-                raise MioraToolRequestError("Miora 内容块必须声明文本类型")
+                raise MioraToolRequestError("Miora 内容块必须声明文本或图片类型")
+            if block["type"] == "image_url":
+                parse_image_block(block)
+                continue
             if block["type"] not in ("text", "input_text"):
-                raise MioraCapabilityError("Miora 当前仅支持文本消息，不支持图片、音频或文件")
+                raise MioraCapabilityError(
+                    "Miora 当前仅支持文本和 base64 图片消息，不支持音频、文件或外链图片"
+                )
             if not isinstance(block.get("text"), str):
                 raise MioraToolRequestError("Miora 文本块 text 必须是字符串")
     modalities = payload.get("modalities")
@@ -614,6 +678,13 @@ class MioraClient(LazyClients):
                 selected = account.selections.get(model)
                 if selected is None:
                     raise InvalidModelName("Miora 模型目录已更新，不再提供指定模型")
+                if any(item.get("type") == "image" for item in prompt):
+                    supports_img = next(
+                        (item.supports_images for item in account.models if item.id == model),
+                        True,
+                    )
+                    if supports_img is False:
+                        raise MioraCapabilityError("当前 Miora 模型不支持图片输入")
                 async with aclosing(self._stream_session(
                         current, account, payload, prompt, selected)) as stream:
                     async for event in stream:
@@ -676,6 +747,20 @@ class MioraClient(LazyClients):
                             text_length = 0
                             continue
                         for event in parse_update(frame):
+                            if (
+                                event.kind == EventKind.CONTENT
+                                and handoff.consume_unknown_caller_notice(event.content or "")
+                            ):
+                                text.clear()
+                                text_length = 0
+                                continue
+                            chunk_text = (event.content or "").strip()
+                            if (
+                                event.kind == EventKind.CONTENT
+                                and not progressed
+                                and _UPSTREAM_RATE_LIMIT_NOTICE.search(chunk_text)
+                            ):
+                                raise MioraHTTPError(429, b"rate limit exceeded")
                             if handoff.pending and event.kind != EventKind.USAGE:
                                 if event.kind in (EventKind.FINISH, EventKind.ERROR):
                                     raise handoff.blocked("pending_at_terminal")
@@ -765,11 +850,12 @@ def catalog_models(loaded: Any, tiers: Any) -> tuple[list[Model], dict[str, tupl
             credit_rate=_rate(tier.get("billingFactor")),
             max_input_tokens=_positive_int(item.get("maxInputTokens")),
             max_output_tokens=_positive_int(item.get("maxOutputTokens")),
-            supports_images=False,
+            supports_images=item.get("supportsImages") is True,
             supports_tool_call=True, supports_reasoning=item.get("supportsReasoning") is True,
             **model_access(item, tier)))
         if models[-1].account_available is not False:
             selections[model_id] = (model_id, _text(tier.get("tierKey")))
+    by_raw_model = {item.id: item for item in models}
     for item in tier_items:
         if not isinstance(item, dict) or item.get("category") != "tier":
             continue
@@ -781,7 +867,9 @@ def catalog_models(loaded: Any, tiers: Any) -> tuple[list[Model], dict[str, tupl
         chinese = locales.get("zh-CN") if isinstance(locales, dict) else None
         name = _text(chinese.get("name")) if isinstance(chinese, dict) else ""
         models.append(Model(id=model_id, name=name or tier_key,
-                            credit_rate=_rate(item.get("billingFactor")), supports_tool_call=True,
+                            credit_rate=_rate(item.get("billingFactor")),
+                            supports_images=by_raw_model[raw_id].supports_images,
+                            supports_tool_call=True,
                             **model_access(item)))
         if models[-1].account_available is not False:
             selections[model_id] = (raw_id, tier_key)

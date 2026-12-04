@@ -883,7 +883,8 @@ def test_catalog_metadata_and_alias_validation():
     ]
     models, selections = catalog_models(loaded, tiers)
     assert len(models) == 5
-    assert models[0].supports_images is False
+    assert models[0].supports_images is True
+    assert models[-1].supports_images is False
     assert models[0].max_input_tokens == 100
     assert models[-1].name == "extra"
     assert selections["miora-pro"] == ("primary-model", "pro")
@@ -1205,3 +1206,67 @@ async def test_fetch_models_clears_stale_catalog_session_on_protocol_error(acp, 
             assert models and client._account(account_cred).catalog_session_id != ""
         finally:
             await client.aclose()
+
+
+async def test_vision_prompt_streams_on_vision_model_and_rejects_text_only_model(acp, api):
+    _, transport = api
+    acp.frames = [update("agent_message_chunk", "Blue"), {"result": {"stopReason": "end_turn"}}]
+    payload = {
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Color?"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AQID"}},
+            ],
+        }],
+    }
+    account = MioraCredential("fixture", uid="account")
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = MioraClient(short_client=http, stream_client=http)
+        try:
+            events = [
+                event async for event in client.stream_chat(account, payload, "hy4flash-free")
+            ]
+            assert events[0].content == "Blue"
+            sent_prompt = next(p["prompt"] for m, p in acp.calls if m == "session/prompt")
+            assert sent_prompt[0] == {"type": "image", "data": "AQID", "mimeType": "image/png"}
+
+            with pytest.raises(MioraCapabilityError, match="不支持图片输入"):
+                _ = [event async for event in client.stream_chat(account, payload, "primary-model")]
+        finally:
+            await client.aclose()
+
+
+async def test_acp_text_rate_limit_notice_raises_retryable_429_before_progress(acp, api):
+    _, transport = api
+    acp.frames = [
+        update("agent_message_chunk", "489 rate limit exceeded (request id)"),
+        {"result": {"stopReason": "refusal"}},
+    ]
+    cred = MioraCredential("fixture", uid="account")
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = MioraClient(short_client=http, stream_client=http)
+        try:
+            with pytest.raises(MioraHTTPError) as caught:
+                _ = [
+                    event
+                    async for event in client.stream_chat(cred, {"messages": []}, "primary-model")
+                ]
+            assert caught.value.status == 429
+            assert caught.value.kind() == ErrKind.SOFT
+
+            # Once real output has progressed, ordinary text mentioning 489 stays content.
+            acp.frames = [
+                update("agent_message_chunk", "Answer prefix: "),
+                update("agent_message_chunk", "489 rate limit exceeded is an example"),
+                {"result": {"stopReason": "end_turn"}},
+            ]
+            events = [
+                event async for event in client.stream_chat(cred, {"messages": []}, "primary-model")
+            ]
+            assert "".join(e.content or "" for e in events) == (
+                "Answer prefix: 489 rate limit exceeded is an example"
+            )
+        finally:
+            await client.aclose()
+
