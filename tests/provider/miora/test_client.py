@@ -1267,6 +1267,40 @@ async def test_acp_text_rate_limit_notice_raises_retryable_429_before_progress(a
             assert "".join(e.content or "" for e in events) == (
                 "Answer prefix: 489 rate limit exceeded is an example"
             )
+
+            # Empty stream upstream error before tokens raises retryable 502 SOFT for rotation.
+            acp.frames = [
+                update(
+                    "agent_message_chunk",
+                    "Empty stream: upstream ended the turn with finish_reason=error "
+                    "before emitting any model token (chunks=1, bytes=1526, elapsed=24000ms)",
+                ),
+                {"result": {"stopReason": "refusal"}},
+            ]
+            with pytest.raises(MioraHTTPError) as empty_caught:
+                _ = [
+                    e async for e in client.stream_chat(cred, {"messages": []}, "primary-model")
+                ]
+            assert empty_caught.value.status == 502
+            assert empty_caught.value.kind() == ErrKind.SOFT
+
+            # Trailing 489 notice after a valid buffered tool JSON does not corrupt the JSON.
+            tool_payload = {
+                "messages": [{"role": "user", "content": "run"}],
+                "tools": [{"type": "function", "function": {"name": "ping", "parameters": {}}}],
+            }
+            acp.frames = [
+                update(
+                    "agent_message_chunk",
+                    '{"content":null,"tool_calls":[{"name":"ping","arguments":{}}]}',
+                ),
+                update("agent_message_chunk", "489 rate limit exceeded (req)"),
+                {"result": {"stopReason": "end_turn"}},
+            ]
+            tool_events = [
+                e async for e in client.stream_chat(cred, tool_payload, "primary-model")
+            ]
+            assert any(e.kind == EventKind.TOOL_CALLS for e in tool_events)
         finally:
             await client.aclose()
 

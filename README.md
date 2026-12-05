@@ -1,10 +1,17 @@
-# 2apis · v0.1.34
+# 2apis · v0.1.35
 
 基于 [RobbsLuo/coding2api](https://github.com/RobbsLuo/coding2api) 二次开发，保留原有渠道，新增 **Miora 多账号模型反代**。原项目作者与 MIT 许可证保留。
 
 ## 未发布
 
 - 添加凭证、完成 OAuth 登录或批量导入后，会自动查询额度。新增账号按顺序逐个查询，关闭导入窗口不影响后台查询。凭证页显示「额度查询中」，查到后自动显示余额；查询失败不按零余额处理，无额度接口的渠道仍显示「无探测」。账号标签可悬浮、聚焦或点击查看全文。
+
+## v0.1.35 Miora 空流自动换号、静默工具防挂起与版本历史分段
+
+- 识别 Miora 上游零 token 空流报错（`Empty stream: upstream ended the turn with finish_reason=error before emitting any model token`），转为可重试 `502`（`SOFT`）在同一请求内无感切换组内健康账号，保持 `gpt-5.6-sol` 等模型及工具调用正常可用。
+- 工具模式下若前序子步已生成完整客户端 JSON、后续子步才返回 `429/489 rate limit exceeded`，忽略尾部限流提示以避免破坏已生成的合法工具响应。
+- 对 `title` 为 `caller__*` 的云端不存在原生工具事件直接标为已失败、不累加 `pending` 计数，解决上游静默丢弃 `caller__*` 不发通知导致的 `pending_at_terminal` 误拦；提示词明确禁止在 Linux `zsh` 解析报错后执行 `uname`/`pwd`/`which`/`ls` 探测容器。
+- 管理台「版本历史」在系列下按每 5 个版本自动聚合二级折叠分段（如 `v0.1.31 – v0.1.35`），并在分段折叠态标注「含当前版本」。
 
 ## v0.1.34 Miora 免审工具同轮自愈增强与休眠容器自动唤醒
 
@@ -436,7 +443,7 @@ docker compose up -d --build
 docker compose exec coding2api python scripts/create_user.py admin --role admin
 ```
 
-拉镜像：`docker compose pull`（或 `docker pull ghcr.io/a06342637/2apis:v0.1.34`，同时支持 Linux AMD64 / ARM64）。tag `v*` 推 main → `.github/workflows/publish.yml` → 发 `<tag>`、`:latest` 和 `:sha-<commit>`。有公网 IP 的 VPS 要 https → 见「[公网部署](#公网部署docker--caddy-自动-https)」。
+拉镜像：`docker compose pull`（或 `docker pull ghcr.io/a06342637/2apis:v0.1.35`，同时支持 Linux AMD64 / ARM64）。tag `v*` 推 main → `.github/workflows/publish.yml` → 发 `<tag>`、`:latest` 和 `:sha-<commit>`。有公网 IP 的 VPS 要 https → 见「[公网部署](#公网部署docker--caddy-自动-https)」。
 
 ## 用户与角色
 

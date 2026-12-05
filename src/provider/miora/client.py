@@ -135,6 +135,11 @@ _UNKNOWN_TOOL_ITEM = re.compile(
 _UPSTREAM_RATE_LIMIT_NOTICE = re.compile(
     r"\A(?:429|489)\s+rate\s+limit\s+exceeded\b", re.IGNORECASE
 )
+_UPSTREAM_EMPTY_STREAM_NOTICE = re.compile(
+    r"\AEmpty stream:\s+upstream ended the turn with finish_reason=error "
+    r"before emitting any model token\b",
+    re.IGNORECASE,
+)
 
 
 def _is_empty_search_notice(text: str) -> bool:
@@ -257,6 +262,7 @@ class _ToolHandoff:
     declared_names: frozenset[str] = frozenset()
     attempts: dict[str, str] = field(default_factory=dict)
     noop_commands: set[str] = field(default_factory=set)
+    caller_prefixed: set[str] = field(default_factory=set)
     pending: int = 0
 
     def deny(self, tool_id: str) -> None:
@@ -305,7 +311,10 @@ class _ToolHandoff:
             not is_new
             and not is_repeat_pending_start
             and update.get("status") in ("pending", "in_progress")
-            and self.attempts.get(tool_id) in ("pending", "denied")
+            and (
+                self.attempts.get(tool_id) in ("pending", "denied")
+                or tool_id in self.caller_prefixed
+            )
             and update.get("rawOutput") is None
         ):
             raw_input = update.get("rawInput")
@@ -348,6 +357,12 @@ class _ToolHandoff:
                 raise self.blocked("native_start_not_pending")
             if not is_new or len(self.attempts) >= MAX_NATIVE_TOOL_ATTEMPTS:
                 raise self.blocked("invalid_native_start")
+            if _text(update.get("title")).startswith("caller__"):
+                # caller__* never exists in Miora's cloud toolset; Miora may silently
+                # drop it without a tool_call_update or notice chunk before next sub-step.
+                self.attempts[tool_id] = "failed"
+                self.caller_prefixed.add(tool_id)
+                return
             self.attempts[tool_id] = "pending"
             self.pending += 1
             return
@@ -900,14 +915,21 @@ class MioraClient(LazyClients):
                                 text_length = 0
                                 continue
                             chunk_text = (event.content or "").strip()
+                            if event.kind == EventKind.CONTENT and not progressed:
+                                if _UPSTREAM_RATE_LIMIT_NOTICE.search(chunk_text):
+                                    rate_error = MioraHTTPError(429, b"rate limit exceeded")
+                                    rate_error.may_be_credit_exhausted = paid
+                                    raise rate_error
+                                if _UPSTREAM_EMPTY_STREAM_NOTICE.search(chunk_text):
+                                    raise MioraHTTPError(502, b"upstream empty stream")
                             if (
-                                event.kind == EventKind.CONTENT
-                                and not progressed
+                                tools
+                                and event.kind == EventKind.CONTENT
+                                and text
                                 and _UPSTREAM_RATE_LIMIT_NOTICE.search(chunk_text)
                             ):
-                                rate_error = MioraHTTPError(429, b"rate limit exceeded")
-                                rate_error.may_be_credit_exhausted = paid
-                                raise rate_error
+                                # Do not append a post-proposal 489 notice onto buffered tool JSON.
+                                continue
                             if handoff.pending and event.kind != EventKind.USAGE:
                                 if event.kind in (EventKind.FINISH, EventKind.ERROR):
                                     raise handoff.blocked("pending_at_terminal")

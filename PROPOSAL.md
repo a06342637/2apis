@@ -1,5 +1,11 @@
 # Coding2API 设计文档
 
+## 2apis v0.1.35 Miora 空流自动换号、静默工具防挂起与版本历史分段
+
+- Miora ACP 在尚未产生输出进展时若收到 `Empty stream: upstream ended the turn with finish_reason=error before emitting any model token` 文本通知，按上游瞬态节点故障抛出 `MioraHTTPError(502)`（`SOFT`），由执行器在同一请求内轮换可用账号而不禁用目标模型；工具模式下若缓冲区已有模型输出后才收到尾部 `429/489 rate limit exceeded` 分片，跳过追加以保留已生成的合法 JSON 信封。
+- `_ToolHandoff.observe` 对 `title` 以 `caller__` 开头的云端不存在工具尝试直接登记为 `failed`（`pending` 不递增）并忽略其后续无输出预览帧，防止上游静默丢弃未知工具调用且不发文本回执时误触发 `pending_at_terminal`；回合末仍经 `validate_recovery` 强制校验客户端提案。`prepare_prompt` 明确禁止在收到 `(eval): parse error` 等容器 Shell 报错后执行 `uname`/`pwd`/`which`/`ls` 环境探测。
+- 管理台 `SystemReleaseHistory` 在系列内按每 5 个补丁版本一段（`v0.1.1 – v0.1.5` 等）生成二级可折叠分段，折叠时提示包含当前安装版本的分段。
+
 ## 2apis v0.1.34 Miora 免审工具同轮自愈增强与休眠容器自动唤醒
 
 - Miora `default` 模式下云端仍可能免审执行原生 `Bash` / `Write`：`_ToolHandoff` 与 `_is_sandbox_tool_error` 新增三类无数据泄漏的同轮容错（① `is_error=True`、`exitCode!=0` 且 `stdout_bytes=0` 的空输出命令报错；② `in_progress` 阶段经 `rawInput.command` 核验为无变量/管道/重定向的纯字面量 `echo`/`true`/`:` 短占位；③ 写入 `/workspace/<盘符>:/` Windows 假路径的固定回执），全部归入已失败原生尝试并在回合末强制经 `validate_recovery` 校验合法客户端函数提案；`prepare_prompt` 同时明确禁止在 `caller__*` 报不存在后剥离前缀调用原生工具。

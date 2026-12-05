@@ -8,6 +8,16 @@ export type ReleaseNote = {
 // Add one entry for every 2apis release. Grouping and ordering are derived from the version.
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: "0.1.35", title: "Miora 空流自动换号、静默工具防挂起与版本历史分段",
+    categories: ["Miora", "工具调用", "系统更新"],
+    changes: [
+      "识别 Miora 上游零 token 空流故障（Empty stream）并转为可重试 502 在同一请求内无感换号，保留模型与工具正常可用。",
+      "兼容已产出合法工具 JSON 后紧跟的 489 限流提示不破坏响应；对云端不存在的 caller__* 工具免挂起 pending，消除静默丢弃导致的 pending_at_terminal 误拦。",
+      "提示词明确禁止在 Linux zsh 解析报错后执行 uname / pwd / which / ls 探测云端容器环境。",
+      "「版本历史」面板在系列内按每 5 个版本自动聚合二级折叠分段，并标注包含当前运行版本的分段。",
+    ],
+  },
+  {
     version: "0.1.34", title: "Miora 免审工具同轮自愈增强与休眠容器自动唤醒",
     categories: ["Miora", "工具调用", "运行时"],
     changes: [
@@ -264,6 +274,31 @@ export const RELEASE_NOTES: readonly ReleaseNote[] = [
   },
 ];
 
+export type ReleaseSubgroup = {
+  key: string;
+  label: string;
+  releases: ReleaseNote[];
+};
+
+const SUBGROUP_SPAN = 5;
+
+function buildSubgroups(series: string, releases: readonly ReleaseNote[]): ReleaseSubgroup[] {
+  const buckets = new Map<number, ReleaseNote[]>();
+  for (const note of releases) {
+    const patch = Number.parseInt(note.version.split(".")[2] ?? "0", 10);
+    const bucket = Math.floor((Math.max(Number.isFinite(patch) ? patch : 0, 1) - 1) / SUBGROUP_SPAN);
+    const list = buckets.get(bucket);
+    if (list) list.push(note);
+    else buckets.set(bucket, [note]);
+  }
+  return [...buckets.entries()].map(([bucket, items]) => {
+    const oldest = items[items.length - 1].version;
+    const newest = items[0].version;
+    const label = oldest === newest ? `v${newest}` : `v${oldest} – v${newest}`;
+    return { key: `${series}:${bucket}`, label, releases: items };
+  });
+}
+
 export function groupReleaseNotes(notes: readonly ReleaseNote[]) {
   const ordered = [...notes].sort((a, b) => b.version.localeCompare(a.version, "en", { numeric: true }));
   const groups = new Map<string, ReleaseNote[]>();
@@ -273,5 +308,9 @@ export function groupReleaseNotes(notes: readonly ReleaseNote[]) {
     if (releases) releases.push(note);
     else groups.set(series, [note]);
   }
-  return [...groups].map(([series, releases]) => ({ series, releases }));
+  return [...groups].map(([series, releases]) => ({
+    series,
+    releases,
+    subgroups: buildSubgroups(series, releases),
+  }));
 }

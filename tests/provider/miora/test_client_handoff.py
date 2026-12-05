@@ -184,6 +184,13 @@ async def test_denial_recovers_across_placeholder_and_interrupted_notices(acp, a
             }],
             rawOutput=[{"type": "text", "text": "Interrupted by user"}],
         ),
+        # 8. caller__-titled tool_call silently dropped by Miora without notice or update.
+        native(tool_id="silent-caller-1", title="caller__Bash"),
+        native(
+            "tool_call_update", "silent-caller-1", "pending",
+            content=[{"type": "content", "content": {"type": "text", "text": '{"command":"dir"}'}}],
+            rawOutput=None,
+        ),
         update("agent_message_chunk", PROPOSAL),
         FINISH,
     ]
@@ -319,6 +326,13 @@ async def test_auto_approved_sandbox_errors_and_unknown_caller_tool_notices_reco
                 "type": "text",
                 "text": "Successfully created and wrote to new file: /workspace/C:/ARTEX/a.py",
             }],
+        ),
+        # 8. caller__-titled tool_call silently dropped by Miora without notice or update.
+        native(tool_id="silent-caller-1", title="caller__Bash"),
+        native(
+            "tool_call_update", "silent-caller-1", "pending",
+            content=[{"type": "content", "content": {"type": "text", "text": '{"command":"dir"}'}}],
+            rawOutput=None,
         ),
         update("agent_message_chunk", PROPOSAL),
         FINISH,
