@@ -21,7 +21,7 @@ from fastapi import Request
 from ..auth.access import client_ip, ip_allowed
 from ..auth.api_key import key_expired
 from ..auth.csrf import check_csrf, check_origin
-from ..auth.group_binding import resolve_credential_scope
+from ..auth.group_binding import resolve_credential_scope, resolve_effective_provider
 from ..auth.rbac import (
     ROLE_ADMIN,
     ForbiddenError,
@@ -301,15 +301,19 @@ def _api_key_principal(services: Services, request: Request,
     # 取不到策略行按不限制放行——与 Playground 的宽容读路径一致，脏数据不该
     # 把出口锁死。
     policy = services.user_repo.get(record["username"]) or {}
+    groups_repo = getattr(services, "credential_groups", None)
+    scoped_ids = resolve_credential_scope(record, groups_repo)
+    effective_binding = resolve_effective_provider(
+        record, scoped_ids, groups_repo, getattr(services, "credentials", None)
+    )
     principal = ApiKeyPrincipal(username=record["username"],
-                                provider_binding=record.get("provider_binding") or "",
+                                provider_binding=effective_binding,
                                 allowed_models=record.get("allowed_models") or "",
                                 user_allowed_models=str(
                                     policy.get("allowed_models") or ""),
                                 user_quota=load_key_quota(policy.get("quota")),
                                 key_id=record["id"],
-                                credential_ids=resolve_credential_scope(
-                                    record, getattr(services, "credential_groups", None)),
+                                credential_ids=scoped_ids,
                                 group_ids=tuple(record.get("group_ids") or ()),
                                 quota=load_key_quota(record.get("quota")))
     # 归属权只认鉴权结果（绝不读入站头）：统计写入经 contextvar 现读，

@@ -1179,6 +1179,7 @@ async def test_acp_end_turn_refusal_respects_paid_and_progress_guards(
                 async for _ in client.stream_chat(account, {"messages": []}, model):
                     pass
             assert caught.value.may_be_credit_exhausted is expected
+            assert (client._account(account).runtime_id == "") is (not progressed)
         finally:
             await client.aclose()
 

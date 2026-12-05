@@ -710,4 +710,34 @@ def test_gemini_flash_envelope_tail_repairs_still_enforce_schema(malformed_envel
     assert json.loads(events[0].tool_calls[0]["function"]["arguments"]) == {"path": "a.py"}
 
 
+def test_sibling_call_metadata_and_declared_property_merge():
+    # Sibling timeoutMs metadata alongside arguments (observed 03:29:48 on deepseek-v4.1-flash)
+    raw_meta = (
+        '{"content":null,"tool_calls":[{"name":"caller__read_file",'
+        '"arguments":{"path":"a.py"},"timeoutMs":120000}]}'
+    )
+    ev_meta = parse_response(raw_meta, payload(tool_choice="required"))
+    assert json.loads(ev_meta[0].tool_calls[0]["function"]["arguments"]) == {"path": "a.py"}
+
+    # Sibling declared schema property alongside arguments merges cleanly
+    raw_prop = '{"content":null,"tool_calls":[{"name":"read_file","arguments":{},"path":"m.py"}]}'
+    ev_prop = parse_response(raw_prop, payload(tool_choice="required"))
+    assert json.loads(ev_prop[0].tool_calls[0]["function"]["arguments"]) == {"path": "m.py"}
+
+    # Inlined call with sibling timeoutMs metadata strips metadata before schema check
+    raw_inlined = '{"content":null,"tool_calls":[{"name":"read_file","path":"i.py","timeout":30}]}'
+    ev_inlined = parse_response(raw_inlined, payload(tool_choice="required"))
+    assert json.loads(ev_inlined[0].tool_calls[0]["function"]["arguments"]) == {"path": "i.py"}
+
+    # Non-dict arguments or undeclared tool name with sibling extras still rejected
+    for bad in (
+        '{"content":null,"tool_calls":[{"name":"read_file","arguments":[1],"timeoutMs":10}]}',
+        '{"content":null,"tool_calls":[{"name":"unknown","arguments":{},"timeoutMs":10}]}',
+        '{"content":null,"tool_calls":[{"name":"read_file","arguments":{"path":"a"},"bogus":1}]}',
+    ):
+        with pytest.raises(UpstreamProtocolViolation):
+            parse_response(bad, payload(tool_choice="required"))
+
+
+
 

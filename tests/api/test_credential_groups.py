@@ -217,3 +217,33 @@ def test_corrupt_or_mutually_exclusive_database_group_policy_cannot_authenticate
         conn.execute("UPDATE api_keys SET group_ids=?,credential_ids=? WHERE id=?",
             ('["group"]', '["account"]', key["id"]))
     assert client.get("/v1/models", headers=headers(key)).status_code == 401
+
+
+def test_auto_provider_group_key_locks_to_group_and_never_uses_ungrouped_raccoon(miora_app):
+    app, client, network = miora_app
+    app.state.services.registry["miora"].pacer = None
+    one = add_accounts(app, count=1)[0]
+    # Add an enabled ungrouped Raccoon account in the global pool offering the same model name.
+    app.state.credentials.add(provider="raccoon", credential_data={"token": "ungrouped-raccoon"})
+    app.state.services.model_aliases.setdefault("raccoon", {})["glm-5.3"] = "glm-5.3"
+    group = create_group(client, [one], name="A-Miora")
+    # Create key with provider_binding="" (自动) + group_ids=[A-Miora]
+    key = group_key(client, [group["id"]], provider_binding="")
+
+    # 1. Generic model name routes strictly to A-Miora's account, never Raccoon.
+    res = client.post(
+        "/v1/responses",
+        headers=headers(key),
+        json={"model": "glm-5.3", "input": "hello"},
+    )
+    assert res.status_code == 200, res.text
+    assert [c[0] for c in network.calls] == ["account-0"]
+
+    # 2. Explicit @raccoon suffix is rejected as 400 because the group locks provider to miora.
+    bad = client.post(
+        "/v1/responses",
+        headers=headers(key),
+        json={"model": "glm-5.3@raccoon", "input": "hello"},
+    )
+    assert bad.status_code == 400
+

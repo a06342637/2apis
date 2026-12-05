@@ -8,6 +8,15 @@ export type ReleaseNote = {
 // Add one entry for every 2apis release. Grouping and ordering are derived from the version.
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: "0.1.37", title: "Miora 工具收口、无进展拒单换号与分组作用域锁定",
+    categories: ["Miora", "工具调用", "调度", "密钥"],
+    changes: [
+      "兼容工具调用 JSON 中与 arguments 同级的超时元数据或已声明参数字段，吸收原生 grep 裸路径不存在报错（tool_error_code=7101）、无前缀客户端工具静默丢弃及混合批次拒绝未归零，消除工具阻断。",
+      "Miora 有余额账号遇到零进展 refusal 或 RPC 异常时清空卡死容器缓存、施加 SOFT 短冷却并在同一次请求内无感切换组内健康账号、迁移会话粘性。",
+      "API 密钥遵循「分组优先」：绑定分组且渠道设为「自动」时严格锁定在所选分组账号内，不再外溢至未分组渠道，并根据分组自动归属单渠道预检策略。",
+    ],
+  },
+  {
     version: "0.1.36", title: "Miora 长上下文工具 JSON 尾部容错修复",
     categories: ["Miora", "工具调用"],
     changes: [

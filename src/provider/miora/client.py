@@ -172,8 +172,13 @@ def _is_noop_echo_notice(text: str, *, verified_cmd: bool = False) -> bool:
     )
 
 
+_PATH_ERROR_MARKERS = ("enoent", "no such file or directory", "does not exist", "not accessible")
+
+
 def _is_tool_use_error_text(text: str) -> bool:
-    return text.startswith("<tool_use_error>") and text.endswith("</tool_use_error>")
+    return (text.startswith("<tool_use_error>") and text.endswith("</tool_use_error>")) or (
+        text.startswith("error:") and any(marker in text for marker in _PATH_ERROR_MARKERS)
+    )
 
 
 def _is_sandbox_tool_error(
@@ -193,8 +198,9 @@ def _is_sandbox_tool_error(
         and (
             (
                 isinstance(raw, dict)
-                and raw.get("is_error") is True
+                and bool(raw)
                 and set(raw) <= {"is_error", "tool_error_code"}
+                and raw.get("is_error") is not False
             )
             or (raw_texts is not None and all(_is_tool_use_error_text(t) for t in raw_texts))
         )
@@ -287,8 +293,8 @@ class _ToolHandoff:
             return False
         reconciled = False
         for tool_id, state in list(self.attempts.items()):
-            if state == "pending":
-                self.attempts[tool_id] = "failed"
+            if state in ("pending", "denied"):
+                self.attempts[tool_id] = "reconciled"
                 self.pending -= 1
                 reconciled = True
         if not reconciled:
@@ -312,7 +318,7 @@ class _ToolHandoff:
             and not is_repeat_pending_start
             and update.get("status") in ("pending", "in_progress")
             and (
-                self.attempts.get(tool_id) in ("pending", "denied")
+                self.attempts.get(tool_id) in ("pending", "denied", "reconciled")
                 or tool_id in self.caller_prefixed
             )
             and update.get("rawOutput") is None
@@ -327,12 +333,12 @@ class _ToolHandoff:
         content_texts = _native_notice_texts(update.get("content"))
         confirmed_denial = (
             not is_new
-            and self.attempts.get(tool_id) == "denied"
+            and self.attempts.get(tool_id) in ("denied", "reconciled")
             and update.get("status") == "failed"
         )
         sandbox_error = (
             not is_new
-            and self.attempts.get(tool_id) in ("pending", "denied")
+            and self.attempts.get(tool_id) in ("pending", "denied", "reconciled")
             and _is_sandbox_tool_error(
                 update,
                 content_texts,
@@ -357,9 +363,12 @@ class _ToolHandoff:
                 raise self.blocked("native_start_not_pending")
             if not is_new or len(self.attempts) >= MAX_NATIVE_TOOL_ATTEMPTS:
                 raise self.blocked("invalid_native_start")
-            if _text(update.get("title")).startswith("caller__"):
-                # caller__* never exists in Miora's cloud toolset; Miora may silently
-                # drop it without a tool_call_update or notice chunk before next sub-step.
+            title = _text(update.get("title"))
+            if title.startswith("caller__") or (
+                update.get("kind") == "other" and title in self.declared_names
+            ):
+                # caller__* and non-native declared tools never exist in Miora's cloud toolset;
+                # Miora may silently drop them without a tool_call_update or notice chunk.
                 self.attempts[tool_id] = "failed"
                 self.caller_prefixed.add(tool_id)
                 return
@@ -368,8 +377,10 @@ class _ToolHandoff:
             return
         if not (confirmed_denial or sandbox_error):
             raise self.blocked("unconfirmed_native_failure")
+        was_active = self.attempts.get(tool_id) in ("pending", "denied")
         self.attempts[tool_id] = "failed"
-        self.pending -= 1
+        if was_active:
+            self.pending -= 1
 
     def validate_recovery(self, events: list[Event]) -> None:
         # Do not treat cloud output/prose as a substitute for a fresh caller proposal.
@@ -959,6 +970,8 @@ class MioraClient(LazyClients):
                                     has_reply = True
                                 yield event
             except UpstreamIncompleteResponse as error:
+                if not progressed:
+                    account.runtime_id = ""
                 if not paid or progressed:
                     error.may_be_credit_exhausted = False
                 raise

@@ -15,6 +15,7 @@ from src.engine.executor import (
     ExecutorDeps,
     NoHealthyCredential,
     _CreditExhaustedTurn,
+    _ZeroProgressTurnFailure,
 )
 from src.engine.inflight import InflightGuard
 from src.engine.scheduler import ErrorOutcome, Scheduler
@@ -130,6 +131,12 @@ def test_credit_exhausted_turn_wrapper_properties():
     assert miora_err.summary == "Miora account credits exhausted"
     assert other_err.summary == "custom account credits exhausted"
 
+    soft_miora = _ZeroProgressTurnFailure("miora")
+    soft_other = _ZeroProgressTurnFailure("custom")
+    assert soft_miora.kind() is ErrKind.SOFT
+    assert soft_miora.summary == "Miora turn refused before any output"
+    assert soft_other.summary == "custom turn refused before any output"
+
 
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("omit_usage", [False, True])
@@ -223,19 +230,45 @@ async def test_miora_known_exhausted_short_circuits_reprobe_and_all_exhausted_re
 
 
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("case", ["funded_refusal", "partial_output", "non_candidate"])
+async def test_miora_funded_zero_progress_refusal_soft_cools_and_rotates_to_healthy_account(
+    isolated_repo, stream,
+):
+    executor, credentials, db, provider, ids, uids, tables = _setup_engine(isolated_repo)
+    req = _chat_request("funded-refusal")
+    executor._deps.affinity.remember(req.raw, "alice", ids[0])
+    provider.balances[uids[0]] = 180.0
+    provider.failures[uids[0]] = UpstreamIncompleteResponse(
+        "Miora ACP 对话未成功结束", may_be_credit_exhausted=True,
+    )
+
+    scope = {"username": "alice", "credential_ids": tuple(ids), "credential_models": tables}
+    result = await _execute(executor, stream, req, **scope)
+    if stream:
+        assert f"reply from {uids[1]}".encode() in result
+    else:
+        assert result["choices"][0]["message"]["content"] == f"reply from {uids[1]}"
+
+    # 有余额但容器零进展拒单：保持启用、施加 SOFT 短冷却并立即换到健康账号 1，迁移会话粘性。
+    assert provider.probes == [uids[0]]
+    assert provider.calls == [uids[0], uids[1]]
+    row0 = {row["id"]: row for row in credentials.list_all()}[ids[0]]
+    assert row0["enabled"] == 1
+    assert row0["cooling_kind"] == "soft"
+    assert row0["cooling_until"] is not None
+    recorded = db.connect().execute("SELECT ok, credential_id FROM usage_events").fetchall()
+    assert len(recorded) == 1
+    assert recorded[0]["ok"] == 1 and recorded[0]["credential_id"] == ids[1]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("case", ["partial_output", "non_candidate"])
 async def test_miora_non_credit_or_progressed_turn_failure_never_replays(
     isolated_repo, stream, case,
 ):
     executor, credentials, db, provider, ids, uids, tables = _setup_engine(isolated_repo)
     req = _chat_request(f"no-replay-{case}")
     executor._deps.affinity.remember(req.raw, "alice", ids[0])
-    if case == "funded_refusal":
-        provider.balances[uids[0]] = 180.0
-        provider.failures[uids[0]] = UpstreamIncompleteResponse(
-            "Miora ACP 对话未成功结束", may_be_credit_exhausted=True,
-        )
-    elif case == "partial_output":
+    if case == "partial_output":
         provider.balances[uids[0]] = 0.0
         provider.emit_partial.add(uids[0])
         provider.failures[uids[0]] = UpstreamIncompleteResponse(
@@ -258,9 +291,9 @@ async def test_miora_non_credit_or_progressed_turn_failure_never_replays(
         with pytest.raises((UpstreamIncompleteResponse, MioraEmptyResponse)):
             await _execute(executor, False, req, **scope)
 
-    # 绝不重放到账号 1；有余额的真实拒答也不得误停或冷却账号 0。
+    # 已出正文或非零进展拒单绝不重放到账号 1，也不得误停或冷却账号 0。
     assert provider.calls == [uids[0]]
-    assert provider.probes == ([uids[0]] if case == "funded_refusal" else [])
+    assert provider.probes == []
     row0 = {row["id"]: row for row in credentials.list_all()}[ids[0]]
     assert row0["enabled"] == 1
     assert row0["cooling_until"] is None

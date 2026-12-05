@@ -83,4 +83,55 @@ describe("API Key 分组布局", () => {
     expect(screen.getByTestId("key-ips-layout-key")).toHaveTextContent("不限制");
     expect(screen.getByTestId("key-models-layout-key")).toHaveTextContent("不限制");
   });
+
+  it("渠道绑定为自动但绑定了分组时，直接展示分组所属渠道或按分组限定", () => {
+    const { unmount } = render(
+      <table>
+        <tbody>
+          <KeyRow
+            item={{ ...item, provider_binding: "", group_ids: ["production"] }}
+            accountGroups={[group]}
+            window="7d"
+            confirming={false}
+            onRemove={vi.fn()}
+            onCancelDelete={vi.fn()}
+            onEdit={vi.fn()}
+            onEditQuota={vi.fn()}
+            onImport={vi.fn()}
+            onConfirmDelete={vi.fn()}
+          />
+        </tbody>
+      </table>,
+    );
+    expect(screen.getByTestId("key-binding-layout-key")).toHaveTextContent("Miora");
+    unmount();
+
+    const otherGroup: CredentialGroup = {
+      id: "ca-group",
+      name: "C-CodeArts",
+      provider: "codearts",
+      created_at: 1,
+      updated_at: 1,
+      member_count: 4,
+    };
+    render(
+      <table>
+        <tbody>
+          <KeyRow
+            item={{ ...item, provider_binding: "", group_ids: ["production", "ca-group"] }}
+            accountGroups={[group, otherGroup]}
+            window="7d"
+            confirming={false}
+            onRemove={vi.fn()}
+            onCancelDelete={vi.fn()}
+            onEdit={vi.fn()}
+            onEditQuota={vi.fn()}
+            onImport={vi.fn()}
+            onConfirmDelete={vi.fn()}
+          />
+        </tbody>
+      </table>,
+    );
+    expect(screen.getByTestId("key-binding-layout-key")).toHaveTextContent("按分组限定");
+  });
 });

@@ -151,7 +151,11 @@ async def dispatch_chat(
                           validate_only=True)
     account_ids = principal.credential_ids or miora_ids
     if account_ids:
-        if miora_ids:
+        has_miora = bool(miora_ids) or any(
+            row.provider == "miora" and row.credential_id in account_ids
+            for row in services.credentials.candidates()
+        )
+        if has_miora:
             try:
                 async with asyncio.timeout(MIORA_CATALOG_PREFLIGHT_SECONDS):
                     tables = await account_model_tables(services, account_ids, binding)

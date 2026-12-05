@@ -21,8 +21,10 @@ PROPOSAL = json.dumps({"content": None, "tool_calls": [
 FINISH = {"result": {"stopReason": "end_turn"}}
 
 
-def native(kind="tool_call", tool_id="native-fixture", status="pending", **fields):
+def native(kind="tool_call", tool_id="native-fixture", status="pending", tool_kind=None, **fields):
     frame = update(kind)
+    if tool_kind is not None:
+        fields["kind"] = tool_kind
     frame["params"]["update"].update(toolCallId=tool_id, status=status, **fields)
     return frame
 
@@ -327,11 +329,40 @@ async def test_auto_approved_sandbox_errors_and_unknown_caller_tool_notices_reco
                 "text": "Successfully created and wrote to new file: /workspace/C:/ARTEX/a.py",
             }],
         ),
-        # 8. caller__-titled tool_call silently dropped by Miora without notice or update.
+        # 8. caller__-titled and kind=other declared tool_call silently dropped without update.
         native(tool_id="silent-caller-1", title="caller__Bash"),
         native(
             "tool_call_update", "silent-caller-1", "pending",
             content=[{"type": "content", "content": {"type": "text", "text": '{"command":"dir"}'}}],
+            rawOutput=None,
+        ),
+        native(tool_id="silent-other-declared", title="read", tool_kind="other"),
+        # 9. Native grep bare Error: ... ENOENT with rawOutput={"tool_error_code": "7101"}.
+        native(tool_id="grep-enoent", title="grep pat C:\\aws", tool_kind="search"),
+        native(
+            "tool_call_update", "grep-enoent", "failed",
+            content=[{
+                "type": "content",
+                "content": {
+                    "type": "text",
+                    "text": (
+                        "Error: Search path is not accessible: /workspace/C:/aws. "
+                        "ENOENT: no such file or directory, stat '/workspace/C:/aws'"
+                    ),
+                },
+            }],
+            rawOutput={"tool_error_code": "7101"},
+        ),
+        # 10. Denied native tool in mixed batch reconciled by unknown-tool notice + late failed ack.
+        native(tool_id="mixed-denied", title="Read C:\\aws\\a.py", tool_kind="read"),
+        AcpPermissionDenied("mixed-denied"),
+        update(
+            "agent_message_chunk",
+            'Tool "caller__read" does not exist in the current tool set.',
+        ),
+        native(
+            "tool_call_update", "mixed-denied", "failed",
+            content=[{"type": "content", "content": {"type": "text", "text": "Permission denied"}}],
             rawOutput=None,
         ),
         update("agent_message_chunk", PROPOSAL),
@@ -343,10 +374,26 @@ async def test_auto_approved_sandbox_errors_and_unknown_caller_tool_notices_reco
 
 
 def test_sandbox_notice_classifiers_reject_non_workspace_or_malformed_lists():
-    from src.provider.miora.client import _is_empty_search_notice, _ToolHandoff
+    from src.provider.miora.client import (
+        _is_empty_search_notice,
+        _is_sandbox_tool_error,
+        _is_tool_use_error_text,
+        _ToolHandoff,
+    )
 
     assert _is_empty_search_notice("[not-valid-json]") is False
     assert _is_empty_search_notice('["/etc/passwd"]') is False
+    assert _is_tool_use_error_text("error: secret file contents") is False
+    assert _is_sandbox_tool_error(
+        {"status": "failed", "rawOutput": {"is_error": False, "tool_error_code": "7101"}},
+        ["<tool_use_error>File does not exist.</tool_use_error>"],
+        None,
+    ) is False
+    assert _is_sandbox_tool_error(
+        {"status": "failed", "rawOutput": {}},
+        ["<tool_use_error>File does not exist.</tool_use_error>"],
+        None,
+    ) is False
     handoff = _ToolHandoff(True, frozenset({"read"}))
     assert not handoff.consume_unknown_caller_notice(
         'Tool "Bash" does not exist in the current tool set.'

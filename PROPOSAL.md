@@ -1,5 +1,12 @@
 # Coding2API 设计文档
 
+## 2apis v0.1.37 Miora 工具收口、无进展拒单换号与分组作用域锁定
+
+- `miora.tools._client_call_fields` 允许工具提案对象在 `name` + `arguments`（及扁平内联形式）旁携带 `timeoutMs` / `timeout_ms` / `timeout` / `call_id` 元数据键并自动忽略，若额外同级键全部属于该函数已声明 `properties` 则合并进解码后的参数对象，其余未知键仍拒绝为 `invalid_call_shape`。
+- `miora.client` 扩展四项原生工具隔离恢复：① `_is_tool_use_error_text` 与 `_is_sandbox_tool_error` 覆盖无 `<tool_use_error>` 包裹的 `Error: ... ENOENT / not accessible / does not exist` 裸路径错误及仅带 `tool_error_code` 的 `failed` 回执；② `_ToolHandoff.observe` 将 `kind=="other"` 且 `title` 命中 `declared_names` 的非原生工具与 `caller__*` 一致免挂起；③ `consume_unknown_caller_notice` 同步将同子步处于 `pending` 或 `denied` 的未决尝试置为 `reconciled` 并归零 `pending`（迟到 `failed` 回执不再重复递减）；④ 零进展 `UpstreamIncompleteResponse` 自动清空缓存 `account.runtime_id`。
+- `executor._credit_turn_failure` 在未出帧零进展拒单复探确认仍有正余额时返回 `_ZeroProgressTurnFailure`（`ErrKind.SOFT`），对该卡死账号施加短冷却（保持 `enabled=1`）并在同一请求内轮换同组健康账号、迁移会话粘性。
+- `auth.group_binding.resolve_effective_provider` 在密钥 `provider_binding==""`（自动）且限定分组/账号范围时，若有效候选全部属于同一渠道则自动收敛生效渠道，确保分组密钥严格隔离在组内且自动获得单渠道专属目录预检与超时策略；前端 `KeyRow` 同步展示分组推导渠道或「按分组限定」。
+
 ## 2apis v0.1.36 Miora 长上下文工具 JSON 尾部容错修复
 
 - `miora.tools._load_json` 扩展工具信封尾部有界修复（`_envelope_tail_candidates`）：在严格 `json.loads` 失败且处于信封解析模式时，兼容 `]` 前多写 1~2 个右花括号（`}}}]}` / `}}}}]}`）、`]` 后多余或缺失外层 `}`（`}}]}}` / `}}]`）、以及 `]` 与 `}` 之间或信封末尾附带的短幻觉词/停止标记（如 `}}] switch}`、`}}]}` 后跟 `</s>`）；仅当修复结果严格为 `{"content", "tool_calls"}` 二键字典且 `tool_calls` 为列表时采纳，后续函数白名单与 JSON Schema 强校验保持不变。

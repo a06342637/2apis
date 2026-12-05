@@ -547,25 +547,45 @@ def _normalize_declared_name(name: Any, definitions: dict[str, dict]) -> Any:
     return name
 
 
+_IGNORED_CALL_META_KEYS = frozenset({"timeoutMs", "timeout_ms", "timeout", "call_id"})
+
+
 def _client_call_fields(call: Any, definitions: dict[str, dict]) -> tuple[Any, Any]:
     """Decode a text-bridge proposal, never a native ACP tool notification."""
     if not isinstance(call, dict):
         raise _response_error("invalid_call_shape")
     if "name" in call and "arguments" in call:
-        if call.keys() - {"name", "arguments", "id", "index", "type"} or (
-            "type" in call and call["type"] != "function"
-        ):
+        if "type" in call and call["type"] != "function":
             raise _response_error("invalid_call_shape")
-        return _normalize_declared_name(call["name"], definitions), _decode_arguments(
-            call["arguments"]
-        )
+        name = _normalize_declared_name(call["name"], definitions)
+        decoded = _decode_arguments(call["arguments"])
+        extras = {
+            k: v for k, v in call.items() if k not in {"name", "arguments", "id", "index", "type"}
+        }
+        if extras:
+            if (
+                not isinstance(decoded, dict)
+                or not isinstance(name, str)
+                or name not in definitions
+            ):
+                raise _response_error("invalid_call_shape")
+            props = definitions[name].get("parameters", {}).get("properties")
+            if isinstance(props, dict) and set(extras) <= set(props):
+                decoded = {**extras, **decoded}
+            elif not (set(extras) <= _IGNORED_CALL_META_KEYS):
+                raise _response_error("invalid_call_shape")
+        return name, decoded
     if "name" in call and "function" not in call:
         name = _normalize_declared_name(call["name"], definitions)
         if not isinstance(name, str) or name not in definitions or (
             "type" in call and call["type"] != "function"
         ):
             raise _response_error("invalid_call_shape")
-        inlined = {k: v for k, v in call.items() if k not in {"name", "id", "index", "type"}}
+        inlined = {
+            k: v
+            for k, v in call.items()
+            if k not in ({"name", "id", "index", "type"} | _IGNORED_CALL_META_KEYS)
+        }
         props = definitions[name].get("parameters", {}).get("properties")
         if not inlined or not isinstance(props, dict) or not (set(inlined) <= set(props)):
             raise _response_error("invalid_call_shape")

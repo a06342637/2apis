@@ -19,6 +19,20 @@ import { RevealKey } from "./RevealKey";
  * 这里只把「点了哪一行」传回去，不复制一份状态。
  * 验证后查看的密码/明文由 RevealKey 临时持有，不进入页面的查询缓存。
  */
+function effectiveKeyBindingLabel(item: ApiKey, accountGroups?: CredentialGroup[]): string {
+  if (item.provider_binding) return providerBindingLabel(item.provider_binding);
+  if (item.group_ids?.length && accountGroups?.length) {
+    const providers = new Set(
+      item.group_ids
+        .map((id) => accountGroups.find((group) => group.id === id)?.provider)
+        .filter((provider): provider is CredentialGroup["provider"] => Boolean(provider)),
+    );
+    if (providers.size === 1) return providerBindingLabel([...providers][0]);
+    if (providers.size > 1) return "按分组限定";
+  }
+  return providerBindingLabel(item.provider_binding);
+}
+
 export function KeyRow({
   item,
   accountGroups,
@@ -59,7 +73,7 @@ export function KeyRow({
         <div className="min-w-0 space-y-2">
           <span className="inline-flex rounded-md border border-border bg-muted/40 px-2 py-0.5 font-medium"
                 data-testid={`key-binding-${item.id}`}>
-            {providerBindingLabel(item.provider_binding)}
+            {effectiveKeyBindingLabel(item, accountGroups)}
           </span>
           <div className="break-words leading-relaxed text-muted-foreground"
                data-testid={`key-credentials-${item.id}`}>
