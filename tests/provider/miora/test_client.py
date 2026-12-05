@@ -1270,3 +1270,59 @@ async def test_acp_text_rate_limit_notice_raises_retryable_429_before_progress(a
         finally:
             await client.aclose()
 
+
+@pytest.mark.parametrize("stale_mode", ["404", "no_link", "503"])
+async def test_hibernated_runtime_wakes_new_runtime_and_pre_prompt_error_clears_runtime(
+    acp, api, monkeypatch, stale_mode,
+):
+    def handle(request):
+        path = request.url.path
+        if "/cloud-agent/runtimes/stale" in path:
+            if stale_mode == "404":
+                return httpx.Response(404)
+            if stale_mode == "503":
+                return httpx.Response(503)
+            return httpx.Response(200, json={"data": {"id": "stale", "links": {}}})
+        if path.endswith("/cloud-agent/runtimes") and request.method == "POST":
+            return httpx.Response(
+                200, json={"data": {"id": "woken-rt", "links": {"acpLink": LINK}}}
+            )
+        return httpx.Response(200, json={"data": {}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+        client = MioraClient(short_client=http, stream_client=http)
+        cred = MioraCredential("long", project_id="project")
+        acc = client._account(cred)
+        acc.runtime_id = "stale"
+        acc.catalog_session_id = "old-session"
+        if stale_mode == "503":
+            with pytest.raises(MioraHTTPError):
+                await client._runtime(cred, acc)
+        else:
+            res = await client._runtime(cred, acc)
+            assert res == (LINK["url"], LINK["token"])
+            assert acc.runtime_id == "woken-rt"
+            assert acc.catalog_session_id == ""
+
+    # Pre-prompt ACP protocol failure in stream_chat also clears cached runtime_id.
+    _, api_transport = api
+
+    async def fail_set_model(self, method, params):
+        if method == "session/set_model":
+            raise UpstreamProtocolViolation("Miora ACP 控制请求失败")
+        return RAW if method == "session/load" else {}
+
+    monkeypatch.setattr(FakeAcp, "call", fail_set_model)
+    cred2 = MioraCredential("fixture", uid="account")
+    async with httpx.AsyncClient(transport=api_transport) as http2:
+        client2 = MioraClient(short_client=http2, stream_client=http2)
+        try:
+            acc2 = client2._account(cred2)
+            acc2.models, acc2.selections = catalog_models(RAW, TIERS)
+            with pytest.raises(UpstreamProtocolViolation):
+                _ = [e async for e in client2.stream_chat(cred2, {"messages": []}, "hy4flash-free")]
+            assert acc2.runtime_id == ""
+        finally:
+            await client2.aclose()
+
+

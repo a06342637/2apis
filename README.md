@@ -1,10 +1,16 @@
-# 2apis · v0.1.33
+# 2apis · v0.1.34
 
 基于 [RobbsLuo/coding2api](https://github.com/RobbsLuo/coding2api) 二次开发，保留原有渠道，新增 **Miora 多账号模型反代**。原项目作者与 MIT 许可证保留。
 
 ## 未发布
 
 - 添加凭证、完成 OAuth 登录或批量导入后，会自动查询额度。新增账号按顺序逐个查询，关闭导入窗口不影响后台查询。凭证页显示「额度查询中」，查到后自动显示余额；查询失败不按零余额处理，无额度接口的渠道仍显示「无探测」。账号标签可悬浮、聚焦或点击查看全文。
+
+## v0.1.34 Miora 免审工具同轮自愈增强与休眠容器自动唤醒
+
+- 修复 Miora `default` 模式下仍免审执行原生 `Bash` / `Write` 导致的工具链中断：同轮吸收零标准输出的云端 Shell 报错（如 Windows PowerShell 落入 Linux `zsh` 解析报错）、任意经 `rawInput` 核验为纯常量 `echo`/`true`/`:` 的短占位回执，以及落入云端 `/workspace/<盘符>:/` 的假路径写入提示（仍由 `validate_recovery` 强制保证最终必须产出合法客户端 `tool_calls` JSON，绝不放行假成功散文）。
+- 提示词明确收到 `caller__*` 不存在回执时代表误触原生通道，严禁剥离 `caller__` 前缀改调原生 `Write`/`Edit`/`Bash`。
+- 修复 Miora 云端容器休眠或回收后内存仍持有旧 `runtime_id` 导致每 15 秒重复报 `绑定账号目录拉取失败: UpstreamProtocolViolation` 的问题，检测到 `404` 或缺少 `acpLink` 时自动唤醒并重绑新运行时。
 
 ## v0.1.33 Miora 工具深度收口、489 探额暂停、CodeArts 并发优化与明细置顶
 
@@ -430,7 +436,7 @@ docker compose up -d --build
 docker compose exec coding2api python scripts/create_user.py admin --role admin
 ```
 
-拉镜像：`docker compose pull`（或 `docker pull ghcr.io/a06342637/2apis:v0.1.33`，同时支持 Linux AMD64 / ARM64）。tag `v*` 推 main → `.github/workflows/publish.yml` → 发 `<tag>`、`:latest` 和 `:sha-<commit>`。有公网 IP 的 VPS 要 https → 见「[公网部署](#公网部署docker--caddy-自动-https)」。
+拉镜像：`docker compose pull`（或 `docker pull ghcr.io/a06342637/2apis:v0.1.34`，同时支持 Linux AMD64 / ARM64）。tag `v*` 推 main → `.github/workflows/publish.yml` → 发 `<tag>`、`:latest` 和 `:sha-<commit>`。有公网 IP 的 VPS 要 https → 见「[公网部署](#公网部署docker--caddy-自动-https)」。
 
 ## 用户与角色
 

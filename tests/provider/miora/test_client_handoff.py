@@ -275,6 +275,51 @@ async def test_auto_approved_sandbox_errors_and_unknown_caller_tool_notices_reco
         ),
         # 6. Unprefixed declared tool agent-cli notice without a prior tool_call frame.
         update("agent_message_chunk", "Tool read not found in agent cli."),
+        # 7. Verified arbitrary echo placeholder command + zsh parse error + /workspace/C:/ write.
+        native(tool_id="echo-custom"),
+        native(
+            "tool_call", "echo-custom", "in_progress",
+            rawInput={"command": "echo customprobe", "description": "placeholder"},
+            rawOutput=None,
+        ),
+        native(
+            "tool_call_update", "echo-custom", "completed",
+            content=[{
+                "type": "content",
+                "content": {
+                    "type": "text",
+                    "text": "Stdout: customprobe\n\nStderr: (empty)\nExit Code: 0\nSignal: (none)",
+                },
+            }],
+            rawOutput={"exitCode": 0, "stderr_bytes": 0, "stdout_bytes": 12},
+        ),
+        native(tool_id="zsh-err"),
+        native(
+            "tool_call_update", "zsh-err", "completed",
+            content=[{
+                "type": "content",
+                "content": {
+                    "type": "text",
+                    "text": "Stdout: (empty)\nStderr: (eval):2: parse error\n\nExit Code: 1",
+                },
+            }],
+            rawOutput={"exitCode": 1, "is_error": True, "stdout_bytes": 0},
+        ),
+        native(tool_id="win-write"),
+        native(
+            "tool_call_update", "win-write", "completed",
+            content=[{
+                "type": "content",
+                "content": {
+                    "type": "text",
+                    "text": "Successfully created and wrote to new file: /workspace/C:/ARTEX/a.py",
+                },
+            }],
+            rawOutput=[{
+                "type": "text",
+                "text": "Successfully created and wrote to new file: /workspace/C:/ARTEX/a.py",
+            }],
+        ),
         update("agent_message_chunk", PROPOSAL),
         FINISH,
     ]

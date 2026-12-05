@@ -22,7 +22,7 @@ describe("SystemReleaseHistory", () => {
   it("包含 v0.1.1 起每次发布，且不重复或留空", () => {
     const versions = RELEASE_NOTES.map(({ version }) => version);
     expect(new Set(versions).size).toBe(versions.length);
-    for (let patch = 1; patch <= 33; patch += 1) expect(versions).toContain(`0.1.${patch}`);
+    for (let patch = 1; patch <= 34; patch += 1) expect(versions).toContain(`0.1.${patch}`);
     expect(RELEASE_NOTES.every(({ title, changes, categories }) =>
       title.trim() && changes.length && categories.length)).toBe(true);
   });
@@ -39,9 +39,9 @@ describe("SystemReleaseHistory", () => {
     expect(series).toHaveAttribute("open");
     expect(versionLabel.closest("details")).not.toHaveAttribute("open");
     const rows = [...series.querySelectorAll("details")];
-    expect(rows[0]).toHaveTextContent("v0.1.33");
-    expect(rows[0]).toHaveTextContent("Miora 工具深度收口、489 探额暂停、CodeArts 并发优化与明细置顶");
-    expect(rows[1]).toHaveTextContent("v0.1.32");
+    expect(rows[0]).toHaveTextContent("v0.1.34");
+    expect(rows[0]).toHaveTextContent("Miora 免审工具同轮自愈增强与休眠容器自动唤醒");
+    expect(rows[1]).toHaveTextContent("v0.1.33");
     expect(rows.at(-1)).toHaveTextContent("v0.1.1");
     await user.click(versionLabel);
     const release = versionLabel.closest("details")!;

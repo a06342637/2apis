@@ -8,6 +8,15 @@ export type ReleaseNote = {
 // Add one entry for every 2apis release. Grouping and ordering are derived from the version.
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: "0.1.34", title: "Miora 免审工具同轮自愈增强与休眠容器自动唤醒",
+    categories: ["Miora", "工具调用", "运行时"],
+    changes: [
+      "吸收 Miora 免审执行的 Linux 语法报错空输出（如 PowerShell 命令落入云端 zsh）、已核验的短 echo 占位及 /workspace/<盘符>:/ 假路径回执，继续等待并强制校验本轮客户端 tool_calls JSON。",
+      "提示词明确收到 caller__* 不存在通知时严禁剥离前缀改调原生同名 Write / Bash 工具。",
+      "修复云端容器休眠或回收后缓存旧 runtime_id 导致每 15 秒持续报绑定目录拉取失败的问题，自动唤醒并重绑新运行时。",
+    ],
+  },
+  {
     version: "0.1.33", title: "Miora 工具深度收口、489 探额暂停、CodeArts 并发优化与明细置顶",
     categories: ["Miora", "CodeArts", "调度", "统计"],
     changes: [

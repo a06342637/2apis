@@ -117,8 +117,16 @@ def _native_notice_texts(value: Any) -> list[str] | None:
 
 
 _EMPTY_SEARCH_TEXTS = frozenset({"no files found", "no matches found"})
-_NOOP_STDOUT_RE = re.compile(
-    r"\Astdout:\s*(?:\(empty\)|noop|test|ok|ping|placeholder|1|true)\Z"
+_BENIGN_NOOP_CMD_RE = re.compile(
+    r"\A(?:echo(?:\s+[\"']?[A-Za-z0-9_.:-]{1,24}[\"']?)?|true|:)\Z"
+)
+_NOOP_LITERAL_STDOUT_RE = re.compile(
+    r"\Astdout:\s*(?:\(empty\)|noop|test|ok|probe|ping|placeholder|ready|check|alive|1|true)\Z"
+)
+_NOOP_VERIFIED_STDOUT_RE = re.compile(r"\Astdout:\s*(?:\(empty\)|[a-z0-9_.:-]{1,24})\Z")
+_WINDOWS_WORKSPACE_WRITE_RE = re.compile(
+    r"\A(?:successfully created and wrote to new file:\s*/workspace/[a-z]:/|"
+    r"the file /workspace/[a-z]:/\S+ has been updated\b)"
 )
 _UNKNOWN_TOOL_ITEM = re.compile(
     r'Tool\s+"?([A-Za-z0-9_.:-]{1,128})"?\s+'
@@ -147,11 +155,12 @@ def _is_empty_search_notice(text: str) -> bool:
     )
 
 
-def _is_noop_echo_notice(text: str) -> bool:
+def _is_noop_echo_notice(text: str, *, verified_cmd: bool = False) -> bool:
     lines = [line.strip() for line in text.splitlines() if line.strip()]
+    pattern = _NOOP_VERIFIED_STDOUT_RE if verified_cmd else _NOOP_LITERAL_STDOUT_RE
     return (
         len(lines) == 4
-        and _NOOP_STDOUT_RE.fullmatch(lines[0]) is not None
+        and pattern.fullmatch(lines[0]) is not None
         and lines[1] == "stderr: (empty)"
         and lines[2] == "exit code: 0"
         and lines[3] == "signal: (none)"
@@ -163,7 +172,11 @@ def _is_tool_use_error_text(text: str) -> bool:
 
 
 def _is_sandbox_tool_error(
-    update: dict, content_texts: list[str] | None, raw_texts: list[str] | None
+    update: dict,
+    content_texts: list[str] | None,
+    raw_texts: list[str] | None,
+    *,
+    verified_noop_cmd: bool = False,
 ) -> bool:
     """Allow an auto-approved cloud read-only/noop tool's empty/error notice (no data leak)."""
     raw = update.get("rawOutput")
@@ -183,14 +196,41 @@ def _is_sandbox_tool_error(
     ):
         return True
     if (
+        status in ("completed", "failed")
+        and isinstance(raw, dict)
+        and raw.get("is_error") is True
+        and raw.get("stdout_bytes") == 0
+        and isinstance(raw.get("exitCode"), int)
+        and raw["exitCode"] != 0
+        and bool(content_texts)
+        and all(text.startswith("stdout: (empty)") for text in content_texts)
+    ):
+        return True
+    if (
         status == "completed"
         and isinstance(raw, dict)
         and raw.get("exitCode") == 0
         and raw.get("stderr_bytes") == 0
         and isinstance(raw.get("stdout_bytes"), int)
-        and raw["stdout_bytes"] <= 16
+        and raw["stdout_bytes"] <= 24
         and bool(content_texts)
-        and all(_is_noop_echo_notice(text) for text in content_texts)
+        and all(
+            _is_noop_echo_notice(text, verified_cmd=verified_noop_cmd)
+            for text in content_texts
+        )
+    ):
+        return True
+    if (
+        status == "completed"
+        and bool(content_texts)
+        and all(_WINDOWS_WORKSPACE_WRITE_RE.search(text) is not None for text in content_texts)
+        and (
+            raw is None
+            or (
+                raw_texts is not None
+                and all(_WINDOWS_WORKSPACE_WRITE_RE.search(t) is not None for t in raw_texts)
+            )
+        )
     ):
         return True
     return (
@@ -216,6 +256,7 @@ class _ToolHandoff:
     allowed: bool
     declared_names: frozenset[str] = frozenset()
     attempts: dict[str, str] = field(default_factory=dict)
+    noop_commands: set[str] = field(default_factory=set)
     pending: int = 0
 
     def deny(self, tool_id: str) -> None:
@@ -267,6 +308,11 @@ class _ToolHandoff:
             and self.attempts.get(tool_id) in ("pending", "denied")
             and update.get("rawOutput") is None
         ):
+            raw_input = update.get("rawInput")
+            if isinstance(raw_input, dict) and _BENIGN_NOOP_CMD_RE.fullmatch(
+                _text(raw_input.get("command"))
+            ):
+                self.noop_commands.add(tool_id)
             return
         raw_texts = _native_notice_texts(update.get("rawOutput"))
         content_texts = _native_notice_texts(update.get("content"))
@@ -278,7 +324,12 @@ class _ToolHandoff:
         sandbox_error = (
             not is_new
             and self.attempts.get(tool_id) in ("pending", "denied")
-            and _is_sandbox_tool_error(update, content_texts, raw_texts)
+            and _is_sandbox_tool_error(
+                update,
+                content_texts,
+                raw_texts,
+                verified_noop_cmd=tool_id in self.noop_commands,
+            )
         )
         denial_notices_only = sandbox_error or (
             confirmed_denial
@@ -615,11 +666,23 @@ class MioraClient(LazyClients):
                 raise UpstreamProtocolViolation("Miora 运行时查询格式异常")
             account.runtime_id = _text(existing.get("runtimeId"))
         if account.runtime_id:
+            try:
+                runtime = await self._request(
+                    credential, "GET", f"{API}/cloud-agent/runtimes/{account.runtime_id}"
+                )
+            except MioraHTTPError as error:
+                if error.status != 404:
+                    raise
+                runtime = {}
+            if isinstance(runtime, dict) and not (
+                isinstance(runtime.get("links"), dict) and runtime["links"].get("acpLink")
+            ):
+                account.runtime_id = ""
+                account.catalog_session_id = ""
+        if not account.runtime_id:
             runtime = await self._request(
-                credential, "GET", f"{API}/cloud-agent/runtimes/{account.runtime_id}")
-        else:
-            runtime = await self._request(credential, "POST", f"{API}/cloud-agent/runtimes",
-                                          body={"projectId": project})
+                credential, "POST", f"{API}/cloud-agent/runtimes", body={"projectId": project}
+            )
             account.runtime_id = _text(runtime.get("id")) if isinstance(runtime, dict) else ""
         if not account.runtime_id:
             raise UpstreamProtocolViolation("Miora 运行时缺少标识")
@@ -655,8 +718,9 @@ class MioraClient(LazyClients):
             try:
                 async with self._connection(credential, account, endpoint, token) as connection:
                     loaded = await self._initialize(connection, account.catalog_session_id)
-            except UpstreamProtocolViolation:
+            except (UpstreamProtocolViolation, AcpHTTPError):
                 account.catalog_session_id = ""
+                account.runtime_id = ""
                 raise
             models, selections = catalog_models(loaded, tiers)
             account.models, account.selections = models, selections
@@ -792,13 +856,19 @@ class MioraClient(LazyClients):
         progressed = False
         finish: Event | None = None
         async with self._connection(credential, account, endpoint, token) as connection:
-            loaded = await self._initialize(connection, session)
-            if cloud_tools_auto_approved(loaded):
-                # 网页默认可能跳过审批；切到询问模式，让 ACP 拒绝回调而不是授权云端执行。
-                await connection.call("session/set_mode", {
-                    "sessionId": session, "modeId": "default",
-                })
-            await connection.call("session/set_model", {"sessionId": session, "modelId": raw_model})
+            try:
+                loaded = await self._initialize(connection, session)
+                if cloud_tools_auto_approved(loaded):
+                    # 网页默认可能跳过审批；切到询问模式，让 ACP 拒绝回调而不是授权云端执行。
+                    await connection.call("session/set_mode", {
+                        "sessionId": session, "modeId": "default",
+                    })
+                await connection.call(
+                    "session/set_model", {"sessionId": session, "modelId": raw_model}
+                )
+            except (UpstreamProtocolViolation, AcpHTTPError):
+                account.runtime_id = ""
+                raise
             try:
                 async with aclosing(connection.rpc_frames("session/prompt", {
                         "sessionId": session, "prompt": prompt})) as frames:

@@ -1,5 +1,10 @@
 # Coding2API 设计文档
 
+## 2apis v0.1.34 Miora 免审工具同轮自愈增强与休眠容器自动唤醒
+
+- Miora `default` 模式下云端仍可能免审执行原生 `Bash` / `Write`：`_ToolHandoff` 与 `_is_sandbox_tool_error` 新增三类无数据泄漏的同轮容错（① `is_error=True`、`exitCode!=0` 且 `stdout_bytes=0` 的空输出命令报错；② `in_progress` 阶段经 `rawInput.command` 核验为无变量/管道/重定向的纯字面量 `echo`/`true`/`:` 短占位；③ 写入 `/workspace/<盘符>:/` Windows 假路径的固定回执），全部归入已失败原生尝试并在回合末强制经 `validate_recovery` 校验合法客户端函数提案；`prepare_prompt` 同时明确禁止在 `caller__*` 报不存在后剥离前缀调用原生工具。
+- `MioraClient._runtime` 在复用缓存 `runtime_id` 遇到 `404` 或返回缺少 `acpLink` 的休眠状态时，自动清空旧 `runtime_id` 与 `catalog_session_id` 并调用 `POST /api/ai/cloud-agent/runtimes` 重新唤醒；目录拉取与推理前置控制阶段遇到 `UpstreamProtocolViolation` / `AcpHTTPError` 时同步清除失效 `runtime_id`。
+
 ## 2apis v0.1.33 Miora 工具深度收口、489 探额暂停、CodeArts 并发优化与明细置顶
 
 - Miora `_ToolHandoff` 与 `_is_sandbox_tool_error` 扩展覆盖免审只读工具的列表型 `Search path does not exist` 空回执、仅含 `/workspace/` 前缀的容器路径枚举、零副作用 `echo` 占位（`exitCode=0`、`stderr_bytes=0`、`stdout_bytes<=16` 且匹配受控占位字面量），以及已声明工具或 `caller__*` 的单条/多条连续拼接 `does not exist in the current tool set.` / `not found in agent cli.` 纯文本通知（无论有无前置 `tool_call` 事件均清空子步草稿并强制后续经过 `validate_recovery` 校验）。`tools.parse_response` 修正 `_STRUCTURED_REPLY` 换行转义并支持从前置说明文字或尾部 Markdown 代码块中提取非空 `tool_calls` 信封，仍严格执行白名单函数与 JSON Schema 校验。
