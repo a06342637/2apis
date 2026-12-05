@@ -1,5 +1,9 @@
 # Coding2API 设计文档
 
+## 2apis v0.1.36 Miora 长上下文工具 JSON 尾部容错修复
+
+- `miora.tools._load_json` 扩展工具信封尾部有界修复（`_envelope_tail_candidates`）：在严格 `json.loads` 失败且处于信封解析模式时，兼容 `]` 前多写 1~2 个右花括号（`}}}]}` / `}}}}]}`）、`]` 后多余或缺失外层 `}`（`}}]}}` / `}}]`）、以及 `]` 与 `}` 之间或信封末尾附带的短幻觉词/停止标记（如 `}}] switch}`、`}}]}` 后跟 `</s>`）；仅当修复结果严格为 `{"content", "tool_calls"}` 二键字典且 `tool_calls` 为列表时采纳，后续函数白名单与 JSON Schema 强校验保持不变。
+
 ## 2apis v0.1.35 Miora 空流自动换号、静默工具防挂起与版本历史分段
 
 - Miora ACP 在尚未产生输出进展时若收到 `Empty stream: upstream ended the turn with finish_reason=error before emitting any model token` 文本通知，按上游瞬态节点故障抛出 `MioraHTTPError(502)`（`SOFT`），由执行器在同一请求内轮换可用账号而不禁用目标模型；工具模式下若缓冲区已有模型输出后才收到尾部 `429/489 rate limit exceeded` 分片，跳过追加以保留已生成的合法 JSON 信封。

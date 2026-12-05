@@ -1,10 +1,14 @@
-# 2apis · v0.1.35
+# 2apis · v0.1.36
 
 基于 [RobbsLuo/coding2api](https://github.com/RobbsLuo/coding2api) 二次开发，保留原有渠道，新增 **Miora 多账号模型反代**。原项目作者与 MIT 许可证保留。
 
 ## 未发布
 
 - 添加凭证、完成 OAuth 登录或批量导入后，会自动查询额度。新增账号按顺序逐个查询，关闭导入窗口不影响后台查询。凭证页显示「额度查询中」，查到后自动显示余额；查询失败不按零余额处理，无额度接口的渠道仍显示「无探测」。账号标签可悬浮、聚焦或点击查看全文。
+
+## v0.1.36 Miora 长上下文工具 JSON 尾部容错修复
+
+- 修复 `gemini-3.8-flash` 等模型在十几万 token 长上下文工具调用收尾时偶发多打 `}`（如 `}}}]}`、`}}]}}`）、漏写最外层 `}`（`}}]`），或在 `]` 与 `}` 之间及闭合后夹带孤立幻觉词（如 `}}] switch}`）引发的 `Miora 客户端工具响应不符合约定的 JSON 格式` 报错；结构修复后仍强制执行客户端函数白名单与参数 JSON Schema 校验。
 
 ## v0.1.35 Miora 空流自动换号、静默工具防挂起与版本历史分段
 
@@ -443,7 +447,7 @@ docker compose up -d --build
 docker compose exec coding2api python scripts/create_user.py admin --role admin
 ```
 
-拉镜像：`docker compose pull`（或 `docker pull ghcr.io/a06342637/2apis:v0.1.35`，同时支持 Linux AMD64 / ARM64）。tag `v*` 推 main → `.github/workflows/publish.yml` → 发 `<tag>`、`:latest` 和 `:sha-<commit>`。有公网 IP 的 VPS 要 https → 见「[公网部署](#公网部署docker--caddy-自动-https)」。
+拉镜像：`docker compose pull`（或 `docker pull ghcr.io/a06342637/2apis:v0.1.36`，同时支持 Linux AMD64 / ARM64）。tag `v*` 推 main → `.github/workflows/publish.yml` → 发 `<tag>`、`:latest` 和 `:sha-<commit>`。有公网 IP 的 VPS 要 https → 见「[公网部署](#公网部署docker--caddy-自动-https)」。
 
 ## 用户与角色
 

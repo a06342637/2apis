@@ -683,3 +683,31 @@ def test_trailing_envelope_recovery_and_declared_tool_names():
     assert parse_response(empty_trailing, payload())[0].content == empty_trailing
 
 
+@pytest.mark.parametrize(
+    "malformed_envelope",
+    [
+        # 1. Extra '}' before ']}' (observed on gemini-3.8-flash 23:33:14 & 01:16:38)
+        '{"content":null,"tool_calls":[{"name":"caller__read_file","arguments":{"path":"a.py"}}}]}',
+        # 2. Two extra '}}' before ']}'
+        '{"content":null,"tool_calls":[{"name":"caller__read_file","arguments":{"path":"a.py"}}}}]}',
+        # 3. Stray word between ']' and '}' (observed on gemini-3.8-flash 23:20:47)
+        (
+            '{"content": null, "tool_calls": '
+            '[{"name": "caller__read_file", "arguments": {"path": "a.py"}}] switch}'
+        ),
+        # 4. Extra '}' after ']}'
+        '{"content":null,"tool_calls":[{"name":"caller__read_file","arguments":{"path":"a.py"}}]}}',
+        # 5. Missing final '}' after '}]'
+        '{"content":null,"tool_calls":[{"name":"caller__read_file","arguments":{"path":"a.py"}}]',
+        # 6. Stray stop token / word after ']}'
+        '{"content":null,"tool_calls":[{"name":"caller__read_file","arguments":{"path":"a.py"}}]}</s>',
+    ],
+)
+def test_gemini_flash_envelope_tail_repairs_still_enforce_schema(malformed_envelope):
+    events = parse_response(malformed_envelope, payload(tool_choice="required"))
+    assert events[0].kind == EventKind.TOOL_CALLS
+    assert events[0].tool_calls[0]["function"]["name"] == "read_file"
+    assert json.loads(events[0].tool_calls[0]["function"]["arguments"]) == {"path": "a.py"}
+
+
+

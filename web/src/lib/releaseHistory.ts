@@ -8,6 +8,14 @@ export type ReleaseNote = {
 // Add one entry for every 2apis release. Grouping and ordering are derived from the version.
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: "0.1.36", title: "Miora 长上下文工具 JSON 尾部容错修复",
+    categories: ["Miora", "工具调用"],
+    changes: [
+      "兼容 gemini-3.8-flash 等模型在长上下文工具调用收尾处多打右花括号（如 }}}]} / ]}}）、漏写末尾 }、或在 ] 与 } 之间及尾部多吐孤立杂词的 JSON 变体。",
+      "修复后仍强制经过已声明客户端函数白名单与参数 JSON Schema 严格校验，不放宽安全边界。",
+    ],
+  },
+  {
     version: "0.1.35", title: "Miora 空流自动换号、静默工具防挂起与版本历史分段",
     categories: ["Miora", "工具调用", "系统更新"],
     changes: [

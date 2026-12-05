@@ -31,6 +31,9 @@ MAX_IMAGE_BYTES = 10 * 1024 * 1024
 _FENCED_JSON = re.compile(r"\A```(?:json)?\s*\n(.*)\n```\s*\Z", re.DOTALL)
 _TRAILING_FENCE = re.compile(r"```(?:json)?\s*\n(\{.*\})\s*\n```\s*\Z", re.DOTALL)
 _ENVELOPE_START = re.compile(r'\{\s*"(?:content|tool_calls)"\s*:')
+_EXTRA_BRACES_BEFORE_BRACKET_RE = re.compile(r"\}(\}\}+\s*\]\s*\})\Z")
+_STRAY_BETWEEN_BRACKET_BRACE_RE = re.compile(r"(\}\s*\])\s*[A-Za-z0-9_<>|/:\s-]{1,32}\}\Z")
+_TRAILING_GARBAGE_AFTER_ENVELOPE_RE = re.compile(r"(\}\s*\]\s*\})\s*[A-Za-z0-9_<>|/:`-]{1,32}\Z")
 _STRUCTURED_REPLY = re.compile(
     r'\A(?:\{|```json\b|[^\n`{}]*\{\s*"tool_calls"\s*:)', re.IGNORECASE
 )
@@ -472,6 +475,30 @@ def _escape_invalid_backslashes(raw: str) -> str:
     return "".join(out)
 
 
+def _envelope_tail_candidates(trimmed: str) -> list[str]:
+    candidates: list[str] = []
+    if trimmed.endswith("}}"):
+        candidates.append(trimmed[:-1] + "]}")
+        if trimmed.endswith("]}}"):
+            candidates.append(trimmed[:-1])
+    elif trimmed.endswith("}]"):
+        candidates.append(trimmed + "}")
+    cur = trimmed
+    for _ in range(2):
+        match = _EXTRA_BRACES_BEFORE_BRACKET_RE.search(cur)
+        if match is None:
+            break
+        cur = cur[: match.start()] + match.group(1)
+        candidates.append(cur)
+    stray = _STRAY_BETWEEN_BRACKET_BRACE_RE.search(trimmed)
+    if stray is not None:
+        candidates.append(trimmed[: stray.start()] + stray.group(1) + "}")
+    after = _TRAILING_GARBAGE_AFTER_ENVELOPE_RE.search(trimmed)
+    if after is not None:
+        candidates.append(trimmed[: after.start()] + after.group(1))
+    return candidates
+
+
 def _load_json(raw: str, *, allow_missing_list_close: bool = False) -> Any:
     try:
         return json.loads(raw, parse_constant=_reject_json_constant,
@@ -484,17 +511,22 @@ def _load_json(raw: str, *, allow_missing_list_close: bool = False) -> Any:
                                   parse_float=_finite_json_float)
             except (ValueError, RecursionError):
                 pass
-        trimmed = repaired.rstrip()
-        if allow_missing_list_close and trimmed.endswith("}}"):
-            try:
-                parsed = json.loads(trimmed[:-1] + "]}",
-                                    parse_constant=_reject_json_constant,
-                                    parse_float=_finite_json_float)
-            except (ValueError, RecursionError):
-                raise error from None
-            if (isinstance(parsed, dict) and set(parsed) == {"content", "tool_calls"}
-                    and isinstance(parsed["tool_calls"], list)):
-                return parsed
+        if allow_missing_list_close:
+            for candidate in _envelope_tail_candidates(repaired.rstrip()):
+                try:
+                    parsed = json.loads(
+                        candidate,
+                        parse_constant=_reject_json_constant,
+                        parse_float=_finite_json_float,
+                    )
+                except (ValueError, RecursionError):
+                    continue
+                if (
+                    isinstance(parsed, dict)
+                    and set(parsed) == {"content", "tool_calls"}
+                    and isinstance(parsed["tool_calls"], list)
+                ):
+                    return parsed
         raise error
 
 
