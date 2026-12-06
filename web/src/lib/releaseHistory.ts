@@ -8,6 +8,14 @@ export type ReleaseNote = {
 // Add one entry for every 2apis release. Grouping and ordering are derived from the version.
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: "0.1.40", title: "Miora 括号前乱码字清洗与问题标题兜底",
+    categories: ["Miora", "工具调用"],
+    changes: [
+      "清理紧贴在字符串值之后、闭合括号 } / ] 或逗号之前的孤立幻觉字符（如 \"*\"形}}]）以及闭合括号层级间的杂词，消除残余 invalid_json 报错。",
+      "支持递归剥离嵌套数组/对象内未声明的 null 字段，并在多问题工具条目漏写必填 question 但提供非空 header 时自动回填，避免长问答表单被误拒。",
+    ],
+  },
+  {
     version: "0.1.39", title: "API Key 原地重置查看最新密钥与 Miora 结构化 JSON 容错",
     categories: ["密钥", "Miora", "工具调用"],
     changes: [

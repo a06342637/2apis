@@ -724,6 +724,16 @@ def test_trailing_envelope_recovery_and_declared_tool_names():
         '{"tool_calls":[{"name":"caller__read_file","arguments":{"path":"a.py",},},],"content":None}</s>',
         # 13. Missing comma between string value and next property key
         '{"content":null,"tool_calls":[{"name":"caller__read_file" "arguments":{"path":"a.py"}}]}',
+        # 14. Stray CJK char right after string value before '}}]' (01:21:10 on gemini-3.8-flash)
+        (
+            '{"content": null, "tool_calls": [{"name": "caller__read_file", '
+            '"arguments": {"path": "a.py"形}}]}'
+        ),
+        # 15. Stray CJK char between '}}' and ']'
+        (
+            '{"content": null, "tool_calls": [{"name": "caller__read_file", '
+            '"arguments": {"path": "a.py"}}形]}'
+        ),
     ],
 )
 def test_gemini_flash_envelope_tail_repairs_still_enforce_schema(malformed_envelope):
@@ -790,6 +800,55 @@ def test_structural_sanitizer_and_truncator_edge_cases():
             '{"content":null,"tool_calls":[{"name":"read_file","arguments":{}}]}',
             payload(),
         )
+
+    # Nested ask_user_question item missing 'question' falls back to non-empty 'header' (01:19:51)
+    ask_payload = {
+        "messages": [{"role": "user", "content": "ask"}],
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "ask_user_question",
+                    "parameters": {
+                        "type": "object",
+                        "required": ["questions"],
+                        "properties": {
+                            "questions": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "required": ["id", "question"],
+                                    "properties": {
+                                        "id": {"type": "string"},
+                                        "header": {"type": "string"},
+                                        "question": {"type": "string"},
+                                    },
+                                },
+                            }
+                        },
+                    },
+                },
+            }
+        ],
+    }
+    ask_raw = json.dumps(
+        {
+            "content": None,
+            "tool_calls": [
+                {
+                    "name": "caller__ask_user_question",
+                    "arguments": {
+                        "questions": [{"id": "deploy_target", "header": "部署运行环境"}]
+                    },
+                }
+            ],
+        },
+        ensure_ascii=False,
+    )
+    ask_ev = parse_response(ask_raw, ask_payload)
+    assert json.loads(ask_ev[0].tool_calls[0]["function"]["arguments"]) == {
+        "questions": [{"id": "deploy_target", "header": "部署运行环境", "question": "部署运行环境"}]
+    }
 
 
 def test_sibling_call_metadata_and_declared_property_merge():

@@ -1,5 +1,10 @@
 # Coding2API 设计文档
 
+## 2apis v0.1.40 Miora 括号前乱码字清洗与问题标题兜底
+
+- `miora.tools._sanitize_outside_strings` 增加闭合括号内侧非 JSON 杂词清洗：在闭合字符串字面量之后（`_STRAY_AFTER_STRING_RE`）及相邻闭合括号之间（`_STRAY_BETWEEN_CLOSERS_RE`）剔除不属于 `[:,}\]]` 的孤立中英文幻觉字符（如 `"*"形}}]`、`}}形]}`）。
+- `miora.tools._repair_schema_arguments` 在首次 `_matches` 未通过时递归清理嵌套字典/列表内未声明的 `None` 字段，并对要求 `question` 字符串但仅给出非空 `header` 的嵌套对象自动回填 `question = header`，随后再次通过完整 `_matches` JSON Schema 校验。
+
 ## 2apis v0.1.39 API Key 原地重置查看最新密钥与 Miora 结构化 JSON 容错
 
 - `ApiKeyRepository.reset` 与 `POST /api/api-keys/{key_id}/reset` 支持原地轮换已生成的 API Key：保持 `id`、策略列、配额与历史 `key_usage` 关联不变，原子更新 `key_digest`、`preview` 与 `key_enc`（`Cache-Control: no-store`），并写入脱敏 `api_key.reset` 审计事件；前端 `KeyRow` / `ApiKeysPage` 新增二次确认重置弹窗并现场展示最新明文与 CC Switch 导入，`RevealKey` 在 `preview` 变化时自动清空旧明文以确保后续「查看」始终返回最新 Key。

@@ -43,6 +43,10 @@ _UNQUOTED_KV_AFTER_VAL_RE = re.compile(
     r"(?<=[0-9a-z\}\]]),?\s*([A-Za-z_][A-Za-z0-9_]{0,63})\s*:\s*"
     r"(null|true|false|-?\d+(?:\.\d+)?)\s*(?=\})"
 )
+_STRAY_AFTER_STRING_RE = re.compile(r"\A\s*(?![:,}\]])[^\s:,{}\[\]\"]+(?=\s*[,}\]])")
+_STRAY_BETWEEN_CLOSERS_RE = re.compile(
+    r"([}\]])\s*[^\s:,{}\[\]\"][^:,{}\[\]\"\n]{0,63}(?=\s*[}\],])"
+)
 _STRUCTURED_REPLY = re.compile(
     r'\A(?:\{|```json\b|[^\n`{}]*\{\s*"tool_calls"\s*:)', re.IGNORECASE
 )
@@ -563,7 +567,9 @@ def _sanitize_outside_strings(raw: str) -> str:
         seg = _PYTHON_LITERAL_RE.sub(lambda m: _PYTHON_LITERALS[m.group(1)], seg)
         if idx > 0 and segments[idx - 1][0]:
             seg = _UNQUOTED_KV_AT_START_RE.sub(r',"\1":\2', seg)
+            seg = _STRAY_AFTER_STRING_RE.sub("", seg)
         seg = _UNQUOTED_KV_AFTER_VAL_RE.sub(r',"\1":\2', seg)
+        seg = _STRAY_BETWEEN_CLOSERS_RE.sub(r"\1", seg)
         seg = _TRAILING_COMMA_RE.sub(r"\1", seg)
         out.append(seg)
     return "".join(out)
@@ -762,6 +768,29 @@ def _extract_trailing_envelope(raw: str) -> dict[str, Any] | None:
     return None
 
 
+def _repair_schema_arguments(value: Any, schema: Any) -> Any:
+    if not isinstance(schema, dict):
+        return value
+    if isinstance(value, dict):
+        props = schema.get("properties")
+        prop_map = props if isinstance(props, dict) else None
+        out = {
+            k: _repair_schema_arguments(v, prop_map.get(k) if prop_map is not None else None)
+            for k, v in value.items()
+            if v is not None or prop_map is None or k in prop_map
+        }
+        if (
+            "question" in schema.get("required", ())
+            and "question" not in out
+            and isinstance(out.get("header"), str)
+            and out["header"].strip()
+        ):
+            out["question"] = out["header"]
+        return out
+    if isinstance(value, list):
+        item_schema = schema.get("items")
+        return [_repair_schema_arguments(item, item_schema) for item in value]
+    return value
 def parse_response(text: str, payload: dict) -> list[Event]:
     """模型输出 → 中立正文/工具事件；错误不回显参数或模型原文。"""
     definitions = _definitions(payload)
@@ -807,15 +836,10 @@ def parse_response(text: str, payload: dict) -> list[Event]:
             raise _response_error("choice_violation")
         schema = definitions[name].get("parameters", {})
         if not _matches(arguments, schema, schema):
-            props = schema.get("properties") if isinstance(schema, dict) else None
-            pruned = (
-                {k: v for k, v in arguments.items() if v is not None or k in props}
-                if isinstance(props, dict)
-                else arguments
-            )
-            if pruned == arguments or not _matches(pruned, schema, schema):
+            repaired_args = _repair_schema_arguments(arguments, schema)
+            if repaired_args == arguments or not _matches(repaired_args, schema, schema):
                 raise _response_error("schema_mismatch")
-            arguments = pruned
+            arguments = repaired_args
         tools.append(
             {
                 "index": index,
