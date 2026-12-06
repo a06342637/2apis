@@ -403,3 +403,95 @@ def test_sandbox_notice_classifiers_reject_non_workspace_or_malformed_lists():
     )
     assert handoff.attempts == {"unknown_notice:0": "failed"}
 
+
+async def test_unknown_caller_attempt_allows_final_text_summary_and_retries_unyielded_refusal(
+    acp, api, monkeypatch,
+):
+    from src.provider.base import UpstreamIncompleteResponse
+
+    # 1. Unknown caller__* / notice followed by plain-text final summary (16:15~16:23) succeeds.
+    summary_frames = [
+        native(tool_id="virt-1", title="caller__read"),
+        update(
+            "agent_message_chunk",
+            'Tool "caller__read" does not exist in the current tool set.',
+        ),
+        update("agent_message_chunk", "Certainly! Here is 工具安装的收尾结果。"),
+        FINISH,
+    ]
+    events = await collect(acp, api, summary_frames)
+    assert [e.kind for e in events] == [EventKind.CONTENT, EventKind.FINISH]
+    assert "工具安装的收尾结果" in (events[0].content or "")
+
+    # Empty response after unknown caller attempt is still blocked.
+    with pytest.raises(MioraCloudToolBlocked):
+        await collect(acp, api, [native(tool_id="virt-empty", title="caller__read"), FINISH])
+
+    # 2. Repeated unknown tool notice + stopReason="refusal" without visible output retries once.
+    prompts_seen: list[list[dict]] = []
+
+    async def retry_rpc_frames(self, method, params):
+        if method != "session/prompt":
+            yield {"jsonrpc": "2.0", "id": 1, "result": {}}
+            return
+        prompts_seen.append(params["prompt"])
+        if len(prompts_seen) == 1:
+            yield update(
+                "agent_message_chunk",
+                'Tool "read" does not exist in the current tool set.',
+            )
+            usage_frame = update("usage_update")
+            usage_frame["params"]["update"]["usage"] = {"inputTokens": 10, "outputTokens": 2}
+            yield usage_frame
+            yield {"result": {"stopReason": "refusal"}}
+            return
+        yield update("agent_message_chunk", PROPOSAL)
+        yield FINISH
+
+    from tests.provider.miora.test_client import RAW, FakeAcp
+
+    async def load_ok(self, method, params):
+        return RAW if method == "session/load" else {}
+
+    monkeypatch.setattr(FakeAcp, "call", load_ok)
+    monkeypatch.setattr(FakeAcp, "rpc_frames", retry_rpc_frames)
+    retried = await collect(acp, api, [])
+    assert [e.kind for e in retried] == [EventKind.USAGE, EventKind.TOOL_CALLS, EventKind.FINISH]
+    assert len(prompts_seen) == 2
+    assert "Reminder: Do NOT emit any native tool call block" in prompts_seen[1][-1]["text"]
+
+    # 3. If retry also fails with refusal (or thought was already yielded), raises cleanly.
+    async def double_refusal_frames(self, method, params):
+        if method != "session/prompt":
+            yield {"jsonrpc": "2.0", "id": 1, "result": {}}
+            return
+        yield update(
+            "agent_message_chunk",
+            'Tool "read" does not exist in the current tool set.',
+        )
+        yield {"result": {"stopReason": "refusal"}}
+
+    monkeypatch.setattr(FakeAcp, "rpc_frames", double_refusal_frames)
+    with pytest.raises(UpstreamIncompleteResponse):
+        await collect(acp, api, [])
+
+    thought_prompts = 0
+
+    async def thought_then_refusal(self, method, params):
+        nonlocal thought_prompts
+        if method != "session/prompt":
+            yield {"jsonrpc": "2.0", "id": 1, "result": {}}
+            return
+        thought_prompts += 1
+        yield update("agent_thought_chunk", "already streamed thought")
+        yield update(
+            "agent_message_chunk",
+            'Tool "read" does not exist in the current tool set.',
+        )
+        yield {"result": {"stopReason": "refusal"}}
+
+    monkeypatch.setattr(FakeAcp, "rpc_frames", thought_then_refusal)
+    with pytest.raises(UpstreamIncompleteResponse):
+        await collect(acp, api, [])
+    assert thought_prompts == 1
+

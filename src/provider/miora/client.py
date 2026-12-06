@@ -382,12 +382,28 @@ class _ToolHandoff:
         if was_active:
             self.pending -= 1
 
+    def only_unknown_caller_attempts(self) -> bool:
+        return bool(self.attempts) and all(
+            tool_id in self.caller_prefixed or tool_id.startswith("unknown_notice:")
+            for tool_id in self.attempts
+        )
+
     def validate_recovery(self, events: list[Event]) -> None:
-        # Do not treat cloud output/prose as a substitute for a fresh caller proposal.
+        # Do not treat cloud output/prose as a substitute for a fresh caller proposal,
+        # except when the only intercepted attempts were non-existent caller tool names.
         # Media functions injected by the gateway must not execute as a recovery action.
         calls = [call for event in events for call in (event.tool_calls or [])]
-        if not calls or any(call["function"]["name"] in GATEWAY_MEDIA_TOOLS.values()
-                            for call in calls):
+        if calls:
+            if any(
+                call["function"]["name"] in GATEWAY_MEDIA_TOOLS.values() for call in calls
+            ):
+                raise self.blocked("missing_client_proposal")
+            return
+        has_text = any(
+            event.kind == EventKind.CONTENT and (event.content or "").strip()
+            for event in events
+        )
+        if not (has_text and self.only_unknown_caller_attempts()):
             raise self.blocked("missing_client_proposal")
 
     def blocked(self, reason: str) -> MioraCloudToolBlocked:
@@ -847,14 +863,54 @@ class MioraClient(LazyClients):
                     )
                     if supports_img is False:
                         raise MioraCapabilityError("当前 Miora 模型不支持图片输入")
-                async with aclosing(self._stream_session(
-                        current, account, payload, prompt, selected)) as stream:
+                async with aclosing(
+                    self._stream_session(current, account, payload, prompt, selected)
+                ) as stream:
                     async for event in stream:
                         yield event
 
-    async def _stream_session(self, credential: MioraCredential, account: _Account,
-                              payload: dict, prompt: list[dict],
-                              selected: tuple[str, str]) -> AsyncIterator[Event]:
+    async def _stream_session(
+        self,
+        credential: MioraCredential,
+        account: _Account,
+        payload: dict,
+        prompt: list[dict],
+        selected: tuple[str, str],
+    ) -> AsyncIterator[Event]:
+        retry_refusal = [False]
+        async with aclosing(
+            self._stream_session_once(
+                credential, account, payload, prompt, selected, retry_refusal
+            )
+        ) as stream:
+            async for event in stream:
+                yield event
+        if retry_refusal[0]:
+            retry_prompt = [
+                *prompt,
+                {
+                    "type": "text",
+                    "text": (
+                        "\nReminder: Do NOT emit any native tool call block; "
+                        "respond ONLY in plain assistant text."
+                    ),
+                },
+            ]
+            async with aclosing(
+                self._stream_session_once(credential, account, payload, retry_prompt, selected)
+            ) as stream:
+                async for event in stream:
+                    yield event
+
+    async def _stream_session_once(
+        self,
+        credential: MioraCredential,
+        account: _Account,
+        payload: dict,
+        prompt: list[dict],
+        selected: tuple[str, str],
+        retry_refusal: list[bool] | None = None,
+    ) -> AsyncIterator[Event]:
         raw_model, tier = selected
         paid = next(
             (item.credit_rate != 0 for item in account.models if item.id == raw_model),
@@ -880,6 +936,7 @@ class MioraClient(LazyClients):
         text_length = 0
         has_reply = False
         progressed = False
+        yielded_visible = False
         finish: Event | None = None
         async with self._connection(credential, account, endpoint, token) as connection:
             try:
@@ -968,8 +1025,17 @@ class MioraClient(LazyClients):
                                 if (event.kind == EventKind.CONTENT
                                         and (event.content or "").strip()):
                                     has_reply = True
+                                if event.kind != EventKind.USAGE:
+                                    yielded_visible = True
                                 yield event
             except UpstreamIncompleteResponse as error:
+                if (
+                    retry_refusal is not None
+                    and not yielded_visible
+                    and handoff.only_unknown_caller_attempts()
+                ):
+                    retry_refusal[0] = True
+                    return
                 if not progressed:
                     account.runtime_id = ""
                 if not paid or progressed:

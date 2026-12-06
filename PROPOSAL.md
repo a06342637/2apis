@@ -1,5 +1,11 @@
 # Coding2API 设计文档
 
+## 2apis v0.1.38 Miora 嵌套括号补全、纯文本收尾放行与未知工具拒单自愈
+
+- `miora.tools._missing_closers` 对字符串字面量平衡但末尾漏写 1~4 个 `]` / `}` 的工具信封按括号栈顺序推导缺失后缀（覆盖多层嵌套对象/数组末尾漏写 `]}`、`}}]` 等），并在 `_envelope_tail_candidates` 首选尝试；仅当解析结果严格为 `{"content", "tool_calls"}` 二键字典且通过客户端函数白名单与 JSON Schema 校验时采纳。
+- `miora.client._ToolHandoff.only_unknown_caller_attempts` 判定本轮记录的尝试是否全部来自云端不存在的 `caller__*` / 已声明非原生工具或未知客户端工具文本通知：若是且 `parse_response` 已校验通过非空纯文本最终回答（`tool_choice="auto"`），`validate_recovery` 允许纯文本收尾而不再误报 `missing_client_proposal`；任何曾触碰真实云端原生工具的回合仍必须以客户端函数提案恢复。
+- `prepare_prompt` 明确覆盖有/无 `caller__` 前缀的未知工具提示并禁止再次发送原生 `tool_use` 块；`MioraClient._stream_session` 在尚未向调用端产出可见事件（`CONTENT` / `REASONING`）且仅因未知客户端工具尝试被上游 `UpstreamIncompleteResponse`（如连续未知工具后的 `stopReason="refusal"`）中止时，自动附带纯文本提醒新开隔离会话单次重试。
+
 ## 2apis v0.1.37 Miora 工具收口、无进展拒单换号与分组作用域锁定
 
 - `miora.tools._client_call_fields` 允许工具提案对象在 `name` + `arguments`（及扁平内联形式）旁携带 `timeoutMs` / `timeout_ms` / `timeout` / `call_id` 元数据键并自动忽略，若额外同级键全部属于该函数已声明 `properties` 则合并进解码后的参数对象，其余未知键仍拒绝为 `invalid_call_shape`。

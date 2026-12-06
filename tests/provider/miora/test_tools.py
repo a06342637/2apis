@@ -701,6 +701,8 @@ def test_trailing_envelope_recovery_and_declared_tool_names():
         '{"content":null,"tool_calls":[{"name":"caller__read_file","arguments":{"path":"a.py"}}]',
         # 6. Stray stop token / word after ']}'
         '{"content":null,"tool_calls":[{"name":"caller__read_file","arguments":{"path":"a.py"}}]}</s>',
+        # 7. Missing final ']}' on nested object (observed 17:05:28 on deepseek-v4.1-flash)
+        '{"content":null,"tool_calls":[{"name":"caller__read_file","arguments":{"path":"a.py"}}',
     ],
 )
 def test_gemini_flash_envelope_tail_repairs_still_enforce_schema(malformed_envelope):
@@ -708,6 +710,20 @@ def test_gemini_flash_envelope_tail_repairs_still_enforce_schema(malformed_envel
     assert events[0].kind == EventKind.TOOL_CALLS
     assert events[0].tool_calls[0]["function"]["name"] == "read_file"
     assert json.loads(events[0].tool_calls[0]["function"]["arguments"]) == {"path": "a.py"}
+
+
+def test_missing_closers_handles_escaped_quotes_and_rejects_unterminated_or_deep():
+    from src.provider.miora.tools import _missing_closers
+
+    nested_escaped = (
+        '{"content":null,"tool_calls":[{"name":"caller__read_file",'
+        '"arguments":{"path":"\\"kr\\".py"}}'
+    )
+    events = parse_response(nested_escaped, payload(tool_choice="required"))
+    assert json.loads(events[0].tool_calls[0]["function"]["arguments"]) == {"path": '"kr".py'}
+    assert _missing_closers('{"a": "unterminated') == ""
+    assert _missing_closers("{{{{{") == ""
+    assert _missing_closers("{]") == ""
 
 
 def test_sibling_call_metadata_and_declared_property_merge():

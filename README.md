@@ -1,10 +1,16 @@
-# 2apis · v0.1.37
+# 2apis · v0.1.38
 
 基于 [RobbsLuo/coding2api](https://github.com/RobbsLuo/coding2api) 二次开发，保留原有渠道，新增 **Miora 多账号模型反代**。原项目作者与 MIT 许可证保留。
 
 ## 未发布
 
 - 添加凭证、完成 OAuth 登录或批量导入后，会自动查询额度。新增账号按顺序逐个查询，关闭导入窗口不影响后台查询。凭证页显示「额度查询中」，查到后自动显示余额；查询失败不按零余额处理，无额度接口的渠道仍显示「无探测」。账号标签可悬浮、聚焦或点击查看全文。
+
+## v0.1.38 Miora 嵌套括号补全、纯文本收尾放行与未知工具拒单自愈
+
+- 修复深层嵌套客户端工具调用（如多层 `questions -> options` 数组）收尾漏写最后整组 `]}` 等闭合括号导致的 `reason=invalid_json`：按字符串感知括号栈自动补齐末尾缺失的 1~4 个 `]` / `}`，补齐后仍经函数白名单与参数 JSON Schema 强校验。
+- 修复子步先误触云端不存在的 `caller__*` / 未知客户端函数名（零云端工具运行、零沙箱数据接触）、随后在 `tool_choice="auto"` 下直接写出最终纯文本总结回答时被 `validate_recovery` 误拦为 `missing_client_proposal` 的问题；触碰过真实云端原生工具的回合仍保持强制校验新 `tool_calls` 提案。
+- 提示词明确覆盖带或不带 `caller__` 前缀的 `'Tool "<name>" does not exist in the current tool set'` 通知以阻止连续盲调无前缀原生工具；当工具模式仅出现未知客户端工具尝试且尚未向调用端发出可见输出即遭遇上游 `stopReason="refusal"` 中止时，自动附带纯文本提醒新开会话无感重试 1 次。
 
 ## v0.1.37 Miora 工具收口、无进展拒单换号与分组作用域锁定
 
@@ -453,7 +459,7 @@ docker compose up -d --build
 docker compose exec coding2api python scripts/create_user.py admin --role admin
 ```
 
-拉镜像：`docker compose pull`（或 `docker pull ghcr.io/a06342637/2apis:v0.1.37`，同时支持 Linux AMD64 / ARM64）。tag `v*` 推 main → `.github/workflows/publish.yml` → 发 `<tag>`、`:latest` 和 `:sha-<commit>`。有公网 IP 的 VPS 要 https → 见「[公网部署](#公网部署docker--caddy-自动-https)」。
+拉镜像：`docker compose pull`（或 `docker pull ghcr.io/a06342637/2apis:v0.1.38`，同时支持 Linux AMD64 / ARM64）。tag `v*` 推 main → `.github/workflows/publish.yml` → 发 `<tag>`、`:latest` 和 `:sha-<commit>`。有公网 IP 的 VPS 要 https → 见「[公网部署](#公网部署docker--caddy-自动-https)」。
 
 ## 用户与角色
 

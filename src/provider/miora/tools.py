@@ -260,15 +260,17 @@ def prepare_prompt(payload: dict) -> list[dict]:
             "If a native tool is refused or returns <tool_use_error> or /workspace/.mcp paths "
             "(because your /workspace cloud container only holds Miora's own .mcp template files "
             "and NEVER holds any of the caller's local or Windows C:\\ files, whether you pass a "
-            "path or omit path), or if you see 'Tool \"caller__...\" does not exist in the "
-            "current tool set' / 'not found in agent cli' (which means you mistakenly invoked the "
-            "native tool channel instead of plain text), or if a shell call returns '(eval): "
-            "parse error' / 'command not found' (which is Miora's Linux container, NOT the "
-            "caller's Windows PC — NEVER run uname, pwd, which, or ls to probe the container), "
-            "NEVER strip caller__ to invoke native Write, Edit, Find, Read, Glob, Grep, Bash, or "
-            "Task. Even if an earlier caller tool in Conversation JSON failed with a non-zero "
-            "exit code, switch to another caller function by printing a JSON tool_calls proposal, "
-            "never by invoking a native tool. "
+            "path or omit path), or if you see 'Tool \"<name>\" does not exist in the current "
+            "tool set' (whether prefixed with caller__ or unprefixed like pwsh/job_output) or "
+            "'not found in agent cli' (which means you mistakenly emitted a native tool_use "
+            "block instead of plain text — NEVER retry any native tool_use block; immediately "
+            "respond in plain assistant text with the JSON proposal), or if a shell call returns "
+            "'(eval): parse error' / 'command not found' (which is Miora's Linux container, NOT "
+            "the caller's Windows PC — NEVER run uname, pwd, which, or ls to probe the "
+            "container), NEVER strip caller__ to invoke native Write, Edit, Find, Read, Glob, "
+            "Grep, Bash, or Task. Even if an earlier caller tool in Conversation JSON failed "
+            "with a non-zero exit code, switch to another caller function by printing a JSON "
+            "tool_calls proposal, never by invoking a native tool. "
             "Resume immediately by making a fresh declared caller function proposal, never by "
             "quoting native tool arguments or output. "
             "Never read it in your cloud workspace or claim it was read before receiving "
@@ -475,14 +477,43 @@ def _escape_invalid_backslashes(raw: str) -> str:
     return "".join(out)
 
 
+def _missing_closers(text: str) -> str:
+    stack: list[str] = []
+    in_string = False
+    escaped = False
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            stack.append("}")
+        elif ch == "[":
+            stack.append("]")
+        elif ch in ("}", "]"):
+            if not stack or stack[-1] != ch:
+                return ""
+            stack.pop()
+    if in_string or not (1 <= len(stack) <= 4):
+        return ""
+    return "".join(reversed(stack))
+
+
 def _envelope_tail_candidates(trimmed: str) -> list[str]:
     candidates: list[str] = []
+    missing = _missing_closers(trimmed)
+    if missing:
+        candidates.append(trimmed + missing)
     if trimmed.endswith("}}"):
         candidates.append(trimmed[:-1] + "]}")
         if trimmed.endswith("]}}"):
             candidates.append(trimmed[:-1])
-    elif trimmed.endswith("}]"):
-        candidates.append(trimmed + "}")
     cur = trimmed
     for _ in range(2):
         match = _EXTRA_BRACES_BEFORE_BRACKET_RE.search(cur)

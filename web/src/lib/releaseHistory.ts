@@ -8,6 +8,15 @@ export type ReleaseNote = {
 // Add one entry for every 2apis release. Grouping and ordering are derived from the version.
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: "0.1.38", title: "Miora 嵌套括号补全、纯文本收尾放行与未知工具拒单自愈",
+    categories: ["Miora", "工具调用"],
+    changes: [
+      "按字符串感知括号栈自动补齐多层嵌套工具调用 JSON 末尾漏写的 1–4 个 ] / }（如深层嵌套数组漏写 ]}），补齐后仍严格执行函数白名单与 JSON Schema 校验。",
+      "当本轮被拦截的尝试全部为云端不存在的 caller__* 或未知客户端工具名（零云端真实工具接触）且 tool_choice 允许文本时，正常放行模型的纯文本最终总结回答，消除 missing_client_proposal 误拦。",
+      "提示词覆盖有/无 caller__ 前缀的未知工具通知以阻止连续重试原生工具；若模型因未知工具回执在未输出可见内容前触发上游 refusal，自动附带纯文本提醒新开会话单次无感重试。",
+    ],
+  },
+  {
     version: "0.1.37", title: "Miora 工具收口、无进展拒单换号与分组作用域锁定",
     categories: ["Miora", "工具调用", "调度", "密钥"],
     changes: [

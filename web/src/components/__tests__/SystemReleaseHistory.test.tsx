@@ -31,7 +31,7 @@ describe("SystemReleaseHistory", () => {
   it("包含 v0.1.1 起每次发布，且不重复或留空", () => {
     const versions = RELEASE_NOTES.map(({ version }) => version);
     expect(new Set(versions).size).toBe(versions.length);
-    for (let patch = 1; patch <= 37; patch += 1) expect(versions).toContain(`0.1.${patch}`);
+    for (let patch = 1; patch <= 38; patch += 1) expect(versions).toContain(`0.1.${patch}`);
     expect(RELEASE_NOTES.every(({ title, changes, categories }) =>
       title.trim() && changes.length && categories.length)).toBe(true);
   });
@@ -49,15 +49,15 @@ describe("SystemReleaseHistory", () => {
     const series = seriesLabel.closest("details")!;
     expect(series).toHaveAttribute("open");
     const subgroups = within(series).getAllByTestId("release-subgroup");
-    expect(subgroups[0]).toHaveTextContent("v0.1.36 – v0.1.37");
+    expect(subgroups[0]).toHaveTextContent("v0.1.36 – v0.1.38");
     expect(subgroups[1]).toHaveTextContent("v0.1.31 – v0.1.35");
     expect(subgroups.at(-1)).toHaveTextContent("v0.1.1 – v0.1.5");
     expect(within(subgroupLabel.closest("details")!).getByText("含当前版本")).toBeInTheDocument();
 
     const rows = within(series).getAllByTestId("release-item");
-    expect(rows[0]).toHaveTextContent("v0.1.37");
-    expect(rows[0]).toHaveTextContent("Miora 工具收口、无进展拒单换号与分组作用域锁定");
-    expect(rows[1]).toHaveTextContent("v0.1.36");
+    expect(rows[0]).toHaveTextContent("v0.1.38");
+    expect(rows[0]).toHaveTextContent("Miora 嵌套括号补全、纯文本收尾放行与未知工具拒单自愈");
+    expect(rows[1]).toHaveTextContent("v0.1.37");
     expect(rows.at(-1)).toHaveTextContent("v0.1.1");
 
     await user.click(subgroupLabel);
