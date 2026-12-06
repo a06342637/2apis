@@ -1,4 +1,4 @@
-import { Gauge, Pencil, Share2, Trash2 } from "lucide-react";
+import { Gauge, Pencil, RotateCw, Share2, Trash2 } from "lucide-react";
 import { type ApiKeyWindow, USAGE_WINDOW_LABELS } from "../../api/apiKeys";
 import { formatTime } from "../../api/display";
 import {
@@ -43,6 +43,7 @@ export function KeyRow({
   onEdit,
   onEditQuota,
   onImport,
+  onReset,
   onConfirmDelete,
 }: {
   item: ApiKey;
@@ -55,6 +56,7 @@ export function KeyRow({
   onEdit: (key: ApiKey) => void;
   onEditQuota: (key: ApiKey) => void;
   onImport: (key: ApiKey) => void;
+  onReset?: (key: ApiKey) => void;
   onConfirmDelete: (id: string) => void;
 }) {
   return (
@@ -162,6 +164,16 @@ export function KeyRow({
               onClick={() => onImport(item)}
             >
               <Share2 className="size-3.5" />
+            </Button>
+            <Button
+              size="icon"
+              variant="ghost"
+              aria-label="重置"
+              title="重置 Key"
+              data-testid={`reset-key-${item.id}`}
+              onClick={() => onReset?.(item)}
+            >
+              <RotateCw className="size-3.5" />
             </Button>
             <Button size="icon" variant="ghost" aria-label="删除" title="删除 Key"
                     className="hover:bg-destructive/10 hover:text-destructive"

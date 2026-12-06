@@ -1,10 +1,16 @@
-# 2apis · v0.1.38
+# 2apis · v0.1.39
 
 基于 [RobbsLuo/coding2api](https://github.com/RobbsLuo/coding2api) 二次开发，保留原有渠道，新增 **Miora 多账号模型反代**。原项目作者与 MIT 许可证保留。
 
 ## 未发布
 
 - 添加凭证、完成 OAuth 登录或批量导入后，会自动查询额度。新增账号按顺序逐个查询，关闭导入窗口不影响后台查询。凭证页显示「额度查询中」，查到后自动显示余额；查询失败不按零余额处理，无额度接口的渠道仍显示「无探测」。账号标签可悬浮、聚焦或点击查看全文。
+
+## v0.1.39 API Key 原地重置查看最新密钥与 Miora 结构化 JSON 容错
+
+- 已生成的 API Key 支持原地重置（`POST /api/api-keys/{id}/reset`）：保留原 Key 的 `id`、名称、分组/渠道绑定、白名单、配额及历史用量统计，立即作废旧 Key 并现场展示最新 Key，同时写入加密存储（旧版无明文 Key 重置后同样升级为可查看），后续随时可在列表点击「查看」验证登录密码获取最新 Key，并记录 `api_key.reset` 审计日志。
+- 系统性重构 Miora 工具调用 JSON 解析器为字符串感知结构化修复管线：统一兼容 `gemini-3.8-flash` 等模型在工具 JSON 中夹带未加引号幻觉字段（如 `compose_mode: null`）、剔除严格 Schema 下未声明的 `null` 值属性或调用同级 `null` 字段、按括号栈精准截断 `tool_calls` 数组闭合 `}]` 之后的中文杂词或复读提示词长尾巴、自动修复漏写逗号/尾随逗号/Python 布尔空值及闭合字符串内裸换行，修复后仍严格校验客户端函数白名单与参数 Schema。
+- 强化工具交接提示词收尾处的 RFC 8259 严格边界指令，从源头抑制收尾处的注意力漂移与提示词复读。
 
 ## v0.1.38 Miora 嵌套括号补全、纯文本收尾放行与未知工具拒单自愈
 
@@ -459,7 +465,7 @@ docker compose up -d --build
 docker compose exec coding2api python scripts/create_user.py admin --role admin
 ```
 
-拉镜像：`docker compose pull`（或 `docker pull ghcr.io/a06342637/2apis:v0.1.38`，同时支持 Linux AMD64 / ARM64）。tag `v*` 推 main → `.github/workflows/publish.yml` → 发 `<tag>`、`:latest` 和 `:sha-<commit>`。有公网 IP 的 VPS 要 https → 见「[公网部署](#公网部署docker--caddy-自动-https)」。
+拉镜像：`docker compose pull`（或 `docker pull ghcr.io/a06342637/2apis:v0.1.39`，同时支持 Linux AMD64 / ARM64）。tag `v*` 推 main → `.github/workflows/publish.yml` → 发 `<tag>`、`:latest` 和 `:sha-<commit>`。有公网 IP 的 VPS 要 https → 见「[公网部署](#公网部署docker--caddy-自动-https)」。
 
 ## 用户与角色
 

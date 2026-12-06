@@ -52,6 +52,22 @@ def test_old_unencrypted_keys_and_unconfigured_cipher(db):
     assert old.reveal_info(second["id"], "alice")["can_reveal"] is False
     assert old.list_for("alice")[1]["can_reveal"] is False
 
+    # 重置已生成的 Key（含旧版无明文 Key）：旧明文立即失效，新明文加密落库并可通过 reveal 查看最新值
+    assert encrypted.reset("missing", "alice") is None
+    assert encrypted.reset(second["id"], "bob") is None
+    rotated_legacy = encrypted.reset(key["id"], "alice")
+    assert rotated_legacy is not None and rotated_legacy["can_reveal"] is True
+    assert rotated_legacy["api_key"] != key["api_key"]
+    assert encrypted.authenticate(key["api_key"]) is None
+    assert encrypted.authenticate(rotated_legacy["api_key"])["username"] == "alice"
+    assert encrypted.reveal(key["id"], "alice") == rotated_legacy["api_key"]
+    assert encrypted.list_for("alice")[0]["can_reveal"] is True
+
+    # 未配置 cipher 时重置仍更新摘要并保持 can_reveal=False
+    rotated_plain = old.reset(key["id"], "alice")
+    assert rotated_plain is not None and rotated_plain["can_reveal"] is False
+    assert old.authenticate(rotated_plain["api_key"])["username"] == "alice"
+
 
 @pytest.mark.parametrize("corruption", ["ciphertext", "digest", "non-key", "unicode"])
 def test_ciphertext_and_digest_tampering_does_not_reveal_a_key(db, corruption):

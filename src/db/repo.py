@@ -1417,6 +1417,33 @@ class ApiKeyRepository:
         return ({"id": row["id"], "can_reveal": bool(row["can_reveal"])
                  and self._cipher is not None} if row is not None else None)
 
+    def reset(self, key_id: str, username: str) -> dict[str, Any] | None:
+        """重新生成 Key 明文并同步更新摘要与加密列，保留原有 id、策略、配额与用量统计。"""
+        plaintext = generate_api_key()
+        encrypted = self._cipher.encrypt(plaintext.encode()) if self._cipher is not None else None
+        digest = digest_api_key(plaintext)
+        preview = preview_api_key(plaintext)
+        with self._db.transaction() as conn:
+            row = conn.execute(
+                "SELECT name, preview FROM api_keys WHERE id = ? AND username = ?",
+                (key_id, username),
+            ).fetchone()
+            if row is None:
+                return None
+            conn.execute(
+                "UPDATE api_keys SET key_digest = ?, preview = ?, key_enc = ? "
+                "WHERE id = ? AND username = ?",
+                (digest, preview, encrypted, key_id, username),
+            )
+        return {
+            "id": key_id,
+            "name": row["name"],
+            "old_preview": row["preview"],
+            "api_key": plaintext,
+            "preview": preview,
+            "can_reveal": encrypted is not None,
+        }
+
     def set_quota(self, key_id: str, username: str, quota: str) -> bool:
         """整体替换一把 Key 的配额配置（空串 = 清除配额）。
 

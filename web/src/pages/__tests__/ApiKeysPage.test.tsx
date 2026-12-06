@@ -570,4 +570,63 @@ describe("ApiKeysPage 编辑策略", () => {
     await waitFor(() =>
       expect(screen.queryByTestId("edit-key-dialog")).not.toBeInTheDocument());
   });
+
+  it("重置已生成的 Key：确认后立即展示最新 Key、刷新脱敏预览且支持后续查看最新 Key", async () => {
+    const writeText = vi.fn(async () => undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    const latestKey = "sk-brand-new-reset-key-8899";
+    let hasReset = false;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === "/api/api-keys/key_1/reset" && init?.method === "POST") {
+          hasReset = true;
+          return jsonResponse({
+            id: "key_1",
+            name: EDITABLE.name,
+            api_key: latestKey,
+            preview: "sk-…8899",
+            can_reveal: true,
+          });
+        }
+        if (url === "/api/api-keys/key_1/reveal" && init?.method === "POST") {
+          return jsonResponse({ api_key: latestKey });
+        }
+        return jsonResponse({
+          api_keys: [
+            hasReset
+              ? { ...EDITABLE, preview: "sk-…8899", can_reveal: true }
+              : { ...EDITABLE, can_reveal: false },
+          ],
+          total: 1,
+          window: "today",
+        });
+      }),
+    );
+    renderPage(<ApiKeysPage />);
+    await settle();
+
+    await userEvent.click(screen.getByTestId("reset-key-key_1"));
+    expect(screen.getByTestId("reset-key-dialog")).toBeInTheDocument();
+    await userEvent.click(screen.getByTestId("reset-key-confirm"));
+
+    expect(await screen.findByTestId("reset-key-plaintext")).toHaveTextContent(latestKey);
+    const copyBtn = screen.getByTestId("reset-key-plaintext").parentElement!.querySelector("button")!;
+    await userEvent.click(copyBtn);
+    expect(writeText).toHaveBeenCalledWith(latestKey);
+
+    await userEvent.click(screen.getByRole("button", { name: "我已保存" }));
+    await waitFor(() =>
+      expect(screen.queryByTestId("reset-key-dialog")).not.toBeInTheDocument(),
+    );
+    expect(document.body.textContent).not.toContain(latestKey);
+    expect(screen.getByTestId("key-preview-key_1")).toHaveTextContent("sk-…8899");
+
+    // 关闭重置弹窗后，点击列表行的「查看」输入密码即可查看重置后的最新 Key
+    await userEvent.click(screen.getByRole("button", { name: "查看完整 Key" }));
+    await userEvent.type(screen.getByLabelText("当前登录密码"), "pw-123");
+    await userEvent.click(screen.getByRole("button", { name: "验证并查看" }));
+    expect(await screen.findByTestId("key-preview-key_1")).toHaveTextContent(latestKey);
+  });
 });

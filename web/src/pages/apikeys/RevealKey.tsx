@@ -6,7 +6,7 @@ import { useDialogFocus } from "../../hooks/useDialogFocus";
 import { Button, Field, Input } from "../../ui";
 
 export const REVEAL_KEY_TIMEOUT_MS = 60_000;
-const OLD_KEY_MESSAGE = "旧 Key 未保存可恢复的明文，请创建新 Key。";
+const OLD_KEY_MESSAGE = "旧 Key 未保存可恢复的明文，请重置或创建新 Key。";
 
 function revealError(caught: unknown): string {
   if (caught instanceof ApiError) {
@@ -85,7 +85,7 @@ export function RevealKey({ id, preview, canReveal }: {
   useEffect(() => {
     clearSecrets();
     return revoke;
-  }, [id, canReveal, clearSecrets, revoke]);
+  }, [id, preview, canReveal, clearSecrets, revoke]);
   const dialogRef = useDialogFocus<HTMLFormElement>(clearSecrets, open);
 
   const showDialog = () => {

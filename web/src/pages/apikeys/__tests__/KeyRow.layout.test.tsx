@@ -19,7 +19,7 @@ const group: CredentialGroup = {
 
 function setup(overrides: Partial<ApiKey> = {}, confirming = false) {
   const callbacks = { onRemove: vi.fn(), onCancelDelete: vi.fn(), onEdit: vi.fn(),
-    onEditQuota: vi.fn(), onImport: vi.fn(), onConfirmDelete: vi.fn() };
+    onEditQuota: vi.fn(), onImport: vi.fn(), onReset: vi.fn(), onConfirmDelete: vi.fn() };
   const row = { ...item, ...overrides, quota: JSON.stringify({ daily_requests: 100, rpm: 5 }),
     usage: { requests: 1234, tokens: 15000, cost_usd: 1.25 } };
   render(<table><tbody><KeyRow item={row} accountGroups={[group]} window="7d"
@@ -47,19 +47,23 @@ describe("API Key 分组布局", () => {
       ["Key", "渠道与范围", "权限与配额", "用量 · 近 7 天", "操作"]);
   });
 
-  it("图标按钮有可访问名称、悬停文案，并将当前行传给原有操作", () => {
+  it("图标按钮有可访问名称、悬停文案，并将当前行传给原有操作与重置", () => {
     const callbacks = setup();
     const actions = within(screen.getByRole("group", { name: "Key 操作" }));
-    expect(actions.getAllByRole("button")).toHaveLength(4);
+    expect(actions.getAllByRole("button")).toHaveLength(5);
     const edit = actions.getByRole("button", { name: "编辑" });
     expect(edit).toHaveAttribute("title", "编辑 Key");
+    const reset = actions.getByRole("button", { name: "重置" });
+    expect(reset).toHaveAttribute("title", "重置 Key");
     fireEvent.click(edit);
     fireEvent.click(actions.getByRole("button", { name: "配额" }));
     fireEvent.click(actions.getByRole("button", { name: "导入 CC Switch" }));
+    fireEvent.click(reset);
     fireEvent.click(actions.getByRole("button", { name: "删除" }));
     expect(callbacks.onEdit).toHaveBeenCalledWith(callbacks.row);
     expect(callbacks.onEditQuota).toHaveBeenCalledWith(callbacks.row);
     expect(callbacks.onImport).toHaveBeenCalledWith(callbacks.row);
+    expect(callbacks.onReset).toHaveBeenCalledWith(callbacks.row);
     expect(callbacks.onConfirmDelete).toHaveBeenCalledWith(item.id);
     expect(callbacks.onRemove).not.toHaveBeenCalled();
   });

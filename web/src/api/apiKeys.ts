@@ -117,3 +117,19 @@ export function revealApiKey(id: string, password: string, signal: AbortSignal):
     cache: "no-store",
   });
 }
+
+export interface ApiKeyResetResult {
+  id: string;
+  name: string;
+  api_key: string;
+  preview: string;
+  can_reveal: boolean;
+}
+
+/** 重置一把已生成的 Key：原明文立即失效，返回新明文并加密落库供后续「查看」。 */
+export function resetApiKey(id: string): Promise<ApiKeyResetResult> {
+  return requestApiKeyJson(`/api/api-keys/${encodeURIComponent(id)}/reset`, {
+    method: "POST",
+    cache: "no-store",
+  });
+}

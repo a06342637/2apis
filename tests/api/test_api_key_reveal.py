@@ -7,7 +7,7 @@ import pytest
 from fastapi import FastAPI
 
 from src.api.admin_keys import create_router
-from src.audit.actions import ACTION_API_KEY_REVEAL
+from src.audit.actions import ACTION_API_KEY_RESET, ACTION_API_KEY_REVEAL, ACTION_LABELS, ACTIONS
 from src.auth.session import SESSION_COOKIE, create_session_token
 from src.auth.throttle import LoginThrottle
 from src.auth.users import DbUserStore, create_password_hash
@@ -180,3 +180,45 @@ async def test_session_epoch_is_rechecked_after_async_password_verification(
     assert response.status_code == 401
     assert app.alice["api_key"] not in response.text
     assert app.services.audit.query(action=ACTION_API_KEY_REVEAL) == []
+
+
+async def test_reset_key_invalidates_old_key_and_reveal_returns_latest_key(reveal_app):
+    assert ACTION_API_KEY_RESET in ACTIONS
+    assert ACTION_LABELS[ACTION_API_KEY_RESET] == "重置 API Key"
+    app = reveal_app
+    unnamed = app.keys.create("alice", "")
+    old_plain = app.alice["api_key"]
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app.app, client=("198.51.100.1", 1234)),
+        base_url="http://testserver",
+    ) as client:
+        # 不存在或他人名下的 Key 拒绝重置
+        for bad_id in ("missing-key", app.bob["id"]):
+            bad = await client.post(f"/api/api-keys/{bad_id}/reset", headers=headers())
+            assert bad.status_code == 400
+
+        res = await client.post(f"/api/api-keys/{app.alice['id']}/reset", headers=headers())
+        assert res.status_code == 200, res.text
+        assert res.headers["cache-control"] == "no-store"
+        body = res.json()
+        new_plain = body["api_key"]
+        assert new_plain.startswith("sk-") and new_plain != old_plain
+        assert body["id"] == app.alice["id"] and body["can_reveal"] is True
+
+        # 未命名 Key 与旧版无加密 Key 重置后同样可查看最新 Key
+        res_unnamed = await client.post(f"/api/api-keys/{unnamed['id']}/reset", headers=headers())
+        assert res_unnamed.status_code == 200
+        res_legacy = await client.post(f"/api/api-keys/{app.old['id']}/reset", headers=headers())
+        assert res_legacy.status_code == 200 and res_legacy.json()["can_reveal"] is True
+
+    # 旧 Key 立即失效，新 Key 生效，且查看接口返回重置后的最新 Key
+    assert app.keys.authenticate(old_plain) is None
+    assert app.keys.authenticate(new_plain)["id"] == app.alice["id"]
+    revealed = await request(app, app.alice["id"])
+    assert revealed.status_code == 200 and revealed.json() == {"api_key": new_plain}
+
+    audit_rows = app.services.audit.query(action=ACTION_API_KEY_RESET)
+    assert len(audit_rows) == 3
+    assert new_plain not in str(audit_rows) and old_plain not in str(audit_rows)
+    assert any("(未命名)" in (row["detail"] or "") for row in audit_rows)

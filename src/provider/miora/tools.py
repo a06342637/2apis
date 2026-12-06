@@ -31,9 +31,18 @@ MAX_IMAGE_BYTES = 10 * 1024 * 1024
 _FENCED_JSON = re.compile(r"\A```(?:json)?\s*\n(.*)\n```\s*\Z", re.DOTALL)
 _TRAILING_FENCE = re.compile(r"```(?:json)?\s*\n(\{.*\})\s*\n```\s*\Z", re.DOTALL)
 _ENVELOPE_START = re.compile(r'\{\s*"(?:content|tool_calls)"\s*:')
-_EXTRA_BRACES_BEFORE_BRACKET_RE = re.compile(r"\}(\}\}+\s*\]\s*\})\Z")
-_STRAY_BETWEEN_BRACKET_BRACE_RE = re.compile(r"(\}\s*\])\s*[A-Za-z0-9_<>|/:\s-]{1,32}\}\Z")
-_TRAILING_GARBAGE_AFTER_ENVELOPE_RE = re.compile(r"(\}\s*\]\s*\})\s*[A-Za-z0-9_<>|/:`-]{1,32}\Z")
+_EXTRA_BRACES_BEFORE_BRACKET_RE = re.compile(r"\}(\}\}+\s*\][^\[\{]{0,120})\Z")
+_ADJACENT_OBJECTS_RE = re.compile(r"\}(\s*)\{")
+_TRAILING_COMMA_RE = re.compile(r",(\s*[\]}])")
+_PYTHON_LITERAL_RE = re.compile(r"(?<=[:\[,\s])(None|True|False)\b")
+_PYTHON_LITERALS = {"None": "null", "True": "true", "False": "false"}
+_UNQUOTED_KV_AT_START_RE = re.compile(
+    r"\A,?\s*([A-Za-z_][A-Za-z0-9_]{0,63})\s*:\s*(null|true|false|-?\d+(?:\.\d+)?)\s*(?=\})"
+)
+_UNQUOTED_KV_AFTER_VAL_RE = re.compile(
+    r"(?<=[0-9a-z\}\]]),?\s*([A-Za-z_][A-Za-z0-9_]{0,63})\s*:\s*"
+    r"(null|true|false|-?\d+(?:\.\d+)?)\s*(?=\})"
+)
 _STRUCTURED_REPLY = re.compile(
     r'\A(?:\{|```json\b|[^\n`{}]*\{\s*"tool_calls"\s*:)', re.IGNORECASE
 )
@@ -299,7 +308,9 @@ def prepare_prompt(payload: dict) -> list[dict]:
             "IMPORTANT: Do NOT emit any native tool call block (never invoke native Read, Glob, "
             "Grep, Find, Edit, Write, or Bash, and NEVER run a no-op Bash placeholder such as "
             "echo noop — even when previous tool results in Conversation JSON failed or returned "
-            "non-zero exit codes); write ONLY plain assistant text."
+            "non-zero exit codes); write ONLY plain assistant text. "
+            "Output strictly valid RFC 8259 JSON: double-quote every key, separate properties "
+            "with commas, never invent undeclared fields, and stop immediately at the final ]}."
         )
         prompt += "\nAvailable caller function names: " + json.dumps(list(definitions))
     return [*image_blocks, {"type": "text", "text": prompt}]
@@ -505,28 +516,121 @@ def _missing_closers(text: str) -> str:
     return "".join(reversed(stack))
 
 
+def _tokenize_json_strings(raw: str) -> tuple[list[tuple[bool, str]], bool]:
+    segments: list[tuple[bool, str]] = []
+    start = 0
+    in_string = False
+    escaped = False
+    for idx, ch in enumerate(raw):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                segments.append((True, raw[start : idx + 1]))
+                start = idx + 1
+                in_string = False
+        elif ch == '"':
+            if idx > start:
+                segments.append((False, raw[start:idx]))
+            start = idx
+            in_string = True
+    if start < len(raw):
+        segments.append((in_string, raw[start:]))
+    return segments, in_string
+
+
+def _sanitize_outside_strings(raw: str) -> str:
+    segments, unterminated = _tokenize_json_strings(raw)
+    if unterminated:
+        return raw
+    out: list[str] = []
+    for idx, (is_str, seg) in enumerate(segments):
+        if is_str:
+            out.append(seg.replace("\r", "\\r").replace("\n", "\\n").replace("\t", "\\t"))
+            continue
+        if (
+            not seg.strip()
+            and idx > 0
+            and idx + 2 < len(segments)
+            and segments[idx - 1][0]
+            and segments[idx + 1][0]
+            and segments[idx + 2][1].lstrip().startswith(":")
+        ):
+            seg = "," + seg
+        seg = _ADJACENT_OBJECTS_RE.sub(r"},\1{", seg)
+        seg = _PYTHON_LITERAL_RE.sub(lambda m: _PYTHON_LITERALS[m.group(1)], seg)
+        if idx > 0 and segments[idx - 1][0]:
+            seg = _UNQUOTED_KV_AT_START_RE.sub(r',"\1":\2', seg)
+        seg = _UNQUOTED_KV_AFTER_VAL_RE.sub(r',"\1":\2', seg)
+        seg = _TRAILING_COMMA_RE.sub(r"\1", seg)
+        out.append(seg)
+    return "".join(out)
+
+
+def _truncate_after_envelope(text: str) -> str | None:
+    if not text.startswith("{"):
+        return None
+    stack: list[str] = []
+    in_string = False
+    escaped = False
+    saw_call_obj = False
+    for idx, ch in enumerate(text):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            if len(stack) == 2 and stack[1] == "]":
+                saw_call_obj = True
+            stack.append("}")
+        elif ch == "[":
+            stack.append("]")
+        elif ch in ("}", "]"):
+            if not stack or stack[-1] != ch:
+                return None
+            stack.pop()
+            if not stack:
+                return text[: idx + 1] if idx + 1 < len(text) else None
+            if stack == ["}"] and ch == "]" and saw_call_obj:
+                rest = text[idx + 1 :].lstrip()
+                if rest and rest != "}" and not rest.startswith(","):
+                    return text[: idx + 1] + "}"
+    return None
+
+
 def _envelope_tail_candidates(trimmed: str) -> list[str]:
+    sanitized = _sanitize_outside_strings(trimmed)
+    bases = [trimmed] if sanitized == trimmed else [sanitized, trimmed]
     candidates: list[str] = []
-    missing = _missing_closers(trimmed)
-    if missing:
-        candidates.append(trimmed + missing)
-    if trimmed.endswith("}}"):
-        candidates.append(trimmed[:-1] + "]}")
-        if trimmed.endswith("]}}"):
-            candidates.append(trimmed[:-1])
-    cur = trimmed
-    for _ in range(2):
-        match = _EXTRA_BRACES_BEFORE_BRACKET_RE.search(cur)
-        if match is None:
-            break
-        cur = cur[: match.start()] + match.group(1)
-        candidates.append(cur)
-    stray = _STRAY_BETWEEN_BRACKET_BRACE_RE.search(trimmed)
-    if stray is not None:
-        candidates.append(trimmed[: stray.start()] + stray.group(1) + "}")
-    after = _TRAILING_GARBAGE_AFTER_ENVELOPE_RE.search(trimmed)
-    if after is not None:
-        candidates.append(trimmed[: after.start()] + after.group(1))
+    for base in bases:
+        if base != trimmed:
+            candidates.append(base)
+        truncated = _truncate_after_envelope(base)
+        if truncated is not None:
+            candidates.append(truncated)
+        missing = _missing_closers(base)
+        if missing:
+            candidates.append(base + missing)
+        if base.endswith("}}"):
+            candidates.append(base[:-1] + "]}")
+        cur = base
+        for _ in range(2):
+            match = _EXTRA_BRACES_BEFORE_BRACKET_RE.search(cur)
+            if match is None:
+                break
+            cur = cur[: match.start()] + match.group(1)
+            candidates.append(cur)
+            cur_trunc = _truncate_after_envelope(cur)
+            if cur_trunc is not None:
+                candidates.append(cur_trunc)
     return candidates
 
 
@@ -603,7 +707,7 @@ def _client_call_fields(call: Any, definitions: dict[str, dict]) -> tuple[Any, A
             props = definitions[name].get("parameters", {}).get("properties")
             if isinstance(props, dict) and set(extras) <= set(props):
                 decoded = {**extras, **decoded}
-            elif not (set(extras) <= _IGNORED_CALL_META_KEYS):
+            elif not all(k in _IGNORED_CALL_META_KEYS or v is None for k, v in extras.items()):
                 raise _response_error("invalid_call_shape")
         return name, decoded
     if "name" in call and "function" not in call:
@@ -640,7 +744,7 @@ def _extract_trailing_envelope(raw: str) -> dict[str, Any] | None:
     fence = _TRAILING_FENCE.search(raw)
     if fence is not None:
         candidates.append(fence.group(1))
-    elif raw.rstrip().endswith("}"):
+    else:
         candidates.extend(raw[match.start() :] for match in _ENVELOPE_START.finditer(raw))
     for candidate in candidates:
         try:
@@ -703,7 +807,15 @@ def parse_response(text: str, payload: dict) -> list[Event]:
             raise _response_error("choice_violation")
         schema = definitions[name].get("parameters", {})
         if not _matches(arguments, schema, schema):
-            raise _response_error("schema_mismatch")
+            props = schema.get("properties") if isinstance(schema, dict) else None
+            pruned = (
+                {k: v for k, v in arguments.items() if v is not None or k in props}
+                if isinstance(props, dict)
+                else arguments
+            )
+            if pruned == arguments or not _matches(pruned, schema, schema):
+                raise _response_error("schema_mismatch")
+            arguments = pruned
         tools.append(
             {
                 "index": index,

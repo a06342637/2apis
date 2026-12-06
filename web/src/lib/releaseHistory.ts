@@ -8,6 +8,15 @@ export type ReleaseNote = {
 // Add one entry for every 2apis release. Grouping and ordering are derived from the version.
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: "0.1.39", title: "API Key 原地重置查看最新密钥与 Miora 结构化 JSON 容错",
+    categories: ["密钥", "Miora", "工具调用"],
+    changes: [
+      "已生成的 API Key 支持原地重置：保留原有分组/渠道、白名单、配额及历史统计，原 Key 立即作废并现场展示最新 Key，加密落库后随时可在列表验证登录密码查看最新 Key。",
+      "将 Miora 工具调用解析器升级为字符串感知结构化修复管线：统一兼容未加引号伪字段（如 compose_mode: null）、未声明空值字段剔除、括号闭合后中文杂词或提示词复读截断、漏写逗号及多行裸换行。",
+      "强化工具交接提示词末尾的 RFC 8259 严格边界约束，减少 gemini-3.8-flash 等模型收尾幻觉，同时保持函数白名单与 JSON Schema 强校验。",
+    ],
+  },
+  {
     version: "0.1.38", title: "Miora 嵌套括号补全、纯文本收尾放行与未知工具拒单自愈",
     categories: ["Miora", "工具调用"],
     changes: [

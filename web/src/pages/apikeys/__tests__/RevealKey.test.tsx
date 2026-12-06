@@ -277,5 +277,27 @@ describe("RevealKey", () => {
     expect(screen.getByRole("button", { name: "查看完整 Key" })).toBeInTheDocument();
     expect(screen.getByTestId("key-credentials-key_1")).toHaveTextContent("指定 2 个账号");
     expect(screen.getByTestId("import-ccswitch-key_1")).toBeInTheDocument();
+    expect(screen.getByTestId("reset-key-key_1")).toBeInTheDocument();
+  });
+
+  it("Key 重置后 preview 变更会立即清掉旧已展开明文，重新查看拿到最新 Key", async () => {
+    const rotated = "sk-rotated-latest-value-9999";
+    const spy = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse({ api_key: PLAIN }))
+      .mockResolvedValueOnce(jsonResponse({ api_key: rotated }));
+    vi.stubGlobal("fetch", spy);
+    const { rerender } = render(<RevealKey {...props} />);
+    open();
+    await submit();
+    expect(screen.getByTestId("key-preview-key_1")).toHaveTextContent(PLAIN);
+
+    // 模拟重置成功后行 preview 刷新为新后缀：旧明文自动收起，再次验证展示最新 Key
+    rerender(<RevealKey id="key_1" preview="sk-…9999" canReveal />);
+    expect(screen.getByTestId("key-preview-key_1")).toHaveTextContent("sk-…9999");
+    expect(document.body.textContent).not.toContain(PLAIN);
+    open();
+    await submit();
+    expect(screen.getByTestId("key-preview-key_1")).toHaveTextContent(rotated);
   });
 });

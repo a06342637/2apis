@@ -1,5 +1,10 @@
 # Coding2API 设计文档
 
+## 2apis v0.1.39 API Key 原地重置查看最新密钥与 Miora 结构化 JSON 容错
+
+- `ApiKeyRepository.reset` 与 `POST /api/api-keys/{key_id}/reset` 支持原地轮换已生成的 API Key：保持 `id`、策略列、配额与历史 `key_usage` 关联不变，原子更新 `key_digest`、`preview` 与 `key_enc`（`Cache-Control: no-store`），并写入脱敏 `api_key.reset` 审计事件；前端 `KeyRow` / `ApiKeysPage` 新增二次确认重置弹窗并现场展示最新明文与 CC Switch 导入，`RevealKey` 在 `preview` 变化时自动清空旧明文以确保后续「查看」始终返回最新 Key。
+- `miora.tools` 将零散正则收尾补丁升级为统一的字符串感知结构化管线（`_tokenize_json_strings` → `_sanitize_outside_strings` → `_truncate_after_envelope` / `_missing_closers`）：在字符串字面量外自动修复无引号 `key: primitive` 尾随伪属性、相邻键值/对象漏写逗号、尾随逗号与 Python `None`/`True`/`False` 字面量，在闭合字符串内转义裸控制字符，并按括号栈在 `tool_calls` 数组闭合 `}]` 或根对象闭合 `}` 处截断任意中英文杂词及复读文本；`parse_response` 与 `_client_call_fields` 对未声明的 `null` 值属性安全剥离后再执行严格白名单与 JSON Schema 校验。
+
 ## 2apis v0.1.38 Miora 嵌套括号补全、纯文本收尾放行与未知工具拒单自愈
 
 - `miora.tools._missing_closers` 对字符串字面量平衡但末尾漏写 1~4 个 `]` / `}` 的工具信封按括号栈顺序推导缺失后缀（覆盖多层嵌套对象/数组末尾漏写 `]}`、`}}]` 等），并在 `_envelope_tail_candidates` 首选尝试；仅当解析结果严格为 `{"content", "tool_calls"}` 二键字典且通过客户端函数白名单与 JSON Schema 校验时采纳。

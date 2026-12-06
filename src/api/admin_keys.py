@@ -13,6 +13,7 @@ from ..audit.actions import (
     ACTION_API_KEY_CREATE,
     ACTION_API_KEY_DELETE,
     ACTION_API_KEY_QUOTA,
+    ACTION_API_KEY_RESET,
     ACTION_API_KEY_REVEAL,
     ACTION_API_KEY_UPDATE,
 )
@@ -318,6 +319,37 @@ def create_router(services: Services) -> APIRouter:
                              target=key_id, ip=ip)
         return JSONResponse({"api_key": plaintext}, headers={
             "Cache-Control": "no-store", "Pragma": "no-cache"})
+
+    @router.post("/api/api-keys/{key_id}/reset")
+    async def reset_key(
+        key_id: str,
+        request: Request,
+        _csrf: None = Depends(csrf_protected),
+        principal=Depends(principal_from_request),
+    ):
+        rotated = api_keys.reset(key_id, principal.username)
+        if rotated is None:
+            raise InvalidRequest("api key not found")
+        services.audit.record(
+            actor=principal.username,
+            action=ACTION_API_KEY_RESET,
+            target=key_id,
+            detail=(
+                f"名称 {rotated['name'] or '(未命名)'}；"
+                f"{rotated['old_preview']} → {rotated['preview']}"
+            ),
+            ip=request_ip(request, services.settings),
+        )
+        return JSONResponse(
+            {
+                "id": rotated["id"],
+                "name": rotated["name"],
+                "api_key": rotated["api_key"],
+                "preview": rotated["preview"],
+                "can_reveal": rotated["can_reveal"],
+            },
+            headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+        )
 
     @router.put("/api/api-keys/{key_id}")
     async def update_key(key_id: str, payload: dict, request: Request,

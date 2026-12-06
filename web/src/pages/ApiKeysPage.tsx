@@ -1,7 +1,14 @@
-import { ArrowDown, ArrowUp, Gauge, KeyRound, Pencil, Plus, Share2, X } from "lucide-react";
+import { ArrowDown, ArrowUp, Gauge, KeyRound, Pencil, Plus, RotateCw, Share2, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import { type ApiKeyWindow, updateApiKey, USAGE_WINDOWS, USAGE_WINDOW_LABELS } from "../api/apiKeys";
+import {
+  type ApiKeyResetResult,
+  type ApiKeyWindow,
+  resetApiKey,
+  updateApiKey,
+  USAGE_WINDOWS,
+  USAGE_WINDOW_LABELS,
+} from "../api/apiKeys";
 import { api } from "../api/client";
 import { useApiKeys, useCredentialGroups, useCredentials, useQueryClient } from "../api/hooks";
 import { EMPTY_QUOTA, type KeyQuota, quotaInput, quotaOf, setApiKeyQuota } from "../api/keyQuota";
@@ -116,6 +123,7 @@ function ApiKeysContent() {
   const createGeneration = useRef(0);
   const quotaGeneration = useRef(0);
   const editGeneration = useRef(0);
+  const resetGeneration = useRef(0);
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -123,9 +131,16 @@ function ApiKeysContent() {
       createGeneration.current += 1;
       quotaGeneration.current += 1;
       editGeneration.current += 1;
+      resetGeneration.current += 1;
     };
   }, []);
   const [created, setCreated] = useState<ApiKeyCreated | null>(null);
+  const [resettingKey, setResettingKey] = useState<ApiKey | null>(null);
+  const [resetResult, setResetResult] = useState<ApiKeyResetResult | null>(null);
+  const [resetting, setResetting] = useState(false);
+  const resettingRef = useRef(false);
+  const [resetCopied, setResetCopied] = useState(false);
+  const [resetCopyFailed, setResetCopyFailed] = useState(false);
   const [confirming, setConfirming] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   // 创建请求进行中：按钮禁用 + 早退，避免连点重复 POST（每次都会生成不可回收的明文 Key）
@@ -350,6 +365,60 @@ function ApiKeysContent() {
   const quotaDialogRef = useDialogFocus<HTMLDivElement>(closeQuota, editingQuota !== null);
   const editDialogRef = useDialogFocus<HTMLDivElement>(closeEdit, editingKey !== null);
 
+  const openReset = (key: ApiKey) => {
+    resetGeneration.current += 1;
+    setResettingKey(key);
+    setResetResult(null);
+    setResetCopied(false);
+    setResetCopyFailed(false);
+    setError(null);
+  };
+
+  const closeReset = () => {
+    resetGeneration.current += 1;
+    setResettingKey(null);
+    setResetResult(null);
+    setResetCopied(false);
+    setResetCopyFailed(false);
+    setError(null);
+  };
+
+  const confirmReset = async () => {
+    if (!resettingKey || resettingRef.current) return;
+    resettingRef.current = true;
+    const generation = resetGeneration.current;
+    setResetting(true);
+    setError(null);
+    try {
+      const result = await resetApiKey(resettingKey.id);
+      if (mounted.current && resetGeneration.current === generation) {
+        setResetResult(result);
+        setResetCopied(false);
+        setResetCopyFailed(false);
+      }
+      await client.invalidateQueries({ queryKey: ["admin"] });
+    } catch (caught) {
+      if (mounted.current && resetGeneration.current === generation) {
+        setError(errorText(caught, "重置失败，请稍后重试。"));
+      }
+    } finally {
+      resettingRef.current = false;
+      if (mounted.current) setResetting(false);
+    }
+  };
+
+  const copyReset = async () => {
+    if (!resetResult) return;
+    const generation = resetGeneration.current;
+    const ok = await copyText(resetResult.api_key);
+    if (!mounted.current || resetGeneration.current !== generation) return;
+    setResetCopied(ok);
+    setResetCopyFailed(!ok);
+  };
+
+  const resetDialogRef = useDialogFocus<HTMLDivElement>(closeReset, resettingKey !== null);
+  const activePlainKey = created?.api_key ?? resetResult?.api_key ?? "";
+
   return (
     <div className="space-y-6" data-testid="api-keys-page">
       <PageHeader
@@ -358,8 +427,8 @@ function ApiKeysContent() {
         description="创建外部客户端（ChatGPT Next Web、LobeChat、Cursor 等）接入用的 Key。新 Key 可验证当前登录密码后再次查看；用量按 Key 归属用户统计。"
         icon={<KeyRound className="size-5" />}
       />
-      <OpenAIEntry apiKey={created?.api_key ?? ""} />
-      <AnthropicEntry apiKey={created?.api_key ?? ""} />
+      <OpenAIEntry apiKey={activePlainKey} />
+      <AnthropicEntry apiKey={activePlainKey} />
 
       <Panel
         title="我的 API Key"
@@ -397,7 +466,7 @@ function ApiKeysContent() {
       >
         {/* 删除 / 配额 / 编辑等列表内操作的失败提示：各对话框都没开时也要有落点，
             否则后端写好的原因（不存在 / 权限不足）根本没人看得到 */}
-        {error && !createOpen && !editingQuota && !editingKey && (
+        {error && !createOpen && !editingQuota && !editingKey && !resettingKey && (
           <div className="mb-3" role="alert" data-testid="api-keys-error">
             <Notice tone="danger">{error}</Notice>
           </div>
@@ -453,7 +522,7 @@ function ApiKeysContent() {
                   ? order === "asc" ? "ascending" : "descending" : "none"}>
                   用量 · {USAGE_WINDOW_LABELS[usageWindow]}
                 </TableHead>
-                <TableHead className="text-right md:w-36">操作</TableHead>
+                <TableHead className="text-right md:w-44">操作</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -469,6 +538,7 @@ function ApiKeysContent() {
                   onEdit={openEdit}
                   onEditQuota={openQuotaEditor}
                   onImport={setImporting}
+                  onReset={openReset}
                   onConfirmDelete={setConfirming}
                 />
               ))}
@@ -852,6 +922,100 @@ function ApiKeysContent() {
                 warning="深链含粘贴的 API Key 明文，勿分享、勿在不可信环境使用；关闭对话框后不再保留。"
               />
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* 列表行「重置」对话框：原 Key 立即作废并现场展示最新 Key，同时写入加密列供列表「查看」 */}
+      {resettingKey && (
+        <div
+          className="fixed inset-0 z-50 grid place-items-center bg-black/50 p-4 backdrop-blur-sm"
+          onClick={closeReset}
+        >
+          <div
+            ref={resetDialogRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label="重置 API Key"
+            data-testid="reset-key-dialog"
+            onClick={(event) => event.stopPropagation()}
+            className="max-h-[90vh] w-full max-w-lg animate-in overflow-y-auto rounded-xl border border-border bg-card p-5 shadow-xl fade-in-0 zoom-in-95"
+          >
+            <div className="mb-4 flex items-center justify-between">
+              <h2 className="flex items-center gap-2 text-sm font-semibold">
+                <RotateCw className="size-4 text-muted-foreground" />
+                重置 · {resettingKey.name || resettingKey.preview}
+              </h2>
+              <Button
+                size="icon"
+                variant="ghost"
+                aria-label="关闭"
+                data-testid="reset-key-close"
+                onClick={closeReset}
+              >
+                <X className="size-4" />
+              </Button>
+            </div>
+
+            {resetResult ? (
+              <div aria-live="polite">
+                <Notice tone="warn">
+                  已生成新的 API Key，原 Key 已立即失效。请复制保存最新 Key；关闭后也可在列表点击「查看」并验证当前登录密码随时查看最新 Key。
+                </Notice>
+                <div className="mt-3 flex items-center gap-3">
+                  <code
+                    data-testid="reset-key-plaintext"
+                    className="flex-1 break-all rounded-lg border border-input bg-muted/40 px-3 py-2 font-mono text-xs"
+                  >
+                    {resetResult.api_key}
+                  </code>
+                  <CopyButton label={resetCopied ? "已复制" : "复制"} onCopy={copyReset} />
+                  <Button size="sm" variant="ghost" onClick={closeReset}>
+                    我已保存
+                  </Button>
+                </div>
+                {resetCopyFailed && (
+                  <p className="mt-2 text-xs text-danger" data-testid="reset-key-copy-failed">
+                    浏览器不允许自动复制，请手动选中上方 Key 复制后再关闭。
+                  </p>
+                )}
+                <div className="mt-4 border-t border-border/70 pt-4">
+                  <CcSwitchImportButtons
+                    apiKey={resetResult.api_key}
+                    testidPrefix="reset-ccswitch"
+                    warning="深链含最新 API Key 明文，勿分享、勿在不可信环境使用；关闭对话框后不再保留。"
+                  />
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-4">
+                <Notice tone="warn">
+                  重置将为「{resettingKey.name || resettingKey.preview}」生成新的 API Key，原 Key（{resettingKey.preview}）将立即失效。绑定分组、渠道、白名单、配额及历史用量均保持不变。
+                </Notice>
+                <div aria-live="polite">
+                  {error && (
+                    <div role="alert">
+                      <Notice tone="danger">{error}</Notice>
+                    </div>
+                  )}
+                </div>
+                <div className="flex justify-end gap-2">
+                  <Button type="button" variant="ghost" onClick={closeReset}>
+                    取消
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="danger"
+                    disabled={resetting}
+                    data-testid="reset-key-confirm"
+                    onClick={() => void confirmReset()}
+                  >
+                    <RotateCw className="mr-1 size-3.5" />
+                    {resetting ? "重置中…" : "确认重置"}
+                  </Button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}

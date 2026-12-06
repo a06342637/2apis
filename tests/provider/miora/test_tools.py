@@ -703,6 +703,27 @@ def test_trailing_envelope_recovery_and_declared_tool_names():
         '{"content":null,"tool_calls":[{"name":"caller__read_file","arguments":{"path":"a.py"}}]}</s>',
         # 7. Missing final ']}' on nested object (observed 17:05:28 on deepseek-v4.1-flash)
         '{"content":null,"tool_calls":[{"name":"caller__read_file","arguments":{"path":"a.py"}}',
+        # 8. Unquoted hallucinated null field before }}] (observed 00:25:20 on gemini-3.8-flash)
+        (
+            '{"content": null, "tool_calls": [{"name": "caller__read_file", '
+            '"arguments": {"path": "a.py" compose_mode: null}}]}'
+        ),
+        # 9. CJK stray text between ']' and '}' (observed 22:25:27 on gemini-3.8-flash)
+        (
+            '{"content": null, "tool_calls": [{"name": "caller__read_file", '
+            '"arguments": {"path": "a.py"}}]轉換成 JSON}'
+        ),
+        # 10. Regurgitated prompt prose after '}]' without '}' (22:23:03 gemini-3.8-flash)
+        (
+            '{"content":null,"tool_calls":[{"name":"caller__read_file","arguments":{"path":"a.py"}}]'
+            ' switch to another caller function by printing a JSON tool_calls proposal ["pwsh"]'
+        ),
+        # 11. Combined extra '}' before ']' + CJK stray tail
+        '{"content":null,"tool_calls":[{"name":"caller__read_file","arguments":{"path":"a.py"}}}]}轉換',
+        # 12. tool_calls before content with trailing stop token, Python None, and trailing comma
+        '{"tool_calls":[{"name":"caller__read_file","arguments":{"path":"a.py",},},],"content":None}</s>',
+        # 13. Missing comma between string value and next property key
+        '{"content":null,"tool_calls":[{"name":"caller__read_file" "arguments":{"path":"a.py"}}]}',
     ],
 )
 def test_gemini_flash_envelope_tail_repairs_still_enforce_schema(malformed_envelope):
@@ -724,6 +745,51 @@ def test_missing_closers_handles_escaped_quotes_and_rejects_unterminated_or_deep
     assert _missing_closers('{"a": "unterminated') == ""
     assert _missing_closers("{{{{{") == ""
     assert _missing_closers("{]") == ""
+
+
+def test_structural_sanitizer_and_truncator_edge_cases():
+    from src.provider.miora.tools import (
+        _sanitize_outside_strings,
+        _tokenize_json_strings,
+        _truncate_after_envelope,
+    )
+
+    # Leading string at index 0, ending right at closing quote, and unterminated string
+    segs, unterm = _tokenize_json_strings('"abc"')
+    assert segs == [(True, '"abc"')] and unterm is False
+    assert _sanitize_outside_strings('{"a": "unterm') == '{"a": "unterm'
+
+    # _truncate_after_envelope non-brace start, escaped quote, and exact balanced object
+    assert _truncate_after_envelope("plain") is None
+    assert _truncate_after_envelope('{"a":"\\"x\\""}') is None
+    assert _truncate_after_envelope('{"a":"\\"x\\""} extra') == '{"a":"\\"x\\""}'
+
+    # Parallel calls missing comma + raw newline/tab + Python bool + unquoted null after dict
+    raw_combo = (
+        '{"content": null, "tool_calls": ['
+        '{"name": "read_file", "arguments": {"path": "line1\n\tline2"} compose_mode: null} '
+        '{"name": "search", "arguments": {"ok": True, "skip": False}}'
+        "]}"
+    )
+    ev = parse_response(raw_combo, payload(tool_choice="required"))
+    assert len(ev[0].tool_calls) == 2
+    assert json.loads(ev[0].tool_calls[0]["function"]["arguments"]) == {"path": "line1\n\tline2"}
+    assert json.loads(ev[0].tool_calls[1]["function"]["arguments"]) == {"ok": True, "skip": False}
+
+    # Quoted undeclared null field pruned on strict schema; undeclared non-null still rejected
+    quoted_null = (
+        '{"content":null,"tool_calls":[{"name":"read_file",'
+        '"arguments":{"path":"ok.py","compose_mode":null}}]}'
+    )
+    ev_null = parse_response(quoted_null, payload(tool_choice="required"))
+    assert json.loads(ev_null[0].tool_calls[0]["function"]["arguments"]) == {"path": "ok.py"}
+
+    with pytest.raises(UpstreamProtocolViolation):
+        # Required missing property with no null keys to prune
+        parse_response(
+            '{"content":null,"tool_calls":[{"name":"read_file","arguments":{}}]}',
+            payload(),
+        )
 
 
 def test_sibling_call_metadata_and_declared_property_merge():
