@@ -1,10 +1,23 @@
-# 2apis · v0.1.40
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/logo-light.svg" />
+    <img alt="Neon2API Logo" src="assets/logo-dark.svg" width="84" height="84" />
+  </picture>
+</p>
 
-基于 [RobbsLuo/coding2api](https://github.com/RobbsLuo/coding2api) 二次开发，保留原有渠道，新增 **Miora 多账号模型反代**。原项目作者与 MIT 许可证保留。
+<h1 align="center">Neon2API · v0.1.41</h1>
+
+**Neon2API** 是一款独立设计的多渠道 AI 模型聚合与统一调度网关，原生内置 **Miora 多账号模型池** 与十余路主流 AI 编程/对话渠道，对外提供标准 **OpenAI / Responses / Anthropic / Gemini** 兼容 API，支持公共凭证池、分组作用域锁定、自动选号轮换、API Key 原地重置与全链路可视化统计。
 
 ## 未发布
 
 - 添加凭证、完成 OAuth 登录或批量导入后，会自动查询额度。新增账号按顺序逐个查询，关闭导入窗口不影响后台查询。凭证页显示「额度查询中」，查到后自动显示余额；查询失败不按零余额处理，无额度接口的渠道仍显示「无探测」。账号标签可悬浮、聚焦或点击查看全文。
+
+## v0.1.41 Neon2API 品牌升级与亮暗自适应钛金图标
+
+- 全面启用全新独立品牌 **Neon2API**：同步更新管理台标题、登录页、首次使用向导、版本历史、后端 OpenAPI / 告警通知与 GitHub 文档表述（保留底层数据库、Cookie 与镜像路径完全兼容，老实例原地无感升级）。
+- 全新上线「钛金黑曜石 / 亮银钛金」双色自适应 `Neon` 品牌图标：管理台 `BrandMark` 联动亮/暗主题开关实时变亮或变暗，浏览器 `favicon.svg` 与 GitHub `README.md` 顶部图标（`assets/logo-dark.svg` / `assets/logo-light.svg`）均随系统亮暗模式自动切换。
 
 ## v0.1.40 Miora 括号前乱码字清洗与问题标题兜底
 
@@ -400,10 +413,10 @@ ACP 未提供原生采样与硬输出长度设置：`max_tokens` / `max_completi
 
 [![CI](https://github.com/a06342637/2apis/actions/workflows/ci.yml/badge.svg)](https://github.com/a06342637/2apis/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/a06342637/2apis)](https://github.com/a06342637/2apis/releases)
-[![License: MIT](https://img.shields.io/github/license/RobbsLuo/Coding2API)](LICENSE)
+[![License: MIT](https://img.shields.io/github/license/a06342637/2apis)](LICENSE)
 [![Image](https://img.shields.io/badge/image-ghcr.io%2Fa06342637%2F2apis-blue)](https://github.com/a06342637/2apis/pkgs/container/2apis)
 
-把十路渠道——**CodeBuddy**（国内 / 国际两个独立渠道）、**TRAE SOLO**、**OpenCode Zen**、**Kilo**、**Qoder**、**CodeArts**、**OfficeAce**、**小浣熊**、**灵犀**——外加可选的**通用 OpenAI 兼容上游**，封装成 OpenAI 兼容 API：公共凭证池、统一模型名与调度、按人用量统计。
+**Neon2API** 将 **Miora**、**CodeBuddy**（国内 / 国际两个独立渠道）、**TRAE SOLO**、**OpenCode Zen**、**Kilo**、**Qoder**、**CodeArts**、**OfficeAce**、**小浣熊**、**灵犀** 以及可选的**通用 OpenAI 兼容上游**，统一封装为标准 OpenAI / Responses / Anthropic / Gemini 兼容 API：公共凭证池、统一模型名与调度、按人用量统计。
 
 > [!WARNING]
 > 逆向接口，仅供学习研究，未做安全审计；公网部署需反向代理 + 鉴权 + IP 白名单。
@@ -470,7 +483,7 @@ docker compose up -d --build
 docker compose exec coding2api python scripts/create_user.py admin --role admin
 ```
 
-拉镜像：`docker compose pull`（或 `docker pull ghcr.io/a06342637/2apis:v0.1.40`，同时支持 Linux AMD64 / ARM64）。tag `v*` 推 main → `.github/workflows/publish.yml` → 发 `<tag>`、`:latest` 和 `:sha-<commit>`。有公网 IP 的 VPS 要 https → 见「[公网部署](#公网部署docker--caddy-自动-https)」。
+拉镜像：`docker compose pull`（或 `docker pull ghcr.io/a06342637/2apis:v0.1.41`，同时支持 Linux AMD64 / ARM64）。tag `v*` 推 main → `.github/workflows/publish.yml` → 发 `<tag>`、`:latest` 和 `:sha-<commit>`。有公网 IP 的 VPS 要 https → 见「[公网部署](#公网部署docker--caddy-自动-https)」。
 
 ## 用户与角色
 

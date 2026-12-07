@@ -20,7 +20,7 @@ function Brand() {
   return (
     <span className="flex min-w-0 items-center gap-2 font-semibold tracking-tight">
       <BrandMark className="size-7" />
-      <span className="truncate">Coding2API</span>
+      <span className="truncate">Neon2API</span>
     </span>
   );
 }
@@ -112,7 +112,7 @@ export function Layout({ session }: { session: SessionInfo }) {
               </ErrorBoundary>
             </main>
             <footer className="pt-6 pb-2 text-xs text-muted-foreground">
-              Coding2API · 仅供学习研究，未做安全审计
+              Neon2API · 多渠道 AI 模型聚合网关
             </footer>
           </div>
         </div>

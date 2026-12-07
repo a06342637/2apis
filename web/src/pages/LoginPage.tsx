@@ -9,7 +9,7 @@ const HIGHLIGHTS = [
   {
     icon: Boxes,
     title: "统一调度",
-    text: "CodeBuddy / TRAE / Qoder / CodeArts 与免费层汇入单一 OpenAI 兼容出口。",
+    text: "Miora / CodeBuddy / TRAE / Qoder / CodeArts 等多路渠道汇入单一 OpenAI 兼容出口。",
   },
   {
     icon: Zap,
@@ -60,7 +60,7 @@ export function LoginPage() {
         />
         <div className="relative flex items-center gap-2.5">
           <BrandMark className="size-9" />
-          <span className="text-lg font-semibold tracking-tight">Coding2API</span>
+          <span className="text-lg font-semibold tracking-tight">Neon2API</span>
         </div>
         <div className="relative max-w-md space-y-6">
           <p className="text-2xl leading-snug font-semibold tracking-tight">
@@ -81,7 +81,7 @@ export function LoginPage() {
           </ul>
         </div>
         <p className="relative text-xs text-muted-foreground">
-          仅供学习研究，未做安全审计。
+          Neon2API · 多账号模型池与统一协议网关。
         </p>
       </aside>
 

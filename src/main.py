@@ -1021,7 +1021,7 @@ def build_app(settings: Settings | None = None, *, providers: dict | None = None
             compress_stats.flush()
             db.close()
 
-    app = FastAPI(title="Coding2API", version=app_version(), lifespan=lifespan,
+    app = FastAPI(title="Neon2API", version=app_version(), lifespan=lifespan,
                   # API 结构不对外暴露：匿名可拉全量端点清单等于送侦察图。
                   # 本地调试需要 Swagger 时 ENABLE_DOCS=true 显式打开。
                   redoc_url=None,

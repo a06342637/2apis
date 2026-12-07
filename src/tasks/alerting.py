@@ -718,12 +718,12 @@ class AlertTask:
         if feishu:
             # 飞书自定义机器人文本消息；不带 detail（可能含内部标识）
             targets.append((feishu, json.dumps(
-                {"msg_type": "text", "content": {"text": f"Coding2API · {message}"}},
+                {"msg_type": "text", "content": {"text": f"Neon2API · {message}"}},
                 ensure_ascii=False).encode("utf-8")))
         slack = self._slack_url().strip()
         if slack:
             targets.append((slack, json.dumps(
-                {"text": f"Coding2API · {message}"}, ensure_ascii=False).encode("utf-8")))
+                {"text": f"Neon2API · {message}"}, ensure_ascii=False).encode("utf-8")))
         return targets
 
     async def _deliver_one(self, url: str, body: bytes, signature: str) -> str | None:

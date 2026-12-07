@@ -1,3 +1,4 @@
+import { useId } from "react";
 import { NavLink } from "react-router-dom";
 import {
   BarChart3,
@@ -61,28 +62,100 @@ export const ADMIN_NAV: NavItem[] = [
   { to: "/settings", label: "任务与配置", icon: SlidersHorizontal, badgeKey: "tasks" },
 ];
 
-/** 品牌标记：多路渠道管道汇聚进单一出口（Coding2API 的产品故事）。 */
+/** 品牌标记：Neon2API 钛金黑曜石徽标（随管理台亮/暗主题自动切换亮银与暗钛质感）。 */
 export function BrandMark({ className }: { className?: string }) {
+  const uid = useId().replace(/:/g, "");
   return (
     <span
       className={cn(
-        "grid place-items-center rounded-lg bg-primary text-primary-foreground",
+        "inline-flex shrink-0 items-center justify-center overflow-hidden rounded-lg shadow-sm",
         className,
       )}
       aria-hidden
     >
+      {/* 亮色主题：亮银钛金属质感 */}
       <svg
-        viewBox="0 0 16 16"
-        className="size-[60%]"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.5"
-        strokeLinecap="round"
+        viewBox="0 0 80 80"
+        className="size-full dark:hidden"
+        xmlns="http://www.w3.org/2000/svg"
       >
-        <path d="M2.5 3.5 6.5 8 2.5 12.5" />
-        <path d="M13.5 3.5 9.5 8l4 4.5" />
-        <path d="M6.5 8h4" />
-        <circle cx="8" cy="8" r="1.4" fill="currentColor" stroke="none" />
+        <defs>
+          <clipPath id={`${uid}-lc`}><rect width="80" height="80" rx="20" /></clipPath>
+          <linearGradient id={`${uid}-lm`} x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0%" stopColor="#FFFFFF" />
+            <stop offset="50%" stopColor="#F4F4F5" />
+            <stop offset="100%" stopColor="#E4E4E7" />
+          </linearGradient>
+          <linearGradient id={`${uid}-la`} x1="0" y1="0" x2="1" y2="0">
+            <stop offset="0%" stopColor="#0D9488" />
+            <stop offset="50%" stopColor="#0284C7" />
+            <stop offset="100%" stopColor="#4F46E5" />
+          </linearGradient>
+        </defs>
+        <g clipPath={`url(#${uid}-lc)`}>
+          <rect width="80" height="80" fill={`url(#${uid}-lm)`} />
+          <polygon points="0,0 56,0 18,80 0,80" fill="#FFFFFF" fillOpacity="0.65" />
+          <path d="M27 29L35 17H40.5L32.5 29H27Z" fill={`url(#${uid}-la)`} />
+          <path d="M39.5 29L47.5 17H53L45 29H39.5Z" fill="#18181B" fillOpacity="0.9" />
+          <text
+            x="40"
+            y="56"
+            textAnchor="middle"
+            fill="#18181B"
+            fontFamily="ui-sans-serif, system-ui, -apple-system, sans-serif"
+            fontSize="18.5"
+            fontWeight="800"
+            letterSpacing="0.4"
+          >
+            Neon
+          </text>
+          <rect x="29" y="63" width="22" height="2.4" rx="1.2" fill={`url(#${uid}-la)`} />
+        </g>
+        <rect x="1" y="1" width="78" height="78" rx="19" fill="none" stroke="#CBD5E1" strokeWidth="2" />
+      </svg>
+      {/* 暗色主题：黑曜石钛金属质感 */}
+      <svg
+        viewBox="0 0 80 80"
+        className="hidden size-full dark:block"
+        xmlns="http://www.w3.org/2000/svg"
+      >
+        <defs>
+          <clipPath id={`${uid}-dc`}><rect width="80" height="80" rx="20" /></clipPath>
+          <linearGradient id={`${uid}-dm`} x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0%" stopColor="#27272A" />
+            <stop offset="38%" stopColor="#111114" />
+            <stop offset="100%" stopColor="#070709" />
+          </linearGradient>
+          <linearGradient id={`${uid}-da`} x1="0" y1="0" x2="1" y2="0">
+            <stop offset="0%" stopColor="#5EEAD4" />
+            <stop offset="50%" stopColor="#38BDF8" />
+            <stop offset="100%" stopColor="#818CF8" />
+          </linearGradient>
+          <linearGradient id={`${uid}-dt`} x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor="#FAFAFA" />
+            <stop offset="100%" stopColor="#A1A1AA" />
+          </linearGradient>
+        </defs>
+        <g clipPath={`url(#${uid}-dc)`}>
+          <rect width="80" height="80" fill={`url(#${uid}-dm)`} />
+          <polygon points="0,0 56,0 18,80 0,80" fill="#FFFFFF" fillOpacity="0.1" />
+          <path d="M27 29L35 17H40.5L32.5 29H27Z" fill={`url(#${uid}-da)`} />
+          <path d="M39.5 29L47.5 17H53L45 29H39.5Z" fill="#FAFAFA" fillOpacity="0.92" />
+          <text
+            x="40"
+            y="56"
+            textAnchor="middle"
+            fill={`url(#${uid}-dt)`}
+            fontFamily="ui-sans-serif, system-ui, -apple-system, sans-serif"
+            fontSize="18.5"
+            fontWeight="800"
+            letterSpacing="0.4"
+          >
+            Neon
+          </text>
+          <rect x="29" y="63" width="22" height="2.4" rx="1.2" fill={`url(#${uid}-da)`} />
+        </g>
+        <rect x="1" y="1" width="78" height="78" rx="19" fill="none" stroke="#52525B" strokeWidth="2" />
       </svg>
     </span>
   );

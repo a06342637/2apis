@@ -5,8 +5,17 @@ export type ReleaseNote = {
   changes: readonly string[];
 };
 
-// Add one entry for every 2apis release. Grouping and ordering are derived from the version.
+// Add one entry for every Neon2API release. Grouping and ordering are derived from the version.
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
+  {
+    version: "0.1.41", title: "Neon2API 品牌升级与亮暗自适应钛金图标",
+    categories: ["品牌", "界面", "文档"],
+    changes: [
+      "全局项目名称升级为全新独立项目 Neon2API，同步更新顶栏、登录页、首次使用向导、告警通知、OpenAPI 标题及 GitHub 文档表述。",
+      "全新设计「钛金黑曜石 / 亮银钛金」Neon 双色自适应品牌图标：管理台 BrandMark 随亮/暗主题开关实时变亮或变暗，favicon 与 GitHub README 顶部图标同步自适应系统亮暗模式。",
+      "底层数据库、会话 Cookie、Docker 服务名与镜像路径保持完全兼容，已部署实例可无感原地升级。",
+    ],
+  },
   {
     version: "0.1.40", title: "Miora 括号前乱码字清洗与问题标题兜底",
     categories: ["Miora", "工具调用"],

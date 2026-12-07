@@ -99,7 +99,7 @@ function WizardGate({ username, onDismiss }: { username: string; onDismiss: () =
       >
         <div className="flex items-center gap-2">
           <Rocket className="size-4 text-muted-foreground" />
-          <h2 className="text-sm font-semibold">开始使用 Coding2API</h2>
+          <h2 className="text-sm font-semibold">开始使用 Neon2API</h2>
           <span className="ml-auto text-xs text-muted-foreground" data-testid="wizard-progress">
             第 {step + 1} / {STEPS.length} 步
           </span>

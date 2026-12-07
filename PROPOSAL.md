@@ -1,4 +1,9 @@
-# Coding2API 设计文档
+# Neon2API 设计文档
+
+## Neon2API v0.1.41 品牌升级与亮暗自适应钛金图标
+
+- 全量对外展示名称统一为独立项目 **Neon2API**（含 `web/index.html`、`Layout`、`LoginPage`、`FirstRunWizard`、`SystemReleaseHistory`、`FastAPI.title`、告警通知与 GitHub 文档），内部持久化文件名、会话 Cookie 与容器服务名保持兼容以确保平滑升级。
+- 新增 `assets/logo-dark.svg` 与 `assets/logo-light.svg`，并在 `web/public/favicon.svg`、`Sidebar.BrandMark` 及 `README.md` 顶部同步接入亮/暗双色自适应钛金 `Neon` 图标。
 
 ## 2apis v0.1.40 Miora 括号前乱码字清洗与问题标题兜底
 

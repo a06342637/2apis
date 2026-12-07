@@ -866,9 +866,9 @@ async def test_alert_task_delivers_feishu_and_slack_shapes(tmp_path):
     by_host = {host: body for host, body, _ in seen}
     feishu = by_host["open.feishu.cn"]
     assert feishu["msg_type"] == "text"
-    assert "Coding2API" in feishu["content"]["text"]
+    assert "Neon2API" in feishu["content"]["text"]
     slack = by_host["hooks.slack.example"]
-    assert set(slack) == {"text"} and "Coding2API" in slack["text"]
+    assert set(slack) == {"text"} and "Neon2API" in slack["text"]
     assert all(signature for _, _, signature in seen)
     await client.aclose()
     db.close()

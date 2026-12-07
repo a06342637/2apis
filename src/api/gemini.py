@@ -82,7 +82,7 @@ def create_router(services: Services) -> APIRouter:
                 {
                     "name": f"models/{item['id']}",
                     "displayName": item.get("name") or item["id"],
-                    "description": "Coding2API aggregated model",
+                    "description": "Neon2API aggregated model",
                     "supportedGenerationMethods": [
                         "generateContent", "streamGenerateContent", "countTokens"],
                 }

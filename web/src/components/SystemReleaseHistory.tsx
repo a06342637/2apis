@@ -12,7 +12,7 @@ export function SystemReleaseHistory({ currentVersion }: { currentVersion?: stri
   return (
     <Panel className="mt-4" title="版本历史">
       <p className="mb-3 text-xs leading-relaxed text-muted-foreground">
-        2apis 官方更新简介，从 v0.1.1 开始收录。展开版本系列和具体版本，查看每次更新。
+        Neon2API 官方更新简介，从 v0.1.1 开始收录。展开版本系列和具体版本，查看每次更新。
       </p>
       <div className="space-y-2">
         {GROUPS.map(({ series, releases, subgroups }) => (
