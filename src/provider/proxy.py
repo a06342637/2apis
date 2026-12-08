@@ -351,8 +351,8 @@ def get_egress_breaker() -> EgressBreaker:
 # 仍能复用热连接。**它替代不了 PING**——连接在请求中途死掉仍然靠超时兜底，
 # 真正的心跳探测需要自建 HTTP/2 传输层（见交付说明的降级建议）。
 UPSTREAM_KEEPALIVE_EXPIRY_SECONDS = 3.0
-UPSTREAM_MAX_CONNECTIONS = 100
-UPSTREAM_MAX_KEEPALIVE_CONNECTIONS = 20
+UPSTREAM_MAX_CONNECTIONS = 256
+UPSTREAM_MAX_KEEPALIVE_CONNECTIONS = 64
 UPSTREAM_LIMITS = httpx.Limits(
     max_connections=UPSTREAM_MAX_CONNECTIONS,
     max_keepalive_connections=UPSTREAM_MAX_KEEPALIVE_CONNECTIONS,

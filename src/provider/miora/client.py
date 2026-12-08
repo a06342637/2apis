@@ -63,7 +63,7 @@ from .tools import (
 
 API = "/api/ai"
 PROJECT_TITLE = "2apis API workspace"
-MAX_ACCOUNTS = 128
+MAX_ACCOUNTS = 1024
 MAX_TOOL_RESPONSE_CHARS = 8 * 1024 * 1024
 MAX_NATIVE_TOOL_ATTEMPTS = 16
 CHAT_QUEUE_TIMEOUT_SECONDS = 60.0
@@ -126,6 +126,7 @@ _NOOP_LITERAL_STDOUT_RE = re.compile(
 _NOOP_VERIFIED_STDOUT_RE = re.compile(r"\Astdout:\s*(?:\(empty\)|[a-z0-9_.:-]{1,24})\Z")
 _WINDOWS_WORKSPACE_WRITE_RE = re.compile(
     r"\A(?:successfully created and wrote to new file:\s*/workspace/[a-z]:/|"
+    r"successfully overwrote file:\s*/workspace/[a-z]:/|"
     r"the file /workspace/[a-z]:/\S+ has been updated\b)"
 )
 _UNKNOWN_TOOL_ITEM = re.compile(
@@ -172,7 +173,13 @@ def _is_noop_echo_notice(text: str, *, verified_cmd: bool = False) -> bool:
     )
 
 
-_PATH_ERROR_MARKERS = ("enoent", "no such file or directory", "does not exist", "not accessible")
+_PATH_ERROR_MARKERS = (
+    "enoent",
+    "no such file or directory",
+    "does not exist",
+    "not accessible",
+    "file has not been read yet",
+)
 
 
 def _is_tool_use_error_text(text: str) -> bool:

@@ -792,3 +792,60 @@ async def test_refusal_before_callbacks_marks_credit_exhaustion_candidate(
             _ = [frame async for frame in connection.rpc_frames(
                 "session/prompt", {"sessionId": "s"})]
     assert caught.value.may_be_credit_exhausted is expected
+
+
+async def test_finish_shielded_and_aenter_aexit_complete_cleanup_under_asyncio_cancel():
+    from contextlib import asynccontextmanager
+
+    from src.provider.miora.acp import _finish_shielded
+
+    # 1. _finish_shielded completes cleanup even when caller receives asyncio.CancelledError.
+    finished = False
+    started = asyncio.Event()
+
+    async def slow_cleanup():
+        nonlocal finished
+        started.set()
+        await asyncio.sleep(0.03)
+        finished = True
+
+    task = asyncio.create_task(_finish_shielded(slow_cleanup()))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert finished is True
+
+    # 2. __aenter__ cancelled before response assignment still closes underlying stream gen.
+    gen_closed = False
+
+    class _CancelBeforeYieldClient:
+        @asynccontextmanager
+        async def stream(self, *_a, **_kw):
+            nonlocal gen_closed
+            try:
+                await asyncio.sleep(10)
+                yield None  # pragma: no cover - cancelled before yielding
+            finally:
+                gen_closed = True
+
+    conn = AcpConnection(_CancelBeforeYieldClient(), URL, "tok")
+    enter_task = asyncio.create_task(conn.__aenter__())
+    await asyncio.sleep(0.01)
+    enter_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await enter_task
+    assert gen_closed is True
+
+    # 3. __aenter__ with non-generator context object (no .gen attr) safely skips gen.aclose().
+    class _OpaqueContext:
+        async def __aenter__(self):
+            raise RuntimeError("boom")
+
+    class _OpaqueClient:
+        def stream(self, *_a, **_kw):
+            return _OpaqueContext()
+
+    conn2 = AcpConnection(_OpaqueClient(), URL, "tok")
+    with pytest.raises(RuntimeError, match="boom"):
+        await conn2.__aenter__()

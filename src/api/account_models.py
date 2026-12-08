@@ -10,6 +10,8 @@ import time
 from dataclasses import replace
 from typing import Any
 
+import httpx
+
 from ..auth.access import model_allowed
 from ..db.crypto import CredentialDecryptError
 from ..engine.scheduler import Candidate, ErrorOutcome
@@ -23,7 +25,7 @@ from .model_merge import _build_aliases, _merge_provider, _model_label, _sort_ke
 
 logger = logging.getLogger(__name__)
 ACCOUNT_MODEL_TTL_SECONDS = 300
-MAX_ACCOUNT_MODEL_CACHES = 128
+MAX_ACCOUNT_MODEL_CACHES = 512
 # A cold session/load can exceed 8s. Keep it bounded beneath the HTTP deadline.
 MIORA_ACCOUNT_CATALOG_SECONDS = 20.0
 MIORA_CATALOG_TIMEOUT_RETRY_SECONDS = 15.0
@@ -128,7 +130,7 @@ async def account_model_tables(
                     table = previous[1] if previous is not None and same else {}
                     display = previous_display if previous is not None and same else {}
                     if candidate.provider == "miora" and isinstance(
-                        error, (TimeoutError, UpstreamProtocolViolation)
+                        error, (TimeoutError, UpstreamProtocolViolation, httpx.TimeoutException)
                     ):
                         # Do not mark a timed-out or broken-ACP refresh fresh for 5m.
                         now = (time.monotonic() + MIORA_CATALOG_TIMEOUT_RETRY_SECONDS

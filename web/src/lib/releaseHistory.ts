@@ -8,6 +8,15 @@ export type ReleaseNote = {
 // Add one entry for every Neon2API release. Grouping and ordering are derived from the version.
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: "0.1.42", title: "修复连接池 PoolTimeout 泄漏、Miora 工具收口与全新 Neon2API README",
+    categories: ["Miora", "稳定性", "工具调用", "文档"],
+    changes: [
+      "修复 AcpConnection 在 asyncio.timeout / TaskGroup 嵌套取消下清理被中断导致 httpcore 连接槽位永久泄漏引发全池 PoolTimeout 的问题；扩容 Miora 账号缓存至 1024、目录缓存至 512、连接池上限至 256，并将 httpx.TimeoutException 纳入短重试。",
+      "修复 Miora 并行工具调用之间漏写 }（},{\"name\":）、收尾多打 ]（}]}]}）、云端 Windows 假路径二次覆盖回执（Successfully overwrote file）及 File has not been read yet 报错。",
+      "重写精简全新独立项目 Neon2API 的 GitHub README 文档，去除冗长历史版本墙。",
+    ],
+  },
+  {
     version: "0.1.41", title: "Neon2API 品牌升级与亮暗自适应钛金图标",
     categories: ["品牌", "界面", "文档"],
     changes: [

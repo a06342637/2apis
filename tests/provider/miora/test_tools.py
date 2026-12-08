@@ -734,6 +734,11 @@ def test_trailing_envelope_recovery_and_declared_tool_names():
             '{"content": null, "tool_calls": [{"name": "caller__read_file", '
             '"arguments": {"path": "a.py"}}形]}'
         ),
+        # 16. Extra ']' before '}]' at tail (observed 02:51:20 on deepseek-v4.1-flash)
+        (
+            '{"content":null,"tool_calls":[{"name":"caller__read_file",'
+            '"arguments":{"path":"a.py"}}]}]}'
+        ),
     ],
 )
 def test_gemini_flash_envelope_tail_repairs_still_enforce_schema(malformed_envelope):
@@ -849,6 +854,17 @@ def test_structural_sanitizer_and_truncator_edge_cases():
     assert json.loads(ask_ev[0].tool_calls[0]["function"]["arguments"]) == {
         "questions": [{"id": "deploy_target", "header": "部署运行环境", "question": "部署运行环境"}]
     }
+
+    # Missing '}' closing first call's arguments before ',{"name":' (15:52:34 deepseek-v4.1-flash)
+    missing_mid_brace = (
+        '{"content":null,"tool_calls":['
+        '{"name":"caller__read_file","arguments":{"path":"a.py"},'
+        '{"name":"caller__search","arguments":{}}'
+        "]}"
+    )
+    mid_ev = parse_response(missing_mid_brace, payload(tool_choice="required"))
+    assert [c["function"]["name"] for c in mid_ev[0].tool_calls] == ["read_file", "search"]
+    assert json.loads(mid_ev[0].tool_calls[0]["function"]["arguments"]) == {"path": "a.py"}
 
 
 def test_sibling_call_metadata_and_declared_property_merge():

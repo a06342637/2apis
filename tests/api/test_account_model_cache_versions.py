@@ -114,7 +114,7 @@ def test_hot_catalog_limit_keeps_all_bound_accounts_usable_and_never_expands_sco
     network.fetch_models = catalog
     key = app.state.api_keys.create("root", "all bound", credential_ids=ids)
     tables = client.portal.call(account_model_tables, services, tuple(ids))
-    assert len(tables) == len(ids) == 129
+    assert len(tables) == len(ids) == MAX_ACCOUNT_MODEL_CACHES + 1
     assert all(tables[cid] for cid in ids)
     assert len(services.credential_model_cache) == MAX_ACCOUNT_MODEL_CACHES
     assert set(services.credential_model_cache) == set(services.credential_model_versions)
@@ -127,7 +127,9 @@ def test_hot_catalog_limit_keeps_all_bound_accounts_usable_and_never_expands_sco
     listing = client.get("/v1/models", headers=headers)
     assert listing.status_code == 200, listing.text
     assert {row["id"] for row in listing.json()["data"]} == {"model-account-0"}
-    assert fetched == [f"account-{index}" for index in range(129)] + ["account-0"]
+    assert fetched == [
+        f"account-{index}" for index in range(MAX_ACCOUNT_MODEL_CACHES + 1)
+    ] + ["account-0"]
     response = client.post("/v1/chat/completions", headers=headers,
         json={"model": "model-account-0@miora", "messages": [{"role": "user", "content": "hi"}]})
     assert response.status_code == 200, response.text
@@ -225,11 +227,13 @@ def test_parallel_miora_catalog_is_bounded_and_skips_stalled_account(miora_app, 
     assert len(attempted) == 3
 
 
-@pytest.mark.parametrize("failure_kind", ["timeout", "protocol"])
+@pytest.mark.parametrize("failure_kind", ["timeout", "protocol", "pool_timeout"])
 @pytest.mark.parametrize("warm", [False, True], ids=["cold", "stale"])
 def test_miora_catalog_timeout_retries_early_without_expanding_permissions(
     miora_app, monkeypatch, warm, failure_kind,
 ):
+    import httpx
+
     app, client, network = miora_app
     services = app.state.services
     cid, = add_accounts(services, 1)
@@ -248,6 +252,8 @@ def test_miora_catalog_timeout_retries_early_without_expanding_permissions(
             raise TimeoutError
         if outcome == "protocol":
             raise UpstreamProtocolViolation("Miora ACP 建链超时")
+        if outcome == "pool_timeout":
+            raise httpx.PoolTimeout("pool exhausted")
         return [old, blocked] if outcome == "initial" else [refreshed]
 
     network.fetch_models = catalog

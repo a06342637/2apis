@@ -9,6 +9,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from asyncio import ensure_future as _ensure_future
+from asyncio import shield as _shield
 from collections.abc import AsyncIterator
 from contextlib import aclosing, suppress
 from dataclasses import dataclass
@@ -97,6 +99,20 @@ def _check_callback_ack(frame: dict, is_callback_reply: bool) -> None:
         raise UpstreamProtocolViolation("Miora ACP did not acknowledge the callback reply")
 
 
+async def _finish_shielded(awaitable: Any) -> None:
+    """Ensure stream cleanup completes even under asyncio.timeout / TaskGroup cancellation."""
+    task = _ensure_future(awaitable)
+    cancelled = False
+    with CancelScope(shield=True):
+        while not task.done():
+            try:
+                await _shield(task)
+            except asyncio.CancelledError:
+                cancelled = True
+    if cancelled:
+        raise asyncio.CancelledError
+
+
 class AcpConnection:
     """单请求连接；关闭只释放连接，不删除项目、运行时或会话。"""
 
@@ -140,22 +156,36 @@ class AcpConnection:
         except TimeoutError as error:
             raise UpstreamProtocolViolation("Miora ACP 建链超时") from error
         finally:
-            if not entered and response is not None:
-                with CancelScope(shield=True):
-                    await self._context.__aexit__(None, None, None)
+            if not entered and self._context is not None:
+                context, self._context = self._context, None
+                if response is not None:
+                    await _finish_shielded(context.__aexit__(None, None, None))
+                else:
+                    gen = getattr(context, "gen", None)
+                    if gen is not None:
+                        await _finish_shielded(gen.aclose())
 
     async def __aexit__(self, exc_type, exc, traceback) -> None:
-        # ASGI scope 会重复取消 await；先关闭本地流和远端连接再归还账号名额。
-        with CancelScope(shield=True):
-            if self._reader is not None:
-                self._reader.cancel()
-                with suppress(asyncio.CancelledError):
-                    await self._reader
-            if self._context is not None:
-                await self._context.__aexit__(exc_type, exc, traceback)
+        # ASGI scope / asyncio.timeout / TaskGroup 会重复取消 await；必须屏蔽取消
+        # 完成本地流关闭（归还 httpcore 连接池槽位），避免长期运行后耗尽 PoolTimeout。
+        context, self._context = self._context, None
+
+        async def _cleanup() -> None:
+            try:
+                if self._reader is not None:
+                    self._reader.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await self._reader
+            finally:
+                if context is not None:
+                    await context.__aexit__(exc_type, exc, traceback)
             if "Acp-Connection-Id" in self.headers:
                 with suppress(httpx.HTTPError):
-                    await self.control_client.delete(self.endpoint, headers=self.headers, timeout=5)
+                    await self.control_client.delete(
+                        self.endpoint, headers=self.headers, timeout=5
+                    )
+
+        await _finish_shielded(_cleanup())
 
     async def _read(self, response: httpx.Response) -> None:
         try:
@@ -368,7 +398,7 @@ class AcpConnection:
             self._active_method = ""
             task.cancel()
             with suppress(asyncio.CancelledError):
-                await task
+                await _finish_shielded(task)
 
     async def call(self, method: str, params: dict) -> dict:
         result: dict | None = None

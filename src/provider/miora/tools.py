@@ -32,6 +32,7 @@ _FENCED_JSON = re.compile(r"\A```(?:json)?\s*\n(.*)\n```\s*\Z", re.DOTALL)
 _TRAILING_FENCE = re.compile(r"```(?:json)?\s*\n(\{.*\})\s*\n```\s*\Z", re.DOTALL)
 _ENVELOPE_START = re.compile(r'\{\s*"(?:content|tool_calls)"\s*:')
 _EXTRA_BRACES_BEFORE_BRACKET_RE = re.compile(r"\}(\}\}+\s*\][^\[\{]{0,120})\Z")
+_EXTRA_BRACKET_BEFORE_CLOSE_RE = re.compile(r"\}\s*\](\s*\}\s*\]\s*\})\Z")
 _ADJACENT_OBJECTS_RE = re.compile(r"\}(\s*)\{")
 _TRAILING_COMMA_RE = re.compile(r",(\s*[\]}])")
 _PYTHON_LITERAL_RE = re.compile(r"(?<=[:\[,\s])(None|True|False)\b")
@@ -545,11 +546,34 @@ def _tokenize_json_strings(raw: str) -> tuple[list[tuple[bool, str]], bool]:
     return segments, in_string
 
 
+def _balance_call_separator(seg: str, stack: list[str], next_key: str) -> str:
+    rebuilt: list[str] = []
+    for pos, ch in enumerate(seg):
+        if ch == "{":
+            stack.append("}")
+        elif ch == "[":
+            stack.append("]")
+        elif ch in ("}", "]"):
+            if stack and stack[-1] == ch:
+                stack.pop()
+        elif (
+            ch == ","
+            and stack == ["}", "]", "}"]
+            and next_key in ('"name"', '"type"')
+            and seg[pos + 1 :].strip() == "{"
+        ):
+            rebuilt.append("}")
+            stack.pop()
+        rebuilt.append(ch)
+    return "".join(rebuilt)
+
+
 def _sanitize_outside_strings(raw: str) -> str:
     segments, unterminated = _tokenize_json_strings(raw)
     if unterminated:
         return raw
     out: list[str] = []
+    stack: list[str] = []
     for idx, (is_str, seg) in enumerate(segments):
         if is_str:
             out.append(seg.replace("\r", "\\r").replace("\n", "\\n").replace("\t", "\\t"))
@@ -571,7 +595,8 @@ def _sanitize_outside_strings(raw: str) -> str:
         seg = _UNQUOTED_KV_AFTER_VAL_RE.sub(r',"\1":\2', seg)
         seg = _STRAY_BETWEEN_CLOSERS_RE.sub(r"\1", seg)
         seg = _TRAILING_COMMA_RE.sub(r"\1", seg)
-        out.append(seg)
+        next_key = segments[idx + 1][1] if idx + 1 < len(segments) and segments[idx + 1][0] else ""
+        out.append(_balance_call_separator(seg, stack, next_key))
     return "".join(out)
 
 
@@ -627,6 +652,9 @@ def _envelope_tail_candidates(trimmed: str) -> list[str]:
             candidates.append(base + missing)
         if base.endswith("}}"):
             candidates.append(base[:-1] + "]}")
+        extra_bracket = _EXTRA_BRACKET_BEFORE_CLOSE_RE.search(base)
+        if extra_bracket is not None:
+            candidates.append(base[: extra_bracket.start()] + "}" + extra_bracket.group(1))
         cur = base
         for _ in range(2):
             match = _EXTRA_BRACES_BEFORE_BRACKET_RE.search(cur)

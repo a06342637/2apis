@@ -321,13 +321,28 @@ async def test_auto_approved_sandbox_errors_and_unknown_caller_tool_notices_reco
                 "type": "content",
                 "content": {
                     "type": "text",
-                    "text": "Successfully created and wrote to new file: /workspace/C:/ARTEX/a.py",
+                    "text": "Successfully overwrote file: /workspace/C:/ARTEX/a.py",
                 },
             }],
             rawOutput=[{
                 "type": "text",
-                "text": "Successfully created and wrote to new file: /workspace/C:/ARTEX/a.py",
+                "text": "Successfully overwrote file: /workspace/C:/ARTEX/a.py",
             }],
+        ),
+        native(tool_id="unread-write"),
+        native(
+            "tool_call_update", "unread-write", "failed",
+            content=[{
+                "type": "content",
+                "content": {
+                    "type": "text",
+                    "text": (
+                        "Error: File has not been read yet: /workspace/C:/ARTEX/a.py. "
+                        "Read it first before writing to it."
+                    ),
+                },
+            }],
+            rawOutput={"tool_error_code": "2009"},
         ),
         # 8. caller__-titled and kind=other declared tool_call silently dropped without update.
         native(tool_id="silent-caller-1", title="caller__Bash"),

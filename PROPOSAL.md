@@ -1,5 +1,11 @@
 # Neon2API 设计文档
 
+## Neon2API v0.1.42 修复连接池 PoolTimeout 泄漏、Miora 工具收口与全新 README
+
+- `miora.acp._finish_shielded` 使用 `asyncio.shield` 配合 `anyio.CancelScope(shield=True)` 保护 `__aenter__` 异常清理、`__aexit__` 本地流关闭与 `rpc_frames` 后台 `_post` 任务收尾，杜绝 `asyncio.timeout` / `TaskGroup` 嵌套取消中断 `response.aclose()` 造成的 `httpcore` 连接池槽位永久泄漏；同时将 `MAX_ACCOUNTS` 提至 `1024`、`MAX_ACCOUNT_MODEL_CACHES` 提至 `512`、`UPSTREAM_MAX_CONNECTIONS` 提至 `256`，并将 `httpx.TimeoutException` 纳入 Miora 目录短重试。
+- `miora.tools` 新增并行工具间缺失 `}` 补全（`_balance_call_separator` 修复 `},{"name":`）及收尾多余 `]` 清理（`_EXTRA_BRACKET_BEFORE_CLOSE_RE` 修复 `}]}]}`）；`miora.client` 同步覆盖云端 Windows 假路径二次覆盖提示（`Successfully overwrote file: /workspace/<盘符>:/`）及 `Error: File has not been read yet` 空沙箱错误。
+- 重写精简 GitHub `README.md` 为独立现代项目 **Neon2API** 首页。
+
 ## Neon2API v0.1.41 品牌升级与亮暗自适应钛金图标
 
 - 全量对外展示名称统一为独立项目 **Neon2API**（含 `web/index.html`、`Layout`、`LoginPage`、`FirstRunWizard`、`SystemReleaseHistory`、`FastAPI.title`、告警通知与 GitHub 文档），内部持久化文件名、会话 Cookie 与容器服务名保持兼容以确保平滑升级。
