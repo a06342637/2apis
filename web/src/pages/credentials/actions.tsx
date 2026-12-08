@@ -41,6 +41,7 @@ export interface ActionsDeps {
   setCheckinLog: (next: CheckinLogState | null) => void;
   setLimitsFor: (id: string) => void;
   setTagsFor: (id: string) => void;
+  setGroupsFor?: (id: string) => void;
   setNicknameFor: (id: string) => void;
   setRefreshFor: (id: string) => void;
   setWeightFor: (id: string) => void;
@@ -63,6 +64,7 @@ export interface Actions {
   checkinLog: (credential: Credential) => void;
   limits: (credential: Credential) => void;
   tags: (credential: Credential) => void;
+  groups?: (credential: Credential) => void;
   nickname: (credential: Credential) => void;
   refreshCredential: (credential: Credential) => void;
   weight: (credential: Credential) => void;
@@ -85,6 +87,7 @@ export function buildActions(deps: ActionsDeps): Actions {
     setCheckinLog,
     setLimitsFor,
     setTagsFor,
+    setGroupsFor,
     setNicknameFor,
     setRefreshFor,
     setWeightFor,
@@ -242,6 +245,7 @@ export function buildActions(deps: ActionsDeps): Actions {
     // 只开对话框；保存与刷新由对话框自己回调（见 CredentialLimitsDialog）
     limits: (credential) => setLimitsFor(credential.id),
     tags: (credential) => setTagsFor(credential.id),
+    groups: (credential) => setGroupsFor?.(credential.id),
     nickname: (credential) => setNicknameFor(credential.id),
     weight: (credential) => setWeightFor(credential.id),
     // 单条导出：文件内容与「批量导入」的条目同形，可原样再导入。

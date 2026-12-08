@@ -1,9 +1,10 @@
 import type { ReactNode } from "react";
-import type { Credential, TosRisk } from "../../api/types";
+import type { Credential, CredentialGroup, TosRisk } from "../../api/types";
 import { AddCredentialDialog } from "../../components/AddCredentialDialog";
 import { BatchImportDialog } from "../../components/BatchImportDialog";
 import { CredentialLimitsDialog } from "../../components/CredentialLimitsDialog";
 import { CredentialLoginSecretDialog } from "../../components/CredentialLoginSecretDialog";
+import { CredentialMoveGroupsDialog } from "../../components/CredentialMoveGroupsDialog";
 import { CredentialNicknameDialog } from "../../components/CredentialNicknameDialog";
 import { CredentialRefreshDialog } from "../../components/CredentialRefreshDialog";
 import { CredentialTagsDialog } from "../../components/CredentialTagsDialog";
@@ -24,6 +25,11 @@ export function CredentialDialogs({
   setLimitsFor,
   tagsCredential,
   setTagsFor,
+  groupsCredential,
+  setGroupsFor,
+  accountGroups,
+  groupsLoading,
+  onRetryGroups,
   nicknameCredential,
   setNicknameFor,
   onNicknameSaved,
@@ -55,6 +61,11 @@ export function CredentialDialogs({
   setLimitsFor: (id: string | null) => void;
   tagsCredential: Credential | null;
   setTagsFor: (id: string | null) => void;
+  groupsCredential?: Credential | null;
+  setGroupsFor?: (id: string | null) => void;
+  accountGroups?: CredentialGroup[];
+  groupsLoading?: boolean;
+  onRetryGroups?: () => Promise<CredentialGroup[] | undefined>;
   nicknameCredential: Credential | null;
   setNicknameFor: (id: string | null) => void;
   onNicknameSaved: () => void;
@@ -113,6 +124,23 @@ export function CredentialDialogs({
             void refresh();
           }}
           onError={(message) => showError(message)}
+        />
+      )}
+
+      {canWrite && groupsCredential && setGroupsFor && onRetryGroups && (
+        <CredentialMoveGroupsDialog
+          key={groupsCredential.id}
+          credential={groupsCredential}
+          groups={accountGroups}
+          loading={Boolean(groupsLoading)}
+          onRetry={onRetryGroups}
+          onClose={() => setGroupsFor(null)}
+          onSaved={(message) => {
+            setGroupsFor(null);
+            showNotice(message);
+            onGroupsChanged?.();
+            void refresh();
+          }}
         />
       )}
 

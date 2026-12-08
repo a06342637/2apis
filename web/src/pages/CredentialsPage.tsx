@@ -93,6 +93,7 @@ export function CredentialsPage() {
   const [limitsFor, setLimitsFor] = useState<string | null>(null);
   // 标签编辑对话框：同样存 id，取最新快照
   const [tagsFor, setTagsFor] = useState<string | null>(null);
+  const [groupsFor, setGroupsFor] = useState<string | null>(null);
   const [nicknameFor, setNicknameFor] = useState<string | null>(null);
   const [refreshFor, setRefreshFor] = useState<string | null>(null);
   // 调度权重对话框：同样存 id，取最新快照
@@ -459,6 +460,7 @@ export function CredentialsPage() {
     setCheckinLog,
     setLimitsFor,
     setTagsFor,
+    setGroupsFor,
     setNicknameFor,
     setRefreshFor,
     setWeightFor,
@@ -648,6 +650,14 @@ export function CredentialsPage() {
         setLimitsFor={setLimitsFor}
         tagsCredential={tagsCredential}
         setTagsFor={setTagsFor}
+        groupsCredential={credentials.find((item) => item.id === groupsFor) ?? null}
+        setGroupsFor={setGroupsFor}
+        accountGroups={accountGroups}
+        groupsLoading={accountGroupsQuery.isLoading}
+        onRetryGroups={async () => {
+          const result = await accountGroupsQuery.refetch();
+          return result.isError ? undefined : result.data?.groups;
+        }}
         nicknameCredential={nicknameCredential}
         setNicknameFor={setNicknameFor}
         onNicknameSaved={() => {

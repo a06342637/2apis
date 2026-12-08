@@ -19,10 +19,32 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
+from contextlib import suppress
+
 import httpx
 
 from ..request_context import get_credential_id
 from .proxy import SHORT_TIMEOUT, STREAM_TIMEOUT, build_client, credential_proxy
+
+logger = logging.getLogger(__name__)
+
+
+def _pool_snapshot(client: httpx.AsyncClient) -> str:
+    """Summarize httpcore pool state for PoolTimeout diagnostics."""
+    pool = getattr(getattr(client, "_transport", None), "_pool", None)
+    connections = getattr(pool, "_connections", None)
+    requests = getattr(pool, "_requests", None)
+    if connections is None or requests is None:
+        return "pool=unknown"
+    idle = sum(1 for conn in connections if conn.is_idle())
+    closed = sum(1 for conn in connections if conn.is_closed())
+    active = len(connections) - idle - closed
+    return (
+        f"connections={len(connections)} active={active} idle={idle} "
+        f"closed={closed} queued={len(requests)}"
+    )
 
 
 class LazyClients:
@@ -73,6 +95,33 @@ class LazyClients:
         if self._short_client is not None:
             return self._short_client
         return self._pooled(SHORT_TIMEOUT, "short")
+
+    async def _recycle_pooled(
+        self, kind: str, failed_client: httpx.AsyncClient
+    ) -> bool:
+        """Drop a PoolTimeout-exhausted pooled client so subsequent requests recover."""
+        pools: dict[tuple[str, str | None], httpx.AsyncClient] | None = getattr(
+            self, "_pools", None
+        )
+        if not pools:
+            return False
+        matched_key: tuple[str, str | None] | None = None
+        for key, candidate in pools.items():
+            if key[0] == kind and candidate is failed_client:
+                matched_key = key
+                break
+        if matched_key is None:
+            return False
+        pools.pop(matched_key)
+        logger.warning(
+            "回收耗尽的连接池 kind=%s proxy=%s %s",
+            kind,
+            bool(matched_key[1]),
+            _pool_snapshot(failed_client),
+        )
+        with suppress(Exception, TimeoutError):
+            await asyncio.wait_for(failed_client.aclose(), timeout=2.0)
+        return True
 
     async def aclose(self) -> None:
         """释放全部池（默认池 + 各出口池）；从未建立的跳过。"""

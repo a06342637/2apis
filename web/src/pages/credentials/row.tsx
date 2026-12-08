@@ -3,6 +3,7 @@ import {
   CalendarCheck,
   Cookie,
   Download,
+  FolderInput,
   Gauge,
   HeartPulse,
   History,
@@ -470,6 +471,11 @@ export function Row({
                       <Tag className="size-4" />
                       {credential.tags.length ? "编辑标签" : "设置标签"}
                     </DropdownMenuItem>
+                    {actions.groups && (
+                      <DropdownMenuItem onSelect={() => actions.groups?.(credential)}>
+                        <FolderInput className="size-4" /> 调整分组
+                      </DropdownMenuItem>
+                    )}
                     <DropdownMenuItem
                       onSelect={() => actions.weight(credential)}
                       title="只调整同健康档内的选号次序：正数越优先、负数当备用，不会把不可用的号顶上来"

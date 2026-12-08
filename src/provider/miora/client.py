@@ -659,23 +659,37 @@ class MioraClient(LazyClients):
                                  **retry_hints(response.headers, body=body_bytes))
         return data.get("data", data)
 
+    async def _open_connection(
+        self, endpoint: str, token: str
+    ) -> tuple[AcpConnection, httpx.AsyncClient, httpx.AsyncClient]:
+        stream, rpc, control = self._stream, self._rpc, self._control
+        connection = AcpConnection(
+            stream, endpoint, token, post_client=rpc, control_client=control
+        )
+        try:
+            await connection.__aenter__()
+        except httpx.PoolTimeout:
+            await self._recycle_pooled("stream", stream)
+            raise
+        return connection, rpc, control
+
     @asynccontextmanager
     async def _connection(self, credential: MioraCredential, account: _Account,
                           endpoint: str, token: str) -> AsyncIterator[AcpConnection]:
-        connection = AcpConnection(self._stream, endpoint, token, post_client=self._rpc,
-                                   control_client=self._control)
         try:
-            await connection.__aenter__()
+            connection, rpc, control = await self._open_connection(endpoint, token)
         except AcpHTTPError as error:
             if error.status != 401:
                 raise
             # 仅重开尚未发 prompt 的连接；不重放可能已计费的推理。
             endpoint, token = await self._runtime(credential, account)
-            connection = AcpConnection(self._stream, endpoint, token, post_client=self._rpc,
-                                       control_client=self._control)
-            await connection.__aenter__()
+            connection, rpc, control = await self._open_connection(endpoint, token)
         try:
             yield connection
+        except httpx.PoolTimeout:
+            await self._recycle_pooled("miora-rpc", rpc)
+            await self._recycle_pooled("miora-control", control)
+            raise
         finally:
             await connection.__aexit__(None, None, None)
 
