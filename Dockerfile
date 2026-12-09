@@ -1,6 +1,6 @@
 # 多阶段构建：前端产物 + Python 运行时
 # 基础镜像按 digest 固定：浮动 tag 会在上游重建时静默换掉运行时，构建不可复现。
-FROM node:26-alpine@sha256:6bd9ab43c0ec0190ca7b2d193906cb8b7edf6e7f4afa43ddeccd6452710bffb5 AS web
+FROM node:26-alpine@sha256:454d0b047f8c94058fee4e5c4c05c6ff84eb61989321c334cbb6f343f295a9eb AS web
 WORKDIR /web
 # 小内存主机更新构建避免 V8 按宿主 RAM 自行扩张堆；限制仅作用于前端构建阶段。
 ENV NODE_OPTIONS=--max-old-space-size=192
