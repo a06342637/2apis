@@ -112,7 +112,8 @@ async def account_model_tables(
                     table = {lower: model for lower, model in display.items()
                              if model.account_available is not False}
                 except Exception as error:  # noqa: BLE001 - 单账号失败不能扩大账号范围
-                    logger.warning("绑定账号目录拉取失败 %s: %s", account_id, type(error).__name__)
+                    detail = str(error) or type(error).__name__
+                    logger.warning("绑定账号目录拉取失败 %s: %s", account_id, detail)
                     body = getattr(error, "body", None)
                     resolver = getattr(provider, "disabled_reason", None)
                     reason = (

@@ -782,6 +782,7 @@ class MioraClient(LazyClients):
                 async with self._connection(credential, account, endpoint, token) as connection:
                     loaded = await self._initialize(connection, account.catalog_session_id)
             except (UpstreamProtocolViolation, AcpHTTPError):
+                # 目录会话失败大概率是上游 runtime 状态坏了：强制重建，下次拉取走新会话。
                 account.catalog_session_id = ""
                 account.runtime_id = ""
                 raise
