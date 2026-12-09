@@ -1,6 +1,6 @@
 [project]
 name = "coding2api"
-version = "0.1.44"
+version = "0.1.45"
 description = "Neon2API — 多渠道 AI 模型聚合网关，内置 Miora 多账号模型池，提供 OpenAI / Responses / Anthropic / Gemini 兼容 API"
 readme = "README.md"
 requires-python = ">=3.12"

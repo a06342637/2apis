@@ -67,6 +67,14 @@ async def test_recycle_pooled_drops_exhausted_client_and_ignores_stale() -> None
     # 重复回收同一旧引用不会误伤新池
     assert await holder._recycle_pooled("stream", first) is False
     assert holder._stream is second
+
+    # 仍有活跃连接时不强制 aclose()，避免打断在途请求
+    second._transport._pool._connections.append(_FakeConn(idle=False, closed=False))
+    assert await holder._recycle_pooled("stream", second) is True
+    assert not second.is_closed
+    assert holder._stream is not second
+    second._transport._pool._connections.clear()
+    await second.aclose()
     await holder.aclose()
 
 
@@ -128,3 +136,20 @@ async def test_miora_connection_recycles_rpc_and_control_pools_on_body_pool_time
     assert client._rpc is not first_rpc
     assert client._control is not first_control
     await client.aclose()
+
+
+async def test_acp_post_cleans_up_when_aenter_fails_without_gen() -> None:
+    from src.provider.miora.acp import AcpConnection
+
+    class _NoGenContext:
+        async def __aenter__(self):
+            raise httpx.ConnectError("boom")
+
+        async def __aexit__(self, *args):  # pragma: no cover - __aenter__ raises
+            return None
+
+    fake_client = SimpleNamespace(stream=lambda *a, **k: _NoGenContext())
+    conn = AcpConnection(fake_client, "https://x.sandbox.cloudstudio.club/acp", "tok")  # type: ignore[arg-type]
+    await conn._post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+    err = await conn._queue.get()
+    assert isinstance(err, httpx.ConnectError)

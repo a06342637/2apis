@@ -31,19 +31,28 @@ from .proxy import SHORT_TIMEOUT, STREAM_TIMEOUT, build_client, credential_proxy
 logger = logging.getLogger(__name__)
 
 
-def _pool_snapshot(client: httpx.AsyncClient) -> str:
-    """Summarize httpcore pool state for PoolTimeout diagnostics."""
+def _pool_stats(client: httpx.AsyncClient) -> tuple[int, int, int, int, int] | None:
+    """Return (total, active, idle, closed, queued) for an httpcore pool, or None."""
     pool = getattr(getattr(client, "_transport", None), "_pool", None)
     connections = getattr(pool, "_connections", None)
     requests = getattr(pool, "_requests", None)
     if connections is None or requests is None:
-        return "pool=unknown"
+        return None
     idle = sum(1 for conn in connections if conn.is_idle())
     closed = sum(1 for conn in connections if conn.is_closed())
     active = len(connections) - idle - closed
+    return len(connections), active, idle, closed, len(requests)
+
+
+def _pool_snapshot(client: httpx.AsyncClient) -> str:
+    """Summarize httpcore pool state for PoolTimeout diagnostics."""
+    stats = _pool_stats(client)
+    if stats is None:
+        return "pool=unknown"
+    total, active, idle, closed, queued = stats
     return (
-        f"connections={len(connections)} active={active} idle={idle} "
-        f"closed={closed} queued={len(requests)}"
+        f"connections={total} active={active} idle={idle} "
+        f"closed={closed} queued={queued}"
     )
 
 
@@ -99,7 +108,7 @@ class LazyClients:
     async def _recycle_pooled(
         self, kind: str, failed_client: httpx.AsyncClient
     ) -> bool:
-        """Drop a PoolTimeout-exhausted pooled client so subsequent requests recover."""
+        """Drop a PoolTimeout-exhausted pooled client so new requests recover safely."""
         pools: dict[tuple[str, str | None], httpx.AsyncClient] | None = getattr(
             self, "_pools", None
         )
@@ -113,14 +122,18 @@ class LazyClients:
         if matched_key is None:
             return False
         pools.pop(matched_key)
+        stats = _pool_stats(failed_client)
+        active = stats[1] if stats is not None else 0
         logger.warning(
             "回收耗尽的连接池 kind=%s proxy=%s %s",
             kind,
             bool(matched_key[1]),
             _pool_snapshot(failed_client),
         )
-        with suppress(Exception, TimeoutError):
-            await asyncio.wait_for(failed_client.aclose(), timeout=2.0)
+        # 仍有在途请求时不立即强制 aclose()，避免把健康在途请求打成 RuntimeError(client closed)。
+        if active == 0:
+            with suppress(Exception, TimeoutError):
+                await asyncio.wait_for(failed_client.aclose(), timeout=2.0)
         return True
 
     async def aclose(self) -> None:

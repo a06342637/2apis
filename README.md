@@ -69,7 +69,7 @@
 
 ### 方式一：Docker Compose（推荐）
 
-支持 Linux AMD64 / ARM64，镜像托管于 GHCR（`docker pull ghcr.io/a06342637/2apis:v0.1.44`）：
+支持 Linux AMD64 / ARM64，镜像托管于 GHCR（`docker pull ghcr.io/a06342637/2apis:v0.1.45`）：
 
 ```bash
 cat > .env <<'EOF'

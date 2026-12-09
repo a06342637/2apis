@@ -112,7 +112,11 @@ async def account_model_tables(
                     table = {lower: model for lower, model in display.items()
                              if model.account_available is not False}
                 except Exception as error:  # noqa: BLE001 - 单账号失败不能扩大账号范围
-                    detail = str(error) or type(error).__name__
+                    detail = (
+                        f"{type(error).__name__}: {error}"
+                        if isinstance(error, UpstreamProtocolViolation) and str(error)
+                        else type(error).__name__
+                    )
                     logger.warning("绑定账号目录拉取失败 %s: %s", account_id, detail)
                     body = getattr(error, "body", None)
                     resolver = getattr(provider, "disabled_reason", None)
@@ -131,9 +135,9 @@ async def account_model_tables(
                     table = previous[1] if previous is not None and same else {}
                     display = previous_display if previous is not None and same else {}
                     if candidate.provider == "miora" and isinstance(
-                        error, (TimeoutError, UpstreamProtocolViolation, httpx.TimeoutException)
+                        error, (TimeoutError, httpx.TimeoutException)
                     ):
-                        # Do not mark a timed-out or broken-ACP refresh fresh for 5m.
+                        # 仅对瞬时超时做 15s 快速重试；协议异常走 5m TTL，避免打爆目录槽位。
                         now = (time.monotonic() + MIORA_CATALOG_TIMEOUT_RETRY_SECONDS
                                - ACCOUNT_MODEL_TTL_SECONDS)
             _remember(services, account_id, (now, table), version, display)

@@ -546,7 +546,9 @@ def test_failed_probe_keeps_alias_so_narrowing_does_not_fan_out(tmp_path):
             self.id = pid
 
         async def list_models(self, _data):
-            return [Model(id="deepseek-v4.1-flash-1017")]
+            if self.id == "officeace":
+                return [Model(id="deepseek-v4.1-flash-1017")]
+            return [Model(id="deepseek-v4.1-flash")]
 
         def import_credential(self, raw):  # pragma: no cover - 未使用
             return raw

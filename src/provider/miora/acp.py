@@ -205,46 +205,55 @@ class AcpConnection:
         expects_result = "id" in request and "method" in request
         is_callback_reply = "id" in request and not expects_result
         client = self.post_client if expects_result else self.control_client
+        context = client.stream(
+            "POST",
+            self.endpoint,
+            headers={**self.headers, "Accept": "application/json, text/event-stream"},
+            json=request,
+        )
+        response = None
         try:
-            async with client.stream(
-                    "POST", self.endpoint, headers={
-                        **self.headers, "Accept": "application/json, text/event-stream"},
-                    json=request) as response:
-                if response.status_code >= 400:
-                    body = await read_body_bounded(response)
-                    raise AcpHTTPError(response.status_code, body,
-                                       **retry_hints(response.headers, body=body))
-                content_type = response.headers.get("Content-Type", "")
-                if "text/event-stream" in content_type:
-                    received_result = False
-                    try:
-                        async for frame in jsonrpc_frames(response):
-                            _check_callback_ack(frame, is_callback_reply)
-                            if (frame.get("id") == request.get("id")
-                                    and ("result" in frame or "error" in frame)):
-                                received_result = True
-                            if expects_result:
-                                await self._publish(frame)
-                    except (httpx.ReadError, httpx.RemoteProtocolError, httpx.ReadTimeout):
-                        # 200 SSE 的 POST 读取中断与缺少终态的 EOF 同义；GET 决定能否恢复。
-                        # 已派发的 RPC error 不会消失；非 prompt 控制请求仍上抛原异常。
-                        if request.get("method") != "session/prompt":
-                            raise
-                    if request.get("method") == "session/prompt" and not received_result:
-                        await self._queue.put(_PromptPostEOF(request["id"]))
-                elif "application/json" in content_type:
-                    raw = await read_body_bounded(response)
-                    try:
-                        frame = json.loads(raw)
-                    except ValueError as error:
-                        raise UpstreamProtocolViolation("Miora ACP 返回了无效 JSON") from error
-                    if not isinstance(frame, dict) or frame.get("jsonrpc") != "2.0":
-                        raise UpstreamProtocolViolation("Miora ACP 返回了无效响应")
-                    _check_callback_ack(frame, is_callback_reply)
-                    if expects_result:
-                        await self._publish(frame)
-                elif response.status_code != 202:
-                    raise UpstreamProtocolViolation("Miora ACP 返回了未知响应类型")
+            response = await context.__aenter__()
+            if response.status_code >= 400:
+                body = await read_body_bounded(response)
+                raise AcpHTTPError(
+                    response.status_code,
+                    body,
+                    **retry_hints(response.headers, body=body),
+                )
+            content_type = response.headers.get("Content-Type", "")
+            if "text/event-stream" in content_type:
+                received_result = False
+                try:
+                    async for frame in jsonrpc_frames(response):
+                        _check_callback_ack(frame, is_callback_reply)
+                        if (
+                            frame.get("id") == request.get("id")
+                            and ("result" in frame or "error" in frame)
+                        ):
+                            received_result = True
+                        if expects_result:
+                            await self._publish(frame)
+                except (httpx.ReadError, httpx.RemoteProtocolError, httpx.ReadTimeout):
+                    # 200 SSE 的 POST 读取中断与缺少终态的 EOF 同义；GET 决定能否恢复。
+                    # 已派发的 RPC error 不会消失；非 prompt 控制请求仍上抛原异常。
+                    if request.get("method") != "session/prompt":
+                        raise
+                if request.get("method") == "session/prompt" and not received_result:
+                    await self._queue.put(_PromptPostEOF(request["id"]))
+            elif "application/json" in content_type:
+                raw = await read_body_bounded(response)
+                try:
+                    frame = json.loads(raw)
+                except ValueError as error:
+                    raise UpstreamProtocolViolation("Miora ACP 返回了无效 JSON") from error
+                if not isinstance(frame, dict) or frame.get("jsonrpc") != "2.0":
+                    raise UpstreamProtocolViolation("Miora ACP 返回了无效响应")
+                _check_callback_ack(frame, is_callback_reply)
+                if expects_result:
+                    await self._publish(frame)
+            elif response.status_code != 202:
+                raise UpstreamProtocolViolation("Miora ACP 返回了未知响应类型")
         except Exception as error:
             if expects_result:
                 await self._queue.put(error)
@@ -252,6 +261,13 @@ class AcpConnection:
                 # 回调响应和取消通知的ACK不是新的RPC结果；消费端同步回复回调时
                 # 不能往自己正在等待的满队列入队。回复错误由调用者直接处理。
                 raise
+        finally:
+            if response is not None:
+                await _finish_shielded(context.__aexit__(None, None, None))
+            else:
+                gen = getattr(context, "gen", None)
+                if gen is not None:
+                    await _finish_shielded(gen.aclose())
 
     async def _reject_request(self, frame: dict) -> None:
         """从不授权云端工具代替客户端执行；未知扩展按 JSON-RPC 拒绝。"""

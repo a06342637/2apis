@@ -227,7 +227,7 @@ def test_parallel_miora_catalog_is_bounded_and_skips_stalled_account(miora_app, 
     assert len(attempted) == 3
 
 
-@pytest.mark.parametrize("failure_kind", ["timeout", "protocol", "pool_timeout"])
+@pytest.mark.parametrize("failure_kind", ["timeout", "pool_timeout"])
 @pytest.mark.parametrize("warm", [False, True], ids=["cold", "stale"])
 def test_miora_catalog_timeout_retries_early_without_expanding_permissions(
     miora_app, monkeypatch, warm, failure_kind,
@@ -250,8 +250,6 @@ def test_miora_catalog_timeout_retries_early_without_expanding_permissions(
         attempts.append(outcome)
         if outcome == "timeout":
             raise TimeoutError
-        if outcome == "protocol":
-            raise UpstreamProtocolViolation("Miora ACP 建链超时")
         if outcome == "pool_timeout":
             raise httpx.PoolTimeout("pool exhausted")
         return [old, blocked] if outcome == "initial" else [refreshed]
@@ -274,6 +272,41 @@ def test_miora_catalog_timeout_retries_early_without_expanding_permissions(
     assert fetch() == {cid: {"refreshed": refreshed}}
     assert attempts[-1] == "recovered"
     assert services.credential_model_versions[cid] == previous_version
+
+
+def test_miora_catalog_protocol_violation_uses_full_ttl_and_logs_detail(
+    miora_app, monkeypatch, caplog,
+):
+    app, client, network = miora_app
+    services = app.state.services
+    cid, = add_accounts(services, 1)
+    now = 1_000.0
+    monkeypatch.setattr(account_models, "time", SimpleNamespace(
+        monotonic=lambda: now, time=time.time,
+    ))
+    attempts = 0
+    refreshed = Model(id="refreshed")
+
+    async def catalog(_credential):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise UpstreamProtocolViolation("Miora ACP 缺少模型目录")
+        return [refreshed]
+
+    network.fetch_models = catalog
+    fetch = partial(client.portal.call, account_model_tables, services, (cid,))
+    with caplog.at_level("WARNING", logger="src.api.account_models"):
+        assert fetch() == {cid: {}}
+    assert any(
+        "UpstreamProtocolViolation: Miora ACP 缺少模型目录" in r.message for r in caplog.records
+    )
+    now += 60
+    assert fetch() == {cid: {}}
+    assert attempts == 1
+    now += account_models.ACCOUNT_MODEL_TTL_SECONDS
+    assert fetch() == {cid: {"refreshed": refreshed}}
+    assert attempts == 2
 
 
 
