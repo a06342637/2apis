@@ -3262,7 +3262,7 @@ class Executor:
         self._deps.record(
             username=username, provider=provider_id, credential_id=credential_id,
             model=model, ok=False,
-            # 本地暂停/无效请求先按异常类型归类；只有未知故障兜底 upstream_protocol。
+            # 保留已知的工具交接失败等类型；未知故障才兜底 upstream_protocol。
             error_type=_failure_type(None, error),
             input_tokens=_usage_field(usage, "input_tokens"),
             output_tokens=_usage_field(usage, "output_tokens"),
@@ -3799,6 +3799,10 @@ def _failure_type(kind: ErrKind | None, error: Exception | None = None, *,
     if isinstance(error, InvalidRequest):
         return "invalid_request"
     if isinstance(error, (UpstreamUploadTimeout, UpstreamUploadTooLarge)):
+        return error.error_code
+    if isinstance(error, UpstreamTurnFailure) and error.error_code in (
+        "upstream_tool_blocked", "upstream_invalid_tool_response",
+    ):
         return error.error_code
     if _is_network_error(error):
         return "network_error"

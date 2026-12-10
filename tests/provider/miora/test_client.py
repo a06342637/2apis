@@ -181,6 +181,37 @@ async def test_models_and_text_stream_reuse_project_runtime_catalog(acp, api):
         await client.aclose()
 
 
+async def test_missing_catalog_snapshot_discards_session_and_recovers(acp, api, monkeypatch):
+    requests, transport = api
+    original_call = acp.call
+    snapshots = iter([RAW, {}, RAW])
+
+    async def load_snapshot(self, method, params):
+        result = await original_call(self, method, params)
+        return next(snapshots) if method == "session/load" else result
+
+    monkeypatch.setattr(acp, "call", load_snapshot)
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = MioraClient(short_client=http, stream_client=http)
+        credential = MioraCredential("long", uid="account")
+        assert await client.fetch_models(credential)
+        account = client._account(credential)
+        previous = list(account.models)
+        assert account.catalog_session_id and account.runtime_id
+
+        with pytest.raises(UpstreamProtocolViolation, match="缺少模型目录"):
+            await client.fetch_models(credential)
+        assert account.catalog_session_id == account.runtime_id == ""
+        assert account.models == previous
+        assert len([r for r in requests if r.url.path.endswith("/sessions")]) == 1
+
+        assert await client.fetch_models(credential) == previous
+        assert account.catalog_session_id and account.runtime_id
+        assert len([r for r in requests if r.url.path.endswith("/sessions")]) == 2
+        assert len([r for r in requests if "/by-project/" in r.url.path]) == 2
+        assert not any(method == "session/prompt" for method, _ in acp.calls)
+
+
 async def test_stream_cold_models_tier_effort_and_other_session_filter(acp, api):
     _, transport = api
     acp.frames = [

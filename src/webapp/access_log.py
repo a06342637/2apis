@@ -14,7 +14,7 @@
 
 - **不写 query string**：只取 ASGI `scope["path"]`，从不读 `query_string`。
 - **不写请求体 / 响应体 / 请求头**：本中间件只旁路观察 `http.response.start`
-  的状态码，不碰 body。
+  的状态码，不碰 body。资源预算拒绝时仅补充中间件写入的固定错误码。
 - **不写用户身份**：用户名不进日志，靠 `request_id` 关联 `usage_events`
   （那里已有 `username` 列）——日志系统通常保留更久、权限更宽，能少放就少放。
 - **路由用模板而不是实际路径**：`/api/credentials/{credential_id}` 而不是
@@ -42,6 +42,7 @@ from collections.abc import Callable
 from typing import Any
 
 from ..request_context import get_request_id
+from .request_budget import BUDGET_ERROR_SCOPE_KEY
 
 logger = logging.getLogger("src.access")
 
@@ -114,6 +115,8 @@ def _emit(scope: dict[str, Any], status: int, elapsed: float) -> None:
                        _route_label(scope),
                        status,
                        int(elapsed * 1000)))
+    if (budget_error := scope.get(BUDGET_ERROR_SCOPE_KEY)) is not None:
+        message += f" error_code={budget_error}"
     # 5xx 是服务端自己的问题，值得按 WARNING 抓；4xx 多为客户端用法问题，
     # 降噪留在 INFO（否则 401 探测、404 拼错路径会把告警日志淹没）。
     if status >= 500:

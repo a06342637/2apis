@@ -46,5 +46,6 @@ def test_invalid_client_tool_response_does_not_replay_or_penalize(wire_app, anth
     app.state.stats_collector.flush()
     recorded = client.get("/api/stats/events", params={"provider": "miora", "ok": 0}).json()
     assert len(recorded["events"]) == 1
+    assert recorded["events"][0]["error_type"] == "upstream_invalid_tool_response"
     assert recorded["events"][0]["input_tokens"] == 12
     assert recorded["events"][0]["output_tokens"] == 0

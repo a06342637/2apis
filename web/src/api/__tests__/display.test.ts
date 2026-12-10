@@ -474,6 +474,9 @@ describe("display helpers", () => {
     expect(usageErrorLabel("model_not_found")).toBe("上游无此模型");
     expect(usageErrorLabel("invalid_request")).toBe("请求无效");
     expect(usageErrorLabel("service_paused")).toBe("服务暂停");
+    expect(usageErrorLabel("upstream_protocol")).toBe("渠道响应异常");
+    expect(usageErrorLabel("upstream_tool_blocked")).toBe("上游云端工具被拦截");
+    expect(usageErrorLabel("upstream_invalid_tool_response")).toBe("上游工具响应格式异常");
     // A1 流式超时：两个新枚举都要有中文文案（不能落到兜底「失败（xxx）」）
     expect(usageErrorLabel("upstream_first_event_timeout")).toBe("上游首字超时");
     expect(usageErrorLabel("upstream_upload_timeout")).toBe("上传请求超时");
