@@ -7,6 +7,8 @@ import hashlib
 import json
 import logging
 import time
+from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import replace
 from typing import Any
 
@@ -31,6 +33,35 @@ MIORA_ACCOUNT_CATALOG_SECONDS = 20.0
 # 整段预算含账号编辑锁、共享槽位与上游拉取，须短于聊天入口的 35s 整体预检。
 MIORA_ACCOUNT_CATALOG_BUDGET_SECONDS = 25.0
 MIORA_CATALOG_TIMEOUT_RETRY_SECONDS = 15.0
+MIORA_CATALOG_SETTLE_SECONDS = 0.25
+
+
+async def _ready_miora_tables(
+    tasks: dict[str, asyncio.Task[dict[str, Model] | None]],
+    ready: Callable[[dict[str, dict[str, Model]]], bool],
+) -> dict[str, dict[str, Model]]:
+    """Use completed, in-scope results without waiting on unrelated slow accounts."""
+    accounts = {task: account for account, task in tasks.items()}
+    pending = set(accounts)
+    tables: dict[str, dict[str, Model]] = {}
+
+    def collect(done: set[asyncio.Task[dict[str, Model] | None]]) -> None:
+        for task in done:
+            if (table := task.result()) is not None:
+                tables[accounts[task]] = table
+
+    while pending:
+        done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+        collect(done)
+        if pending and ready(tables):
+            # Coalesce fast peers so concurrent requests still have multiple accounts to choose.
+            done, pending = await asyncio.wait(pending, timeout=MIORA_CATALOG_SETTLE_SECONDS)
+            collect(done)
+            if pending and ready(tables):
+                for task in pending:
+                    task.cancel()
+                break
+    return tables
 
 
 def _forget(services: Services, account_id: str) -> None:
@@ -53,8 +84,9 @@ def _remember(services: Services, account_id: str, entry: tuple[float, dict[str,
 async def account_model_tables(
     services: Services, credential_ids: tuple[str, ...], provider_binding: str = "", *,
     include_unavailable: bool = False, force: bool = False,
+    ready_for_chat: Callable[[dict[str, dict[str, Model]]], bool] | None = None,
 ) -> dict[str, dict[str, Model]]:
-    """只拉选中且启用的账号；同账号并发拉取共用编辑锁和 5 分钟缓存。"""
+    """仅加载已选启用账号；聊天可提前结束，显式目录读取仍收集所有就绪结果。"""
     selected = set(credential_ids)
     current = services.credentials.candidates()
     live = {candidate.credential_id for candidate in current}
@@ -70,13 +102,19 @@ async def account_model_tables(
                   and candidate.enabled and not candidate.disabled
                   and (not provider_binding or candidate.provider == provider_binding)
                   and candidate.provider in services.registry]
-    async def load(candidate: Candidate) -> dict[str, Model] | None:
+    async def load(candidate: Candidate, *, cached_only: bool = False) -> dict[str, Model] | None:
         account_id = candidate.credential_id
-        async with services.credentials.edit_lock(account_id):
+        lock = services.credentials.edit_lock(account_id)
+        if cached_only and lock.locked():
+            return None
+        # 缓存路径只做同步校验，不抢已解锁但仍有排队者的编辑锁。
+        async with (nullcontext() if cached_only else lock):
             previous = services.credential_model_cache.get(account_id, cached.get(account_id))
             previous_version = services.credential_model_versions.get(
                 account_id, versions.get(account_id))
             now = time.monotonic()
+            if cached_only and (previous is None or now - previous[0] >= ACCOUNT_MODEL_TTL_SECONDS):
+                return None
             try:
                 data = services.credentials.credential_data(account_id)
                 if data is None:
@@ -101,6 +139,8 @@ async def account_model_tables(
                     and now - previous[0] < ACCOUNT_MODEL_TTL_SECONDS):
                 _remember(services, account_id, previous, version, previous_display)
                 return previous_display if include_unavailable else previous[1]
+            if cached_only:
+                return None
             with credential_scope(account_id), log_provider_scope(candidate.provider):
                 provider = services.registry[candidate.provider]
                 try:
@@ -156,6 +196,16 @@ async def account_model_tables(
             logger.debug("Miora 账号目录预检超过总预算: %s", candidate.credential_id)
             return None
 
+    if provider_binding != "miora" or include_unavailable or force:
+        # 完整目录、显式刷新和混合渠道仍须收集全量结果。
+        ready_for_chat = None
+    if ready_for_chat is not None:
+        # 先用版本已校验的新鲜目录；有候选时不启动将立刻被取消的冷目录拉取。
+        warm = {candidate.credential_id: table for candidate in candidates
+                if (table := await load(candidate, cached_only=True)) is not None}
+        if warm and ready_for_chat(warm):
+            return warm
+
     # 账号锁仍去重；不同 Miora 账号不再串行等待前一个运行时。
     # 其他渠道保持原有顺序，同一 HTTP 请求被取消时同时关闭所有子任务。
     async with asyncio.TaskGroup() as group:
@@ -163,9 +213,12 @@ async def account_model_tables(
                        for candidate in candidates if candidate.provider == "miora"}
         other = {candidate.credential_id: await load(candidate) for candidate in candidates
                  if candidate.provider != "miora"}
-    values = {**other, **{account_id: task.result() for account_id, task in miora_tasks.items()}}
+        partial = (await _ready_miora_tables(miora_tasks, ready_for_chat)
+                   if ready_for_chat is not None else None)
+    values = {**other, **(partial if partial is not None else
+                         {account_id: task.result() for account_id, task in miora_tasks.items()})}
     return {row.credential_id: table for row in candidates
-            if (table := values[row.credential_id]) is not None}
+            if (table := values.get(row.credential_id)) is not None}
 
 
 def account_provider_tables(

@@ -776,15 +776,15 @@ class MioraClient(LazyClients):
     async def fetch_models(self, credential: MioraCredential) -> list[Model]:
         async with self._using_account(credential) as account, self._account_turn(account):
             tiers = await self._request(credential, "GET", f"{API}/public/cloud-agent/tiers")
-            endpoint, token = await self._runtime(credential, account)
-            if not account.catalog_session_id:
-                account.catalog_session_id = await self._session(credential, account)
             try:
+                endpoint, token = await self._runtime(credential, account)
+                if not account.catalog_session_id:
+                    account.catalog_session_id = await self._session(credential, account)
                 async with self._connection(credential, account, endpoint, token) as connection:
                     loaded = await self._initialize(connection, account.catalog_session_id)
                 models, selections = catalog_models(loaded, tiers)
             except (UpstreamProtocolViolation, AcpHTTPError):
-                # RPC 成功也可能返回无目录的快照。只丢失效引用，下一轮正常刷新再建会话。
+                # 链路无效或目录快照缺失：只丢本地引用，下一轮按原规则重新校验。
                 account.catalog_session_id = ""
                 account.runtime_id = ""
                 raise
@@ -965,14 +965,16 @@ class MioraClient(LazyClients):
         async with self._connection(credential, account, endpoint, token) as connection:
             try:
                 loaded = await self._initialize(connection, session)
-                if cloud_tools_auto_approved(loaded):
-                    # 网页默认可能跳过审批；切到询问模式，让 ACP 拒绝回调而不是授权云端执行。
-                    await connection.call("session/set_mode", {
-                        "sessionId": session, "modeId": "default",
-                    })
-                await connection.call(
+                model_selection = await connection.call(
                     "session/set_model", {"sessionId": session, "modelId": raw_model}
                 )
+                if cloud_tools_auto_approved(loaded) or cloud_tools_auto_approved(model_selection):
+                    # 最后再切到询问模式，避免之后的选模操作覆盖权限设置。
+                    mode = await connection.call("session/set_mode", {
+                        "sessionId": session, "modeId": "default",
+                    })
+                    if cloud_tools_auto_approved(mode):
+                        raise UpstreamProtocolViolation("Miora 未关闭云端工具自动审批")
             except (UpstreamProtocolViolation, AcpHTTPError):
                 account.runtime_id = ""
                 raise

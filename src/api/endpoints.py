@@ -12,8 +12,10 @@ import asyncio
 from collections.abc import Callable
 from typing import Any
 
+from anyio import CancelScope
 from fastapi import Request
 from fastapi.responses import JSONResponse, StreamingResponse
+from starlette.requests import ClientDisconnect
 
 from ..auth.access import model_allowed
 from ..compat.openai.request import ChatRequest, InvalidRequest
@@ -22,7 +24,7 @@ from ..engine.compress import estimate_messages
 from ..engine.executor import Executor, NoHealthyCredential, StreamSink
 from ..engine.sse import SSE_COMMENT
 from ..key_quota import Lease, QuotaExceeded
-from ..provider.base import aclose_stream
+from ..provider.base import Model, aclose_stream
 from ..runtime_settings import RuntimeSettings
 from .account_models import account_model_tables
 from .chat_media_gate import chat_account_tables, ensure_chat_endpoint, force_image_request
@@ -126,6 +128,47 @@ async def dispatch_compat(
     )
 
 
+async def _wait_client_disconnect(request: Request) -> None:
+    # Only called after the JSON body is fully read and before a response owns receive().
+    while (await request.receive())["type"] != "http.disconnect":
+        pass
+
+
+async def _chat_miora_catalog(services: Services, request: Request, executor: Executor,
+                              chat: ChatRequest, principal: ApiKeyPrincipal,
+                              account_ids: tuple[str, ...], binding: str
+                              ) -> dict[str, dict[str, Model]]:
+    ready_for_chat = None
+    if binding == "miora":
+        policy = (principal.allowed_models, principal.user_allowed_models)
+        can_route = executor.miora_catalog_readiness(chat, principal.username, account_ids, policy)
+
+        def ready(tables: dict[str, dict[str, Model]]) -> bool:
+            return can_route(chat_account_tables(tables))
+
+        ready_for_chat = ready
+    catalog = asyncio.create_task(account_model_tables(
+        services, account_ids, binding, ready_for_chat=ready_for_chat,
+    ))
+    disconnected = asyncio.create_task(_wait_client_disconnect(request))
+    try:
+        async with asyncio.timeout(MIORA_CATALOG_PREFLIGHT_SECONDS):
+            done, _ = await asyncio.wait({catalog, disconnected},
+                                         return_when=asyncio.FIRST_COMPLETED)
+            if disconnected in done:
+                disconnected.result()
+                raise ClientDisconnect()
+            return catalog.result()
+    except TimeoutError as error:
+        # 尚未推理/占用 Key 配额，不能回落到全池目录。
+        raise NoHealthyCredential("Miora account model catalog timed out", retry_after=5) from error
+    finally:
+        catalog.cancel()
+        disconnected.cancel()
+        with CancelScope(shield=True):
+            await asyncio.gather(catalog, disconnected, return_exceptions=True)
+
+
 async def dispatch_chat(
         services: Services, executor: Executor, settings: Settings | RuntimeSettings,
         request: Request, principal: ApiKeyPrincipal, chat_request: ChatRequest, *,
@@ -156,14 +199,8 @@ async def dispatch_chat(
             for row in services.credentials.candidates()
         )
         if has_miora:
-            try:
-                async with asyncio.timeout(MIORA_CATALOG_PREFLIGHT_SECONDS):
-                    tables = await account_model_tables(services, account_ids, binding)
-            except TimeoutError as error:
-                # 尚未推理或占用 Key 配额；不能回退到全池目录放宽账号权限。
-                raise NoHealthyCredential(
-                    "Miora account model catalog timed out", retry_after=5,
-                ) from error
+            tables = await _chat_miora_catalog(
+                services, request, executor, chat_request, principal, account_ids, binding)
         else:
             tables = await account_model_tables(services, account_ids, binding)
         execution_scope["credential_ids"] = account_ids

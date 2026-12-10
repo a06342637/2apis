@@ -188,7 +188,7 @@ def register_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(ClientDisconnect)
     async def _client_disconnected(_request, _error: ClientDisconnect):
-        """读请求体时客户端已断开：不是服务端错误，499 收尾。
+        """读请求体或目录预检时客户端已断开：不是服务端错误，499 收尾。
 
         以前 `request.body()` 抛 `ClientDisconnect` 会一路冒泡到
         ServerErrorMiddleware——落一条 500 + 全量 ASGI Traceback，既刷屏日志，
