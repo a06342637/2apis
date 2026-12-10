@@ -123,6 +123,7 @@ async def test_background_slot_passes_operation_errors_and_releases_admission():
 async def test_background_tasks_defer_on_overflow(kind):
     queue = MaintenanceQueue(lambda: 1, lambda: 1, lambda: 1)
     repo = SimpleNamespace(candidates=lambda: [Candidate("target", "channel")],
+                           is_checkin_paused=lambda _: False,
                            credential_data=lambda _: {"uid": "fixture"})
     provider = SimpleNamespace(checkin_scope=lambda _: "fixture",
                                activity_scope=lambda _: "fixture", growth=object(),
@@ -158,6 +159,7 @@ async def test_background_tasks_defer_on_overflow(kind):
 async def test_background_tasks_recheck_account_after_queue_wait(kind):
     queue = MaintenanceQueue(lambda: 1, lambda: 1)
     repo = SimpleNamespace(candidates=lambda: [Candidate("target", "channel")],
+                           is_checkin_paused=lambda _: False,
                            maintenance_allowed=lambda _: False)
     providers = {"channel": SimpleNamespace(checkin_scope=lambda _: "scope", growth=object())}
     tasks = {"probe": QuotaProbeTask(repo, providers, maintenance=queue),

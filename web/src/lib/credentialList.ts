@@ -191,7 +191,7 @@ export function groupByProvider(
 function checkinSummary(items: Credential[]): ProviderGroup["checkin"] {
   const summary = { done: 0, failed: 0, pending: 0, lastAt: null as number | null };
   for (const item of items) {
-    if (item.enabled === 0 || item.disabled === 1) continue;
+    if (item.enabled === 0 || item.disabled === 1 || item.checkin_paused) continue;
     const today = item.checkin_today ?? null;
     if (today === null) {
       summary.pending += 1;

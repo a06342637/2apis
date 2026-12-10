@@ -335,8 +335,11 @@ class CheckinTask:
                                 result: CheckinResult, done_key: str,
                                 day: str) -> tuple[CheckinResult, dict]:
         """由 _try_autologin 的凭证编辑锁保护，登录与凭证写入不可被取消拆开。"""
+        credential_id = candidate.credential_id
+        if self._credentials.is_checkin_paused(credential_id):
+            return result, data
         self._login_days[done_key] = day            # 失败也不许重试
-        with credential_scope(candidate.credential_id):
+        with credential_scope(credential_id):
             try:
                 refreshed = await provider.relogin(data)
             except UpstreamReloginRequired as error:
@@ -352,9 +355,12 @@ class CheckinTask:
                 return result, data
         if refreshed is None:                       # 没带凭据（不该发生，兜底）
             return result, data
-        self._credentials.save_credential_data(candidate.credential_id, refreshed)
-        logger.info("autologin refreshed %s", candidate.credential_id)
-        with credential_scope(candidate.credential_id):
+        self._credentials.save_credential_data(credential_id, refreshed)
+        logger.info("autologin refreshed %s", credential_id)
+        # 恢复票据已签发，必须先落库；若期间停止签到，不再补签。
+        if self._credentials.is_checkin_paused(credential_id):
+            return result, refreshed
+        with credential_scope(credential_id):
             return await provider.checkin(refreshed), refreshed
 
     async def run_once(self, *, now: time.struct_time | int | None = None,
@@ -380,8 +386,9 @@ class CheckinTask:
             if candidate.disabled:
                 report.skipped += 1
                 continue
-            # 渠道级止损：上游长期停发时不必每轮空锤（仅跳过签到，聊天照常）。
-            if candidate.provider in skipped_providers:
+            # 渠道及凭证签到开关都不影响会话调度。不要让手动触发整轮绕过开关。
+            if (candidate.provider in skipped_providers
+                    or self._credentials.is_checkin_paused(candidate.credential_id)):
                 report.skipped += 1
                 continue
             provider = self._providers.get(candidate.provider)
@@ -424,15 +431,19 @@ class CheckinTask:
                 if scope in seen:
                     report.skipped += 1                      # 同一轮同上游账号只签一次
                     continue
-                seen.add(scope)
                 if self._backed_off(done_key, current, manual=manual):
                     report.skipped += 1                      # 退避未到期，不调上游
                     continue
-                report.attempted += 1
                 # 签到一轮含 status+claim+回查三次上游调用，与 quota_probe/growth
                 # 共用同一 Pacer，避免绕开全局频率风控对策
                 if self._pacer is not None:
                     await self._pacer.wait_turn()
+                # 排队或等节流时可能已停止签到，发请求前重新读取状态。
+                if self._credentials.is_checkin_paused(candidate.credential_id):
+                    report.skipped += 1
+                    continue
+                seen.add(scope)
+                report.attempted += 1
                 try:
                     with credential_scope(candidate.credential_id):
                         result = await provider.checkin(data)

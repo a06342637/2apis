@@ -332,7 +332,7 @@ export function CredentialsPage() {
     setBusy(true);
     try {
       const result = await api.batchCredentials(button.action, ids, button.enabled);
-      const tone = result.failed > 0 ? "warn" : "ok";
+      const tone = result.failed || result.skipped ? "warn" : "ok";
       push({
         tone,
         testId: "credentials-batch-result",

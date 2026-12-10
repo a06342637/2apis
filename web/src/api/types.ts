@@ -114,9 +114,11 @@ export interface Credential {
   growth_last_run_at: number | null;
   /** 该轮一行中文汇报 */
   growth_last_result: string | null;
+  /** 单账号停止签到；缺省表示沿用原有签到策略。 */
+  checkin_paused?: boolean;
   /**
    * 今日签到（北京时间自然日）本地审计日志里的最近一条结果；今日无记录为
-   * null（任务未轮到 / 已暂停 / 渠道不支持都算「没有结论」，不是失败）。
+   * null（任务未轮到 / 已停签 / 渠道不支持都算「没有结论」，不是失败）。
    * 组头据此汇总「已签 / 失败 / 未签」，行内「签到记录」抽屉是同一份数据。
    */
   checkin_today?: CheckinEvent | null;
@@ -726,6 +728,7 @@ export type BatchAction = "probe" | "toggle" | "checkin" | "revive" | BatchDelet
 export interface BatchResultRow {
   id: string;
   ok: boolean;
+  skipped?: boolean;
   error?: string;
   detail?: ProbeResult | CheckinResult;
 }

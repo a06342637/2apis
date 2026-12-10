@@ -240,9 +240,11 @@ describe("groupByProvider", () => {
           checkin_today: today(NOW - 60, 0),
         }),
         credential({ id: "pending", provider: "trae" }),
-        // 暂停（enabled=0）与硬禁用都被签到任务跳过，不该算「未签」
+        // 保留汇总对软暂停和硬禁用的筛选，显式停签也不进入分母。
         credential({ id: "paused", provider: "trae", enabled: 0 }),
         credential({ id: "dead", provider: "trae", disabled: 1 }),
+        credential({ id: "checkin-stopped", provider: "trae", checkin_paused: true,
+          checkin_today: today(NOW - 10, 0) }),
       ],
       NOW,
     )[0];

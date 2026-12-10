@@ -139,6 +139,32 @@ describe("CredentialsPage 批量运维", () => {
     await waitFor(() => expect(batchCall(spy).action).toBe("checkin"));
   });
 
+  it("批量签到把已停签账号显示为跳过而非失败", async () => {
+    const spy = mockFetch({
+      "/api/credentials/batch": {
+        action: "checkin", total: 2, succeeded: 1, failed: 0, skipped: 1,
+        results: [
+          { id: "first", ok: false, skipped: true, error: "该账号已停止签到，请先恢复签到。" },
+          { id: "other", ok: true },
+        ],
+      },
+      "/api/credentials": listBody([
+        makeCredential({ id: "first", provider: "codebuddy", checkin_paused: true }),
+        makeCredential({ id: "other", provider: "codebuddy" }),
+      ]),
+    });
+    renderPage(<CredentialsPage />, ADMIN);
+    await settle();
+    await expandCredentialGroups();
+    await userEvent.click(screen.getByTestId("group-select-codebuddy"));
+    await userEvent.click(screen.getByTestId("batch-checkin"));
+    const toast = await screen.findByTestId("credentials-batch-result");
+    expect(batchCall(spy)).toEqual({ action: "checkin", ids: ["first", "other"] });
+    expect(toast).toHaveTextContent("签到完成：成功 1 / 2，跳过 1");
+    expect(toast).toHaveTextContent("请先恢复签到");
+    expect(toast).not.toHaveTextContent("失败");
+  });
+
   it("取消选择按钮清空选中集合", async () => {
     await renderWithTwo();
     await userEvent.click(screen.getByTestId("select-cb1"));

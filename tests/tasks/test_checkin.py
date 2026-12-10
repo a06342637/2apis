@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -118,6 +119,45 @@ async def test_checkin_maintains_paused_account_without_enabling_it(repo):
     report = await CheckinTask(credentials, {"codebuddy": provider}).run_once()
     assert report.succeeded == 1 and provider.checkin_calls == 1
     assert credentials.list_all()[0]["enabled"] == 0
+
+@pytest.mark.parametrize("trigger", ["auto", "manual"])
+async def test_stopped_checkin_skips_only_that_credential_and_can_resume(memory_repo, trigger):
+    credentials, db = memory_repo
+    first = credentials.add(provider="codebuddy", credential_data={"account_uid": "first"})
+    other = credentials.add(provider="codebuddy", credential_data={"account_uid": "other"})
+    assert credentials.set_checkin_paused(first, True)
+    provider = ProbeProvider()
+    events = CheckinEventRepository(db)
+    task = CheckinTask(credentials, {"codebuddy": provider}, events=events)
+    now = _cn_now(1_800_000_000)
+    report = await task.run_once(now=now, trigger=trigger)
+    assert (report.attempted, report.succeeded, report.skipped) == (1, 1, 1)
+    assert provider.seen_scopes == ["acct:other"]
+    assert events.recent(first) == [] and len(events.recent(other)) == 1
+    assert credentials.set_checkin_paused(first, False)
+    report = await task.run_once(now=now, trigger=trigger)
+    assert (report.attempted, report.succeeded, report.skipped) == (1, 1, 1)
+    assert len(events.recent(first)) == len(events.recent(other)) == 1
+
+
+async def test_pause_during_pacing_does_not_consume_duplicate_scope(memory_repo):
+    credentials, db = memory_repo
+    first = credentials.add(provider="codebuddy", credential_data={"account_uid": "same"})
+    duplicate = credentials.add(provider="codebuddy", credential_data={"account_uid": "same"})
+
+    async def wait_turn():
+        # Simulate the operator changing the setting while the first ticket awaits pacing.
+        credentials.set_checkin_paused(first, True)
+
+    provider = ProbeProvider()
+    events = CheckinEventRepository(db)
+    task = CheckinTask(credentials, {"codebuddy": provider}, events=events,
+                       pacer=SimpleNamespace(wait_turn=wait_turn))
+    report = await task.run_once()
+    assert (report.attempted, report.succeeded, report.skipped) == (1, 1, 1)
+    assert provider.checkin_calls == 1
+    assert events.recent(first) == [] and len(events.recent(duplicate)) == 1
+
 
 async def test_checkin_skips_disabled(repo):
     credentials, _db = repo
