@@ -71,7 +71,7 @@ def _forget(services: Services, account_id: str) -> None:
 
 
 def _remember(services: Services, account_id: str, entry: tuple[float, dict[str, Model]],
-               version: str, display: dict[str, Model]) -> None:
+               version: str, display: dict[str, Model] | None) -> None:
     """按最近访问保留热目录，淘汰仅丢缓存，不改变 Key 的绑定集合。"""
     services.credential_model_cache.pop(account_id, None)
     services.credential_model_cache[account_id] = entry
@@ -85,8 +85,13 @@ async def account_model_tables(
     services: Services, credential_ids: tuple[str, ...], provider_binding: str = "", *,
     include_unavailable: bool = False, force: bool = False,
     ready_for_chat: Callable[[dict[str, dict[str, Model]]], bool] | None = None,
+    exact_chat_model: str | None = None,
 ) -> dict[str, dict[str, Model]]:
     """仅加载已选启用账号；聊天可提前结束，显式目录读取仍收集所有就绪结果。"""
+    if provider_binding != "miora" or include_unavailable or force:
+        # 完整目录、显式刷新和混合渠道仍须收集全量结果。
+        ready_for_chat = None
+        exact_chat_model = None
     selected = set(credential_ids)
     current = services.credentials.candidates()
     live = {candidate.credential_id for candidate in current}
@@ -135,8 +140,10 @@ async def account_model_tables(
             same = previous_version == version
             previous_display = services.credential_model_display_cache.get(
                 account_id, displays.get(account_id, previous[1] if previous else {}))
+            # None marks an ACP-only snapshot. Never present it as a full listing.
             if (not force and previous is not None and same
-                    and now - previous[0] < ACCOUNT_MODEL_TTL_SECONDS):
+                    and now - previous[0] < ACCOUNT_MODEL_TTL_SECONDS
+                    and (previous_display is not None or exact_chat_model in previous[1])):
                 _remember(services, account_id, previous, version, previous_display)
                 return previous_display if include_unavailable else previous[1]
             if cached_only:
@@ -144,15 +151,21 @@ async def account_model_tables(
             with credential_scope(account_id), log_provider_scope(candidate.provider):
                 provider = services.registry[candidate.provider]
                 try:
+                    media_skipped = False
                     if candidate.provider == "miora":
                         async with services.miora_catalog_slots:
                             async with asyncio.timeout(MIORA_ACCOUNT_CATALOG_SECONDS):
-                                models = await provider.list_models(data)
+                                for_chat = getattr(provider, "list_models_for_chat", None)
+                                if exact_chat_model is not None and callable(for_chat):
+                                    models, media_skipped = await for_chat(data, exact_chat_model)
+                                else:
+                                    models = await provider.list_models(data)
                     else:
                         models = await provider.list_models(data)
-                    display = {model.id.lower(): model for model in models}
-                    table = {lower: model for lower, model in display.items()
+                    entries = {model.id.lower(): model for model in models}
+                    table = {lower: model for lower, model in entries.items()
                              if model.account_available is not False}
+                    display = None if media_skipped else entries
                 except Exception as error:  # noqa: BLE001 - 单账号失败不能扩大账号范围
                     detail = (
                         f"{type(error).__name__}: {error}"
@@ -174,6 +187,9 @@ async def account_model_tables(
                         )
                         _forget(services, account_id)
                         return None
+                    if previous_display is None and same:
+                        # A failed refresh cannot promote or renew a chat-only snapshot.
+                        return {}
                     table = previous[1] if previous is not None and same else {}
                     display = previous_display if previous is not None and same else {}
                     if candidate.provider == "miora" and isinstance(
@@ -196,9 +212,6 @@ async def account_model_tables(
             logger.debug("Miora 账号目录预检超过总预算: %s", candidate.credential_id)
             return None
 
-    if provider_binding != "miora" or include_unavailable or force:
-        # 完整目录、显式刷新和混合渠道仍须收集全量结果。
-        ready_for_chat = None
     if ready_for_chat is not None:
         # 先用版本已校验的新鲜目录；有候选时不启动将立刻被取消的冷目录拉取。
         warm = {candidate.credential_id: table for candidate in candidates

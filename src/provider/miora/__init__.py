@@ -76,17 +76,33 @@ class MioraProvider:
         return quota
 
     async def list_models(self, credential_data: dict) -> list[Model]:
+        models, _ = await self._list_account_models(credential_data)
+        return models
+
+    async def list_models_for_chat(
+        self, credential_data: dict, model: str,
+    ) -> tuple[list[Model], bool]:
+        """Return (models, media_skipped); only an exact, non-denied ACP ID can skip media."""
+        return await self._list_account_models(credential_data, model=model.lower())
+
+    async def _list_account_models(
+        self, credential_data: dict, *, model: str | None = None,
+    ) -> tuple[list[Model], bool]:
         credential = self.credential_from(credential_data)
-        text_models = [model for model in await self.client.fetch_models(credential)
-                       if not model_retired(self.id, model.id)]
+        text_models = [entry for entry in await self.client.fetch_models(credential)
+                       if not model_retired(self.id, entry.id)]
+        if model is not None and any(
+                entry.id.lower() == model and entry.account_available is not False
+                for entry in text_models):
+            return text_models, True
         try:
             media_models = await self.media_client.catalog(credential, include_unavailable=True)
         except (httpx.HTTPError, MioraHTTPError, UpstreamProtocolViolation) as failure:
             self.media_catalog_error = "Miora 媒体目录暂不可用，已保留文本模型目录"
             logger.warning("%s (%s)", self.media_catalog_error, type(failure).__name__)
-            return text_models
+            return text_models, False
         self.media_catalog_error = None
-        return text_models + media_models
+        return text_models + media_models, False
 
     def model_list_source(self) -> tuple[bool, str]:
         return self.media_catalog_error is not None, self.media_catalog_error or ""

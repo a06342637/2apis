@@ -91,6 +91,39 @@ async def test_provider_lifecycle():
     assert client.closed
 
 
+@pytest.mark.parametrize("model,available,skip_media", [
+    ("HY4FLASH-FREE", True, True),
+    ("hy4flash-free", None, True),
+    ("hy4flash-free", False, False),
+    ("unknown", True, False),
+])
+async def test_chat_catalog_only_skips_media_for_exact_authorized_acp_id(
+    monkeypatch, model, available, skip_media,
+):
+    entry = Model(id="hy4flash-free", account_available=available)
+    media = Model(id="fixture-media", gateway_endpoints=("/v1/images/generations",))
+    media_calls = []
+
+    async def fetch_models(_credential):
+        return [entry]
+
+    async def catalog(credential, *, include_unavailable):
+        assert include_unavailable
+        media_calls.append(credential.uid)
+        return [media]
+
+    client = Client()
+    client.fetch_models = fetch_models
+    provider = MioraProvider(client=client)
+    monkeypatch.setattr(provider.media_client, "catalog", catalog)
+    models, text_only = await provider.list_models_for_chat(
+        {"access_token": "fixture", "uid": "test"}, model,
+    )
+    assert text_only is skip_media
+    assert models == ([entry] if skip_media else [entry, media])
+    assert media_calls == ([] if skip_media else ["test"])
+
+
 async def test_missing_credential_and_pacing():
     provider = MioraProvider(client=Client())
     with pytest.raises(InvalidRequest, match="authToken"):
