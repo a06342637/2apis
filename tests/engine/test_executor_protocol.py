@@ -22,6 +22,10 @@ import time
 import pytest
 
 from src.compat.openai.request import parse_chat_request
+from src.db.conn import Database
+from src.db.crypto import CredentialCipher
+from src.db.migrate import apply_schema
+from src.db.repo import CredentialRepository
 from src.engine.executor import (
     Executor,
     ExecutorDeps,
@@ -42,7 +46,9 @@ from src.provider.base import (
 from src.provider.codearts.client import _WebCookieExpired
 from src.provider.lingxi.client import RunExpired
 from src.provider.miora.client import MioraCloudToolBlocked, MioraEmptyResponse
+from src.provider.miora.tools import MioraToolResponseError
 from src.stats.collector import StatsCollector
+from tests.helpers.constants import SECRET
 from tests.helpers.events import TRAE_GOOD
 
 
@@ -302,11 +308,26 @@ async def test_complete_unknown_error_after_dead_does_not_double_record(repo):
     db.close()
 
 
-@pytest.mark.parametrize("failure", [MioraEmptyResponse, MioraCloudToolBlocked])
+@pytest.fixture()
+def turn_failure_repo():
+    # 只验证进程内执行和统计，不需要生产服务的磁盘库或平台锁。
+    db = Database(":memory:")
+    apply_schema(db.connect())
+    try:
+        yield CredentialRepository(db, CredentialCipher(SECRET)), db
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize(("failure", "error_type"), [
+    (MioraEmptyResponse, "upstream_protocol"),
+    (MioraCloudToolBlocked, "upstream_tool_blocked"),
+    (MioraToolResponseError, "upstream_invalid_tool_response"),
+])
 @pytest.mark.parametrize("path", ["complete", "early", "partial", "no_callback", "no_usage"])
 async def test_submitted_turn_failure_is_not_replayed_or_treated_as_account_failure(
-        repo, failure, path):
-    credentials, db = repo
+        turn_failure_repo, failure, error_type, path):
+    credentials, db = turn_failure_repo
     ids = [_add(credentials, token) for token in ("a", "b")]
     upstream = []
     if path != "no_usage":
@@ -334,7 +355,7 @@ async def test_submitted_turn_failure_is_not_replayed_or_treated_as_account_fail
     assert provider.calls == 1
     rows = _rows(db)
     assert len(rows) == 1 and rows[0]["ok"] == 0
-    assert rows[0]["error_type"] == "upstream_protocol"
+    assert rows[0]["error_type"] == error_type
     if path != "no_usage":
         assert (rows[0]["input_tokens"], rows[0]["output_tokens"]) == (7, 3)
     for cid in ids:

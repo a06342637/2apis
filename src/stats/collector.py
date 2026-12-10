@@ -82,6 +82,8 @@ CONTROLLED_ERROR_TYPES = frozenset({
     #   upstream_timeout   — 链路层瞬态（连接超时 / 读超时 / TLS 中断；只看异常类型）
     #   upstream_upload_timeout     — 向上游写入请求时超时
     #   network_error      — 本机 DNS/连接失败（ConnectError/gaierror，连上游之前）
+    #   upstream_tool_blocked — 网关拒收上游原生工具事件，不是凭证故障
+    #   upstream_invalid_tool_response — 上游的客户端工具提案不符合约定
     #   upstream_error / upstream_protocol — 其它上游失败
     #   upstream_first_event_timeout — 出帧前上游不吐首个数据事件（A1）
     #   upstream_idle_timeout        — 已出帧后上游停止吐数据（A1）
@@ -94,7 +96,7 @@ CONTROLLED_ERROR_TYPES = frozenset({
     "network_error",
     "upstream_upload_timeout", "upstream_first_event_timeout", "upstream_idle_timeout",
     "upstream_upload_repeat", "upstream_upload_too_large",
-    "truncated_stream",
+    "upstream_tool_blocked", "upstream_invalid_tool_response", "truncated_stream",
 })
 MAX_MODEL_LENGTH = 64
 

@@ -292,5 +292,6 @@ def test_client_tool_followup_with_native_cloud_attempt(wire_app, anthropic, tur
     app.state.stats_collector.flush()
     recorded = client.get("/api/stats/events", params={"provider": "miora", "ok": 0}).json()
     assert len(recorded["events"]) == 1
+    assert recorded["events"][0]["error_type"] == "upstream_tool_blocked"
     assert recorded["events"][0]["input_tokens"] == 12
     assert recorded["events"][0]["output_tokens"] == 0

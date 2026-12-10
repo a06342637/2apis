@@ -17,6 +17,7 @@ from .limits import _body_limit
 
 MIB = 1024 * 1024
 POLL_SECONDS = 1.0
+BUDGET_ERROR_SCOPE_KEY = __name__ + ".rejection_code"
 INFERENCE_PATHS = frozenset(
     {
         "/v1/chat/completions",
@@ -159,6 +160,8 @@ class RequestBudgetMiddleware:
         try:
             reservation = await self.budget.acquire(request_weight_mb(scope))
         except BudgetRejected as error:
+            # 外层访问日志可区分排队/资源限制，不必读取响应体或增加一条重复日志。
+            scope[BUDGET_ERROR_SCOPE_KEY] = error.code
             response = JSONResponse(
                 status_code=error.status,
                 content={

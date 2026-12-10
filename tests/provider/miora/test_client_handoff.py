@@ -146,6 +146,8 @@ async def test_unresolved_native_without_terminal_is_blocked(acp, api):
     ([native(status="in_progress")], "native_start_not_pending", 0),
     ([native(), native()], "invalid_native_start", 1),
     ([native(rawOutput="PRIVATE FIXTURE OUTPUT")], "native_output_present", 0),
+    ([native(), native("tool_call_update", status="completed", rawOutput="PRIVATE FIXTURE OUTPUT"),
+      update("agent_message_chunk", PROPOSAL), FINISH], "native_output_present", 1),
     ([native(), native("tool_call_update", status="failed")], "unconfirmed_native_failure", 1),
     ([native(), FINISH], "pending_at_terminal", 1),
     ([native()], "pending_without_failure", 1),
@@ -161,6 +163,7 @@ async def test_block_logs_identify_cause_without_native_details(acp, api, caplog
     assert caplog.messages == ["Miora ACP turn blocked: upstream_tool_blocked "
         f"(client_functions=True reason={reason} pending={pending})"]
     assert "PRIVATE FIXTURE" not in caplog.text
+    assert [method for method, _ in acp.calls].count("session/prompt") == 1
 
 
 async def test_denial_recovers_across_placeholder_and_interrupted_notices(acp, api):
@@ -473,7 +476,9 @@ async def test_unknown_caller_attempt_allows_final_text_summary_and_retries_unyi
     retried = await collect(acp, api, [])
     assert [e.kind for e in retried] == [EventKind.USAGE, EventKind.TOOL_CALLS, EventKind.FINISH]
     assert len(prompts_seen) == 2
-    assert "Reminder: Do NOT emit any native tool call block" in prompts_seen[1][-1]["text"]
+    reminder = prompts_seen[1][-1]["text"]
+    assert "Reminder: Do NOT emit any native tool call block" in reminder
+    assert "put only its JSON proposal in the final assistant text" in reminder
 
     # 3. If retry also fails with refusal (or thought was already yielded), raises cleanly.
     async def double_refusal_frames(self, method, params):

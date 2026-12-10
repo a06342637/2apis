@@ -782,12 +782,12 @@ class MioraClient(LazyClients):
             try:
                 async with self._connection(credential, account, endpoint, token) as connection:
                     loaded = await self._initialize(connection, account.catalog_session_id)
+                models, selections = catalog_models(loaded, tiers)
             except (UpstreamProtocolViolation, AcpHTTPError):
-                # 目录会话失败大概率是上游 runtime 状态坏了：强制重建，下次拉取走新会话。
+                # RPC 成功也可能返回无目录的快照。只丢失效引用，下一轮正常刷新再建会话。
                 account.catalog_session_id = ""
                 account.runtime_id = ""
                 raise
-            models, selections = catalog_models(loaded, tiers)
             account.models, account.selections = models, selections
             account.default_tier = default_tier(tiers)
             return list(models)
@@ -914,8 +914,9 @@ class MioraClient(LazyClients):
                 {
                     "type": "text",
                     "text": (
-                        "\nReminder: Do NOT emit any native tool call block; "
-                        "respond ONLY in plain assistant text."
+                        "\nReminder: Do NOT emit any native tool call block. "
+                        "If a caller function is needed or required, put only its JSON "
+                        "proposal in the final assistant text as described above."
                     ),
                 },
             ]

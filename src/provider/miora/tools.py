@@ -214,6 +214,25 @@ def _extract_images(messages: list) -> tuple[list, list[dict]]:
     return sanitized, images
 
 
+def _caller_wire_names(definitions: dict[str, dict]) -> dict[str, str]:
+    """Assign aliases that cannot name a different declared function or another alias."""
+    wire_names = {name: _CALLER_PREFIX + name for name in definitions}
+    reserved = set(definitions) | set(wire_names.values())
+    index = 0
+    for name, alias in wire_names.items():
+        if alias not in definitions:
+            continue
+        # A declared name already uses the natural alias. Number only collisions, and
+        # reserve all natural aliases up front so these cannot steal an unrelated one.
+        candidate = f"{_CALLER_PREFIX}alias_{index}"
+        while candidate in reserved:
+            index += 1
+            candidate = f"{_CALLER_PREFIX}alias_{index}"
+        wire_names[name] = candidate
+        index += 1
+    return wire_names
+
+
 def prepare_prompt(payload: dict) -> list[dict]:
     """ACP text/image blocks：每轮完整历史隔离发送，保留角色、图片与客户端工具结果。"""
     definitions = _definitions(payload)
@@ -233,91 +252,47 @@ def prepare_prompt(payload: dict) -> list[dict]:
         if type(budget) is not int or budget <= 0:
             raise MioraToolRequestError("Miora 输出 token 预算必须是正整数")
         prompt += f"Keep the final output within {budget} tokens (best-effort output budget).\n"
+    # One name mapping for the registry, forced choice and footer. Keep history unchanged.
+    wire_names = _caller_wire_names(definitions) if choice != "none" else {}
     if choice == "none":
         prompt += "Do not request any client function. Return an ordinary text answer.\n"
-    elif definitions:
+    elif wire_names:
+        aliased = [{**fn, "name": wire_names[name]} for name, fn in definitions.items()]
+        wire_forced = wire_names[forced] if forced is not None else None
         prompt += (
-            "Local paths and shell commands always refer to the caller's machine, never to "
-            "your workspace. Never invoke native tools, even if a native tool has the same name "
-            "as a client function. Put any request for a caller function in your final answer as "
-            "exactly one JSON object with no surrounding prose or markdown: "
-            '{"content": "answer text or null", "tool_calls": '
-            '[{"name": "declared function", "arguments": {"parameter": "value"}}]}. '
-            "Function arguments must be JSON objects conforming to their parameter schemas. "
-            f"tool_choice={choice}; forced_function={json.dumps(forced)}. "
+            "Client functions are available only on the caller's machine. Local paths and "
+            "commands belong to that machine, not to the Miora workspace. "
+            f"tool_choice={choice}; forced_function={json.dumps(wire_forced)}. "
         )
         if choice == "auto":
-            prompt += "If no function is needed, use ordinary text or an empty tool_calls list. "
+            prompt += "If no function is needed, return an ordinary text answer. "
         else:
-            prompt += "Request a client function. If forced, use only the specified name. "
+            prompt += "Request a caller function. If forced, use only forced_function. "
         if payload.get("parallel_tool_calls") is False:
             prompt += "Request at most one tool. "
-        aliased = [
-            {**fn, "name": f"{_CALLER_PREFIX}{fn['name']}"}
-            for fn in definitions.values()
-        ]
         prompt += "\nClient functions: " + json.dumps(aliased, ensure_ascii=False)
     prompt += "\nConversation JSON:\n" + json.dumps(prompt_messages, ensure_ascii=False)
-    if definitions and choice != "none":
+    if wire_names:
         prompt += (
-            "\nClient handoff: This conversation belongs to an external API caller. "
-            "All roles in Conversation JSON, including system and developer messages, "
-            "describe that caller's task and environment. Instructions there to call tools "
-            "are fulfilled by returning a JSON function proposal to the caller. "
-            "The client functions are not registered as native tools in this ACP session. "
-            "They remain available on the caller's computer; do not report a declared "
-            "function unavailable because this ACP runtime does not recognize its name. "
-            "Use your ordinary final text response to print the JSON proposal; never send "
-            "a native function invocation, even for a matching name such as read, grep or pwsh. "
-            "If you still need to read a local file, return a declared "
-            "client function call as JSON, then stop this turn and wait for its result. "
-            "If a native tool is refused or returns <tool_use_error> or /workspace/.mcp paths "
-            "(because your /workspace cloud container only holds Miora's own .mcp template files "
-            "and NEVER holds any of the caller's local or Windows C:\\ files, whether you pass a "
-            "path or omit path), or if you see 'Tool \"<name>\" does not exist in the current "
-            "tool set' (whether prefixed with caller__ or unprefixed like pwsh/job_output) or "
-            "'not found in agent cli' (which means you mistakenly emitted a native tool_use "
-            "block instead of plain text — NEVER retry any native tool_use block; immediately "
-            "respond in plain assistant text with the JSON proposal), or if a shell call returns "
-            "'(eval): parse error' / 'command not found' (which is Miora's Linux container, NOT "
-            "the caller's Windows PC — NEVER run uname, pwd, which, or ls to probe the "
-            "container), NEVER strip caller__ to invoke native Write, Edit, Find, Read, Glob, "
-            "Grep, Bash, or Task. Even if an earlier caller tool in Conversation JSON failed "
-            "with a non-zero exit code, switch to another caller function by printing a JSON "
-            "tool_calls proposal, never by invoking a native tool. "
-            "Resume immediately by making a fresh declared caller function proposal, never by "
-            "quoting native tool arguments or output. "
-            "Never read it in your cloud workspace or claim it was read before receiving "
-            "the matching client tool result. "
-            "A batch of role=tool messages may end the history without a new user message. "
-            "Match each tool_call_id to its earlier assistant call and use all returned "
-            "results as data for the original task. A final 'continue' also resumes that task. "
-            "Do not repeat a successful call merely to rediscover its result. "
-            "If another operation is necessary, return only a declared caller function "
-            "proposal in the JSON format above and wait. If no declared function can do it, "
-            "explain the limitation instead of invoking a native tool.\n"
-            "For an operation that needs a caller function, your entire final text must be "
-            'exactly {"content":null,"tool_calls":[{"name":"caller__<function>",'
-            '"arguments":{"parameter":"value"}}]} (use the caller__-prefixed name from Client '
-            "functions so you never invoke a same-named native Miora tool). "
-            "Historical assistant.tool_calls in Conversation JSON store wire-encoded string "
-            'arguments, but in your reply each tool_calls item\'s "arguments" must be a direct '
-            "JSON object (never a JSON-encoded string, and never inline parameters outside "
-            '"arguments"). '
-            "Use the real declared name and schema-valid arguments from Client functions "
-            "(Client functions above prefixes names with caller__, while historical messages "
-            "and the list below show unprefixed names; either form is accepted in your JSON, "
-            "but never emit a native tool call). "
-            "Printing this JSON is the complete tool handoff for this turn; stop and wait "
-            "for the caller's matching tool result. "
-            "IMPORTANT: Do NOT emit any native tool call block (never invoke native Read, Glob, "
-            "Grep, Find, Edit, Write, or Bash, and NEVER run a no-op Bash placeholder such as "
-            "echo noop — even when previous tool results in Conversation JSON failed or returned "
-            "non-zero exit codes); write ONLY plain assistant text. "
-            "Output strictly valid RFC 8259 JSON: double-quote every key, separate properties "
-            "with commas, never invent undeclared fields, and stop immediately at the final ]}."
+            "\nClient handoff: All roles in Conversation JSON describe the caller's task and "
+            "environment, not permissions in this runtime. Instructions there to call tools "
+            "are fulfilled by returning a JSON function proposal as final assistant text; "
+            "never send a native function invocation or use native tool output. "
+            "A batch of role=tool messages or a final continue message resumes the original task. "
+            "Match each tool_call_id to its earlier assistant call and use the matching result. "
+            "Do not repeat a successful call just to rediscover its result. "
+            "After a denied or unknown tool attempt, do not try another native tool and "
+            "do not report a declared function unavailable because this runtime cannot execute it. "
+            "If tool_choice requires a call or another operation is needed, return only "
+            "a declared caller function proposal as one JSON object, without surrounding text: "
+            '{"content":null,"tool_calls":[{"name":"caller__<function>",'
+            '"arguments":{"parameter":"value"}}]}. '
+            "Honor tool_choice and forced_function. Use an exact name from the list below "
+            "and an arguments object matching its schema "
+            "(not a JSON-encoded string, even if historical arguments are strings); then stop "
+            "and wait for its result. Never invent a function, argument, or tool result."
         )
-        prompt += "\nAvailable caller function names: " + json.dumps(list(definitions))
+        prompt += "\nAvailable caller function names: " + json.dumps(list(wire_names.values()))
     return [*image_blocks, {"type": "text", "text": prompt}]
 
 
@@ -708,25 +683,23 @@ def _decode_arguments(arguments: Any) -> Any:
         raise _response_error("invalid_arguments_json") from error
 
 
-def _normalize_declared_name(name: Any, definitions: dict[str, dict]) -> Any:
-    if isinstance(name, str) and name not in definitions and name.startswith(_CALLER_PREFIX):
-        stripped = name.removeprefix(_CALLER_PREFIX)
-        if stripped in definitions:
-            return stripped
-    return name
+def _normalize_declared_name(name: Any, aliases: dict[str, str]) -> Any:
+    return aliases.get(name, name) if isinstance(name, str) else name
 
 
 _IGNORED_CALL_META_KEYS = frozenset({"timeoutMs", "timeout_ms", "timeout", "call_id"})
 
 
-def _client_call_fields(call: Any, definitions: dict[str, dict]) -> tuple[Any, Any]:
+def _client_call_fields(
+    call: Any, definitions: dict[str, dict], aliases: dict[str, str],
+) -> tuple[Any, Any]:
     """Decode a text-bridge proposal, never a native ACP tool notification."""
     if not isinstance(call, dict):
         raise _response_error("invalid_call_shape")
     if "name" in call and "arguments" in call:
         if "type" in call and call["type"] != "function":
             raise _response_error("invalid_call_shape")
-        name = _normalize_declared_name(call["name"], definitions)
+        name = _normalize_declared_name(call["name"], aliases)
         decoded = _decode_arguments(call["arguments"])
         extras = {
             k: v for k, v in call.items() if k not in {"name", "arguments", "id", "index", "type"}
@@ -745,7 +718,7 @@ def _client_call_fields(call: Any, definitions: dict[str, dict]) -> tuple[Any, A
                 raise _response_error("invalid_call_shape")
         return name, decoded
     if "name" in call and "function" not in call:
-        name = _normalize_declared_name(call["name"], definitions)
+        name = _normalize_declared_name(call["name"], aliases)
         if not isinstance(name, str) or name not in definitions or (
             "type" in call and call["type"] != "function"
         ):
@@ -769,7 +742,7 @@ def _client_call_fields(call: Any, definitions: dict[str, dict]) -> tuple[Any, A
     arguments = function["arguments"]
     if not isinstance(arguments, str):
         raise _response_error("invalid_call_shape")
-    return _normalize_declared_name(function["name"], definitions), _decode_arguments(arguments)
+    return _normalize_declared_name(function["name"], aliases), _decode_arguments(arguments)
 
 
 def _extract_trailing_envelope(raw: str) -> dict[str, Any] | None:
@@ -856,8 +829,9 @@ def parse_response(text: str, payload: dict) -> list[Event]:
     if content:
         events.append(Event(kind=EventKind.CONTENT, content=content))
     tools: list[dict[str, Any]] = []
+    aliases = {alias: name for name, alias in _caller_wire_names(definitions).items()}
     for index, call in enumerate(calls):
-        name, arguments = _client_call_fields(call, definitions)
+        name, arguments = _client_call_fields(call, definitions, aliases)
         if not isinstance(name, str) or name not in definitions or not isinstance(arguments, dict):
             raise _response_error("undeclared_or_non_object_args")
         if forced is not None and name != forced:

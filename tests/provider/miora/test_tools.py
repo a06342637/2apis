@@ -94,8 +94,8 @@ def test_parallel_client_read_batch_resumes_original_task(continue_message):
     assert json.loads(messages) == history
     assert "Match each tool_call_id to its earlier assistant call" in handoff
     assert "Do not repeat a successful call" in handoff
-    assert "return only a declared caller function" in handoff
-    assert "instead of invoking a native tool" in handoff
+    assert "a declared caller function proposal as one JSON object" in handoff
+    assert "never send a native function invocation" in handoff
 
 
 def test_output_budget():
@@ -134,13 +134,38 @@ def test_long_agent_history_preserves_caller_registry_and_final_transport_contra
     assert "Instructions there to call tools are fulfilled by returning a JSON" in handoff
     assert "never send a native function invocation" in handoff
     assert "do not report a declared function unavailable" in handoff
+    registry_json = text.split("\nClient functions: ", 1)[1].split("\nConversation JSON:", 1)[0]
+    registry = json.loads(registry_json)
     offered = json.loads(text.split("\nAvailable caller function names: ", 1)[1])
-    assert offered == [function["function"]["name"] for function in functions]
-    proposal = envelope([call("pwsh", command=command)])
+    assert offered == [fn["name"] for fn in registry]
+    assert offered == [f'caller__{function["function"]["name"]}' for function in functions]
+    assert text.count('"content":null,"tool_calls"') == 1
+    proposal = envelope([call("caller__pwsh", command=command)])
     event = parse_response(proposal, request)[0]
     assert event.kind == EventKind.TOOL_CALLS
     assert event.tool_calls[0]["function"]["name"] == "pwsh"
     assert json.loads(event.tool_calls[0]["function"]["arguments"]) == {"command": command}
+
+
+@pytest.mark.parametrize("chosen", ["fixture_lookup", "caller__fixture_lookup"])
+def test_bridge_name_cannot_collide_with_another_declared_function(chosen):
+    names = ("fixture_lookup", "caller__fixture_lookup", "alias_0", "caller__alias_1")
+    request = {
+        "tools": [{"type": "function", "function": {"name": name}} for name in names],
+        "tool_choice": {"type": "function", "function": {"name": chosen}},
+    }
+    text = prepare_prompt(request)[0]["text"]
+    wire_names = json.loads(text.split("\nAvailable caller function names: ", 1)[1])
+    assert len(set(wire_names)) == len(names) and set(wire_names).isdisjoint(names)
+    assert wire_names[0] == "caller__alias_2"
+    chosen_index = names.index(chosen)
+    alias = wire_names[chosen_index]
+    assert f'forced_function="{alias}"' in text
+    for valid_name in (alias, chosen):
+        event, = parse_response(envelope([call(valid_name)]), request)
+        assert event.tool_calls[0]["function"]["name"] == chosen
+    with pytest.raises(UpstreamProtocolViolation):
+        parse_response(envelope([call(wire_names[1 - chosen_index])]), request)
 
 
 @pytest.mark.parametrize("number", ["NaN", "Infinity", "-Infinity", "1e10000"])
@@ -360,7 +385,8 @@ def test_choices_and_parallel_limit():
         == "answer"
     )
     forced = {"type": "function", "function": {"name": "read_file"}}
-    assert 'forced_function="read_file"' in prepare_prompt(payload(tool_choice=forced))[0]["text"]
+    prompt = prepare_prompt(payload(tool_choice=forced))[0]["text"]
+    assert 'forced_function="caller__read_file"' in prompt
     assert parse_response(text, payload(tool_choice=forced))[0].kind == EventKind.TOOL_CALLS
     for body, values in (
         (text, {"tool_choice": "none"}),
@@ -577,7 +603,7 @@ def test_caller_prefixed_tool_names_normalize_to_declared_functions():
     prompt_blocks = prepare_prompt(payload())
     text = prompt_blocks[0]["text"]
     assert '"name": "caller__read_file"' in text
-    assert '"Available caller function names: ["read_file", "search"]' in (
+    assert '"Available caller function names: ["caller__read_file", "caller__search"]' in (
         '"Available' + text.split("Available", 1)[1]
     )
 

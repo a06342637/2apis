@@ -38,7 +38,7 @@ def test_large_registry_hands_shell_to_caller_and_consumes_matching_result(wire_
                                             for function in functions])
     wire.next_turn = "native-handoff"
     wire.recovery_reply = json.dumps({"content": None, "tool_calls": [
-        {"name": "pwsh", "arguments": {"command": command}}]})
+        {"name": "caller__pwsh", "arguments": {"command": command}}]})
     first = client.post(path, headers=headers, json=body)
     assert first.status_code == 200, first.text
     answer = first.json()
@@ -57,7 +57,7 @@ def test_large_registry_hands_shell_to_caller_and_consumes_matching_result(wire_
     assert arguments == {"command": command}
     assert "never send a native function invocation" in wire.prompts[0]
     names = json.loads(wire.prompts[0].split("\nAvailable caller function names: ", 1)[1])
-    assert names == [function["name"] for function in functions]
+    assert names == [f'caller__{function["name"]}' for function in functions]
     result = "CALLER SHELL FIXTURE"
     if protocol == "anthropic":
         body["messages"] += [{"role": "assistant", "content": [call]}, {"role": "user",

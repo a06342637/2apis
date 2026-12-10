@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from types import SimpleNamespace
 
 import pytest
 from anyio import CancelScope
 
 from src.webapp import request_budget as mod
+from src.webapp.access_log import RequestLogMiddleware
 from src.webapp.request_budget import (
     MIB,
     BudgetRejected,
@@ -236,21 +238,27 @@ async def test_full_queue_returns_503_retry_after_without_buffering_new_body():
 
 
 @pytest.mark.parametrize("timeout", [0, 0.01])
-async def test_queue_timeout_returns_503_and_removes_waiter_without_body_read(timeout):
+async def test_queue_timeout_returns_503_and_removes_waiter_without_body_read(timeout, caplog):
+    caplog.set_level(logging.INFO, logger="src.access")
     app = App()
     app.gates["first"] = asyncio.Event()
     middleware = RequestBudgetMiddleware(
         app, settings=settings(resource_queue_timeout_seconds=timeout)
     )
-    first, _ = invoke(middleware, scope("first"))
+    logged = RequestLogMiddleware(middleware)
+    first, _ = invoke(logged, scope("first"))
     await until(lambda: app.entered == ["first"])
-    second, calls = invoke(middleware, scope("second"))
+    second, calls = invoke(logged, scope("second"))
     await second
     assert calls.messages[0]["status"] == 503 and calls.receives == 0
     assert json.loads(calls.messages[1]["body"])["error"]["code"] == "resource_queue_timeout"
     assert middleware.budget.queued_requests == 0 and middleware.budget.active_requests == 1
     app.gates["first"].set()
     await first
+    records = [r for r in caplog.records if r.name == "src.access"]
+    rejection, success = [r.getMessage() for r in records]
+    assert "status=503" in rejection and rejection.endswith("error_code=resource_queue_timeout")
+    assert "status=200" in success and "error_code=" not in success
 
 
 async def test_cancel_queued_request_cleans_waiter_and_does_not_read_body():

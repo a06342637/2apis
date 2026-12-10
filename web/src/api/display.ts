@@ -555,6 +555,8 @@ export type UsageErrorType =
   | "truncated_stream"
   | "upstream_error"
   | "upstream_protocol"
+  | "upstream_tool_blocked"
+  | "upstream_invalid_tool_response"
   | "upstream_timeout"
   | "upstream_upload_timeout"
   | "upstream_upload_repeat"
@@ -579,6 +581,8 @@ export const USAGE_ERROR_LABEL: Record<UsageErrorType, string> = {
   truncated_stream: "上游截断",
   upstream_error: "渠道错误",
   upstream_protocol: "渠道响应异常",
+  upstream_tool_blocked: "上游云端工具被拦截",
+  upstream_invalid_tool_response: "上游工具响应格式异常",
   upstream_timeout: "上游超时",
   upstream_upload_timeout: "上传请求超时",
   upstream_upload_repeat: "相同请求近期上传超时",
