@@ -9,6 +9,7 @@ from src.provider.base import EventKind, UpstreamProtocolViolation
 from src.provider.miora.acp import AcpPermissionDenied
 from src.provider.miora.client import MAX_NATIVE_TOOL_ATTEMPTS, MioraClient, MioraCloudToolBlocked
 from src.provider.miora.credential import MioraCredential
+from tests.provider.miora import test_client as client_fixtures
 from tests.provider.miora.test_client import acp as acp
 from tests.provider.miora.test_client import api as api
 from tests.provider.miora.test_client import update
@@ -29,19 +30,19 @@ def native(kind="tool_call", tool_id="native-fixture", status="pending", tool_ki
     return frame
 
 
-def denied(tool_id="native-fixture"):
+def denied(tool_id="native-fixture", **fields):
     return [native(tool_id=tool_id), AcpPermissionDenied(tool_id),
-            native("tool_call_update", tool_id, "failed")]
+            native("tool_call_update", tool_id, "failed", **fields)]
 
 
-async def collect(acp, api, frames, payload=None):
+async def collect(acp, api, frames, payload=None, *, model="hy4flash-free"):
     _, transport = api
     acp.frames = frames
     async with httpx.AsyncClient(transport=transport) as http:
         client = MioraClient(short_client=http, stream_client=http)
         return [event async for event in client.stream_chat(
             MioraCredential("long", uid="account"),
-            PAYLOAD if payload is None else payload, "hy4flash-free")]
+            PAYLOAD if payload is None else payload, model)]
 
 
 @pytest.mark.parametrize("attempts", [1, MAX_NATIVE_TOOL_ATTEMPTS])
@@ -63,6 +64,77 @@ async def test_confirmed_denials_yield_only_fresh_caller_proposal(acp, api, capl
     assert [method for method, _ in acp.calls].count("session/prompt") == 1
     assert not any(method == "session/cancel" for method, _ in acp.calls)
     assert not any("upstream_tool_blocked" in message for message in caplog.messages)
+
+
+@pytest.mark.parametrize("notice", [[], [{"type": "text", "text": "Permission denied"}]])
+async def test_acknowledged_failed_receipt_with_empty_object_preserves_handoff(
+    acp, api, monkeypatch, notice,
+):
+    sg = "deepseek-v4.1-flash-sg"
+    catalog = {"models": {"_meta": {"codebuddy.ai": {"availableModels": [{"id": sg}]}}}}
+    monkeypatch.setattr(client_fixtures, "RAW", catalog)
+    frames = [
+        update("agent_message_chunk", "discard this draft"),
+        *denied(rawOutput={}, content=notice),
+        update("agent_message_chunk", PROPOSAL),
+        FINISH,
+    ]
+    events = await collect(acp, api, frames, PAYLOAD | {"tool_choice": "required"}, model=sg)
+    assert [event.kind for event in events] == [EventKind.TOOL_CALLS, EventKind.FINISH]
+    function = events[0].tool_calls[0]["function"]
+    assert function["name"] == "read"
+    assert json.loads(function["arguments"]) == {"path": "caller-fixture.txt"}
+    assert events[-1].finish_reason == "tool_calls"
+    assert [p["modelId"] for method, p in acp.calls if method == "session/set_model"] == [sg]
+    assert [method for method, _ in acp.calls].count("session/prompt") == 1
+    assert not any(method == "session/cancel" for method, _ in acp.calls)
+
+
+@pytest.mark.parametrize("prefix", [
+    pytest.param([], id="unsolicited"),
+    pytest.param([native()], id="no-ack"),
+    pytest.param([native(), AcpPermissionDenied("unrelated")], id="wrong-id"),
+    pytest.param([
+        native(),
+        update(
+            "agent_message_chunk", 'Tool "caller__read" does not exist in the current tool set.',
+        ),
+    ], id="text-only-reconciliation"),
+    pytest.param(denied(), id="duplicate-receipt"),
+])
+async def test_empty_failed_receipt_requires_active_matched_denial(acp, api, caplog, prefix):
+    receipt = native("tool_call_update", status="failed", rawOutput={}, content=[])
+    with pytest.raises(MioraCloudToolBlocked):
+        await collect(acp, api, [*prefix, receipt, update("agent_message_chunk", PROPOSAL), FINISH])
+    assert "reason=native_output_present" in caplog.text
+    assert "raw_output=empty_object content=empty_list denial_ack=False" in caplog.text
+    methods = [method for method, _ in acp.calls]
+    assert methods.count("session/prompt") == methods.count("session/cancel") == 1
+
+
+@pytest.mark.parametrize("receipt", [
+    pytest.param(native(status="failed", rawOutput={}), id="not-an-update"),
+    pytest.param(native("tool_call_update", status="in_progress", rawOutput={}), id="progress"),
+    pytest.param(native("tool_call_update", status="completed", rawOutput={}), id="completed"),
+    pytest.param(native("tool_call_update", status="failed", rawOutput={"data": "private"}),
+                 id="nonempty-object"),
+    *(pytest.param(native("tool_call_update", status="failed", rawOutput=value), id=label)
+      for label, value in [("false", False), ("zero", 0), ("empty-string", "")]),
+    pytest.param(native("tool_call_update", status="failed", rawOutput={},
+                        content=[{"type": "text", "text": "private native output"}]),
+                 id="native-content"),
+    pytest.param(native("tool_call_update", status="failed", rawOutput={}, content={}),
+                 id="malformed-content"),
+])
+async def test_matched_denial_does_not_accept_other_receipts(acp, api, caplog, receipt):
+    frames = [native(), AcpPermissionDenied("native-fixture"), receipt,
+              update("agent_message_chunk", PROPOSAL), FINISH]
+    with pytest.raises(MioraCloudToolBlocked):
+        await collect(acp, api, frames)
+    assert "reason=native_output_present" in caplog.text
+    assert "denial_ack=True" in caplog.text
+    methods = [method for method, _ in acp.calls]
+    assert methods.count("session/prompt") == methods.count("session/cancel") == 1
 
 
 @pytest.mark.parametrize("bad", [
@@ -123,9 +195,11 @@ async def test_no_tool_choice_cannot_recover_native_attempt(acp, api, payload):
     '{"content":null,"tool_calls":[{"name":"undeclared","arguments":{}}]}',
     '{"content":null,"tool_calls":[{"name":"read","arguments":{"path":42}}]}',
 ])
-async def test_recovery_still_validates_name_and_schema(acp, api, response):
+@pytest.mark.parametrize("raw_output", [None, {}])
+async def test_recovery_still_validates_name_and_schema(acp, api, response, raw_output):
     with pytest.raises(UpstreamProtocolViolation):
-        await collect(acp, api, [*denied(), update("agent_message_chunk", response), FINISH])
+        frames = [*denied(rawOutput=raw_output), update("agent_message_chunk", response), FINISH]
+        await collect(acp, api, frames)
 
 
 async def test_irrelevant_denial_and_foreign_session_are_not_current_attempts(acp, api):
@@ -145,9 +219,6 @@ async def test_unresolved_native_without_terminal_is_blocked(acp, api):
     ([native(tool_id=None)], "invalid_tool_id", 0),
     ([native(status="in_progress")], "native_start_not_pending", 0),
     ([native(), native()], "invalid_native_start", 1),
-    ([native(rawOutput="PRIVATE FIXTURE OUTPUT")], "native_output_present", 0),
-    ([native(), native("tool_call_update", status="completed", rawOutput="PRIVATE FIXTURE OUTPUT"),
-      update("agent_message_chunk", PROPOSAL), FINISH], "native_output_present", 1),
     ([native(), native("tool_call_update", status="failed")], "unconfirmed_native_failure", 1),
     ([native(), FINISH], "pending_at_terminal", 1),
     ([native()], "pending_without_failure", 1),
@@ -164,6 +235,30 @@ async def test_block_logs_identify_cause_without_native_details(acp, api, caplog
         f"(client_functions=True reason={reason} pending={pending})"]
     assert "PRIVATE FIXTURE" not in caplog.text
     assert [method for method, _ in acp.calls].count("session/prompt") == 1
+
+
+@pytest.mark.parametrize("prefix,kind,status,fields,diagnostic", [
+    ([], "tool_call", "pending", {"rawOutput": "PRIVATE FIXTURE OUTPUT"},
+     "phase=start status=pending raw_output=present content=absent denial_ack=False"),
+    ([native(tool_id="PRIVATE FIXTURE ID")], "tool_call_update", "completed",
+     {"rawOutput": "PRIVATE FIXTURE OUTPUT"},
+     "phase=update status=completed raw_output=present content=absent denial_ack=False"),
+    ([], "tool_call_update", "PRIVATE FIXTURE STATUS", {"rawOutput": {}, "content": [
+        {"type": "text", "text": "PRIVATE FIXTURE CONTENT"}]},
+     "phase=update status=other raw_output=empty_object content=present denial_ack=False"),
+])
+async def test_native_output_diagnostic_contains_only_fixed_labels(
+    acp, api, caplog, prefix, kind, status, fields, diagnostic,
+):
+    receipt = native(kind, "PRIVATE FIXTURE ID", status, title="PRIVATE FIXTURE TITLE",
+                     rawInput={"path": "PRIVATE FIXTURE PATH"}, **fields)
+    with pytest.raises(MioraCloudToolBlocked) as blocked:
+        await collect(acp, api, [*prefix, receipt, update("agent_message_chunk", PROPOSAL), FINISH])
+    assert blocked.value.error_code == "upstream_tool_blocked"
+    assert caplog.messages == ["Miora ACP turn blocked: upstream_tool_blocked "
+        f"(client_functions=True reason=native_output_present pending={len(prefix)}) {diagnostic}"]
+    assert "PRIVATE FIXTURE" not in caplog.text
+    assert "PRIVATE FIXTURE" not in str(blocked.value)
 
 
 async def test_denial_recovers_across_placeholder_and_interrupted_notices(acp, api):
