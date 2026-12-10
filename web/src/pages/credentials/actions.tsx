@@ -58,6 +58,7 @@ export interface Actions {
   remove: (credential: Credential) => void;
   probe: (credential: Credential) => void;
   checkin: (credential: Credential) => void;
+  toggleCheckin: (credential: Credential) => void;
   growth: (credential: Credential) => void;
   activity: (credential: Credential) => void;
   credits: (credential: Credential, ledger: Ledger) => void;
@@ -110,7 +111,7 @@ export function buildActions(deps: ActionsDeps): Actions {
         () => api.toggleCredential(credential.id, credential.enabled !== 1),
         // 文案与「已暂停」状态一致：只摘对话流量，后台任务不受影响
         credential.enabled === 1
-          ? "已暂停该凭证的对话流量；签到 / 刷新 / 探测照常。"
+          ? "已暂停该凭证的对话流量；不改变签到、刷新或探测设置。"
           : "已恢复该凭证的对话流量。",
       ),
     pin: (credential) =>
@@ -145,6 +146,13 @@ export function buildActions(deps: ActionsDeps): Actions {
           setBusy(false);
         }
       })(),
+    toggleCheckin: (credential) => {
+      const paused = !credential.checkin_paused;
+      void run(
+        () => api.setCheckinPaused(credential.id, paused),
+        paused ? "已停止该账号签到，不影响模型调用。" : "已恢复该账号签到。",
+      );
+    },
     checkin: (credential) =>
       void (async () => {
         setBusy(true);

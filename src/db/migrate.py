@@ -117,7 +117,8 @@ SCHEMA_NAME = "schema.sql"
 # 45：Miora 自动暂停标记；历史手动暂停账号不回填。
 # 46：破坏性清理只认新版渠道解析器给出的零余额证据，旧展示值不回填。
 # 47：log_events 新增 provider / credential_id；老库历史行保留 NULL，读路径按需补齐展示。
-SCHEMA_VERSION = 47
+# 48：credentials 新增 checkin_paused；默认 0，升级后已有账号照常签到。
+SCHEMA_VERSION = 48
 
 # (表, 列定义)：历史库升级时逐条补列
 _MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -142,6 +143,7 @@ _MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
     # 避免为管理台展示改动调度排序行为
     ("credentials", "quota_packages TEXT"),
     ("credentials", "quota_detail TEXT"),
+    ("credentials", "checkin_paused INTEGER NOT NULL DEFAULT 0"),
     ("credentials", "miora_exhausted_at INTEGER"),
     ("credentials", "quota_zero_token TEXT"),
     ("credentials", "web_cookie_state TEXT"),  # 网页明细源状态：NULL/ok/expired

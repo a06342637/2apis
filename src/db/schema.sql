@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS credentials (
     nickname         TEXT NOT NULL DEFAULT '',
     data_enc         BLOB NOT NULL,          -- Fernet 加密的凭证 JSON
     enabled          INTEGER NOT NULL DEFAULT 1,   -- 用户软开关
+    checkin_paused   INTEGER NOT NULL DEFAULT 0,   -- 只停止此凭证的签到
     disabled         INTEGER NOT NULL DEFAULT 0,   -- session 死亡硬禁用
     disabled_reason  TEXT,
     pinned           INTEGER NOT NULL DEFAULT 0,   -- 手动指定当前凭证

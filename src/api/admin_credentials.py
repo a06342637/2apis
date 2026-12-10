@@ -28,6 +28,7 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, Response
 
 from ..audit.actions import (
+    ACTION_CREDENTIAL_CHECKIN_SETTINGS,
     ACTION_CREDENTIAL_DELETE,
     ACTION_CREDENTIAL_EXPORT,
     ACTION_CREDENTIAL_IMPORT,
@@ -344,6 +345,10 @@ def _zen_slot_target(credentials) -> str | None:
     return rows[0]["id"]
 
 
+class _CheckinPaused(InvalidRequest):
+    """Manual check-in is paused; a batch reports this row as skipped."""
+
+
 def create_router(services: Services) -> APIRouter:
     router = APIRouter()
     credentials = services.credentials
@@ -385,6 +390,10 @@ def create_router(services: Services) -> APIRouter:
                 error or ("credential not found" if capability is None
                           else f"credential does not support {capability}"))
         return provider, data
+
+    def require_checkin_enabled(credential_id: str) -> None:
+        if credentials.is_checkin_paused(credential_id):
+            raise _CheckinPaused("该账号已停止签到，请先恢复签到。")
 
     @router.get("/api/credentials")
     async def list_credentials(sort: str | None = None, order: str | None = None,
@@ -940,13 +949,32 @@ def create_router(services: Services) -> APIRouter:
         schedule_probe(credential_id)
         return {"ok": True}
 
+    @router.put("/api/credentials/{credential_id}/checkin-settings")
+    async def set_checkin_settings(credential_id: str, payload: dict,
+                                   _csrf: None = Depends(csrf_protected),
+                                   principal=Depends(principal_from_request)):
+        require_operator(principal)
+        paused = payload.get("paused")
+        if not isinstance(paused, bool):
+            raise InvalidRequest("paused must be a boolean")
+        provider_id = credentials.provider_of(credential_id)
+        if provider_id is not None and getattr(registry.get(provider_id), "checkin", None) is None:
+            raise InvalidRequest("credential does not support checkin")
+        if not credentials.set_checkin_paused(credential_id, paused):
+            raise InvalidRequest("credential not found")
+        services.audit.record(actor=principal.username, action=ACTION_CREDENTIAL_CHECKIN_SETTINGS,
+                              target=credential_id, detail="停止签到" if paused else "恢复签到")
+        return {"checkin_paused": paused}
+
     @router.post("/api/credentials/{credential_id}/checkin")
     async def checkin_credential(credential_id: str,
                                  _csrf: None = Depends(csrf_protected),
                                  principal=Depends(principal_from_request)):
         require_operator(principal)
+        require_checkin_enabled(credential_id)
         async with services.maintenance.slot(
                 credentials.provider_of(credential_id) or "", credential_id, "checkin"):
+            require_checkin_enabled(credential_id)
             provider, data = provider_for(credential_id, "checkin")
             return await checkin_credential_once(credentials, provider, data,
                                                  credential_id, schedule_probe,
@@ -1069,6 +1097,8 @@ def create_router(services: Services) -> APIRouter:
                     if not credentials.revive(credential_id, force=force_revive):
                         return {"id": credential_id, "ok": False, "error": "credential not found"}
                     return {"id": credential_id, "ok": True}
+                if action == "checkin":
+                    require_checkin_enabled(credential_id)
                 kind = "quota_probe" if action == "probe" else "checkin"
                 async with AsyncExitStack() as slot:
                     if not (reason := admission_stop_reason()):
@@ -1092,11 +1122,14 @@ def create_router(services: Services) -> APIRouter:
                             credentials, provider, data, credential_id)
                         return {"id": credential_id, "ok": bool(detail["probed"]),
                                 "detail": detail}
+                    require_checkin_enabled(credential_id)
                     provider, data = provider_for(credential_id, "checkin")
                     detail = await checkin_credential_once(
                         credentials, provider, data, credential_id, schedule_probe,
                         services.checkin_events)
                     return {"id": credential_id, "ok": bool(detail["ok"]), "detail": detail}
+            except _CheckinPaused as error:
+                return {"id": credential_id, "ok": False, "skipped": True, "error": str(error)}
             except (InvalidRequest, MaintenanceBusy) as error:
                 # 凭证不存在 / 渠道不支持该能力：可预期的逐条失败，原因直接可读
                 return {"id": credential_id, "ok": False, "error": str(error)}
@@ -1147,7 +1180,7 @@ def create_router(services: Services) -> APIRouter:
         skipped = sum(bool(row.get("skipped")) for row in results)
         return {"action": action, "total": len(results), "succeeded": succeeded,
                 "failed": len(results) - succeeded - skipped, "results": results,
-                **({"skipped": skipped} if action == "delete_zero" else {})}
+                **({"skipped": skipped} if action == "delete_zero" or skipped else {})}
 
     @router.get("/api/credentials/{credential_id}/checkin")
     async def checkin_status(credential_id: str,

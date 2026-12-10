@@ -830,6 +830,26 @@ def test_migrate_creates_rescue_covering_index(tmp_path):
         db.close()
 
 
+def test_migrate_defaults_existing_accounts_on_and_preserves_changed_checkin_setting(memory_repo):
+    from src.db.migrate import SCHEMA_VERSION
+
+    credentials, db = memory_repo
+    cid = credentials.add(provider="raccoon", credential_data={"uid": "legacy"})
+    credentials.set_enabled(cid, False)
+    conn = db.connect()
+    conn.execute("ALTER TABLE credentials DROP COLUMN checkin_paused")
+    conn.execute("PRAGMA user_version = 47")
+    apply_schema(conn)
+    row = credentials.list_all()[0]
+    assert row["id"] == cid and row["enabled"] == 0 and row["checkin_paused"] is False
+    assert credentials.credential_data(cid) == {"uid": "legacy"}
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+    assert credentials.set_checkin_paused(cid, True)
+    apply_schema(conn)
+    assert credentials.list_all()[0]["checkin_paused"] is True
+    assert credentials.is_checkin_paused(cid) and credentials.maintenance_allowed(cid)
+
+
 def test_migrate_adds_log_attribution_columns_to_legacy_db(tmp_path):
     from src.db.migrate import SCHEMA_VERSION
 

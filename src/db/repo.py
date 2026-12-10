@@ -433,6 +433,16 @@ class CredentialRepository:
                     detail="管理台启用" if enabled else "管理台停用")
         return cursor.rowcount > 0
 
+    def set_checkin_paused(self, credential_id: str, paused: bool,
+                           *, now: int | None = None) -> bool:
+        """签到开关独立于调度、健康状态和凭证数据。"""
+        with self._db.transaction() as conn:
+            cursor = conn.execute(
+                "UPDATE credentials SET checkin_paused = ?, "
+                "updated_at = MAX(?, updated_at + 1) WHERE id = ?",
+                (int(paused), _now(now), credential_id))
+        return cursor.rowcount > 0
+
     def set_pinned(self, credential_id: str | None) -> bool:
         """指定唯一被 pin 的凭证（`None` = 取消指定）。
 
@@ -1126,6 +1136,12 @@ class CredentialRepository:
             "SELECT provider FROM credentials WHERE id = ?", (credential_id,)).fetchone()
         return row["provider"] if row else None
 
+    def is_checkin_paused(self, credential_id: str) -> bool:
+        row = self._db.connect().execute(
+            "SELECT 1 FROM credentials WHERE id = ? AND checkin_paused = 1",
+            (credential_id,)).fetchone()
+        return row is not None
+
     def maintenance_allowed(self, credential_id: str) -> bool:
         """存在且未硬禁用才允许维护；API软暂停/冷却不停止登录票据维护。"""
         row = self._db.connect().execute(
@@ -1278,7 +1294,7 @@ class CredentialRepository:
             "created_at, added_by, "
             "quota_expiry_ladder, quota_packages, quota_detail, data_enc, "
             "web_cookie_state, routing_weight, login_secret, miora_exhausted_at, "
-            "token_expires_at, token_issued_at, "
+            "checkin_paused, token_expires_at, token_issued_at, "
             # 编辑版本号 + 账号级模型白名单：管理台编辑对话框据此带
             # `expected_updated_at`（冲突检测）并回显 glob 列表。
             "updated_at, allowed_models, "
@@ -1295,6 +1311,7 @@ class CredentialRepository:
         out: list[dict[str, Any]] = []
         for row in rows:
             rec = dict(row)
+            rec["checkin_paused"] = bool(row["checkin_paused"])
             # data_enc 只用于派生 token 时间，绝不进响应
             data_enc = rec.pop("data_enc", None)
             if not include_nickname:
@@ -1670,13 +1687,16 @@ class CheckinEventRepository:
         只数**最近一段**连续 `ok=0`：中间只要成功过一次就清零（第二次成功
         即修复，不该继续挂着告警）。`since` 之外的行不参与，避免长期失败
         凭证在保留期边缘反复进出。返回 `[{credential_id, streak, last_ts,
-        message}]`，按失败次数降序（最严重的排前面）。
+        message}]`，按失败次数降序（最严重的排前面）。已停止签到的账号
+        不进入告警筛选，历史记录仍保留。
         """
         if min_streak <= 0:
             return []
         rows = self._db.connect().execute(
-            "SELECT credential_id, ts, ok, message FROM checkin_events "
-            "WHERE ts >= ? ORDER BY credential_id, ts DESC, rowid DESC", (since,)).fetchall()
+            "SELECT credential_id, ts, ok, message FROM checkin_events e "
+            "WHERE ts >= ? AND NOT EXISTS ("
+            "SELECT 1 FROM credentials c WHERE c.id = e.credential_id AND c.checkin_paused = 1) "
+            "ORDER BY credential_id, ts DESC, rowid DESC", (since,)).fetchall()
         streaks: dict[str, dict[str, Any]] = {}
         finished: set[str] = set()
         for row in rows:

@@ -91,6 +91,22 @@ def test_checkin_events_latest_since_picks_newest_per_credential(tmp_path):
     db.close()
 
 
+def test_stopped_account_is_excluded_from_failure_alerts_but_keeps_history(memory_repo):
+    credentials, db = memory_repo
+    events = CheckinEventRepository(db)
+    first = credentials.add(provider="raccoon", credential_data={"uid": "first"})
+    other = credentials.add(provider="raccoon", credential_data={"uid": "other"})
+    for cid in (first, other):
+        events.record(credential_id=cid, result=CheckinResult(ok=False), now=50)
+    assert credentials.set_checkin_paused(first, True)
+    assert [row["credential_id"] for row in events.consecutive_failures(min_streak=1, since=0)] == [
+        other]
+    assert events.recent(first)[0]["ok"] == 0
+    assert credentials.set_checkin_paused(first, False)
+    assert {row["credential_id"] for row in events.consecutive_failures(min_streak=1, since=0)} == {
+        first, other}
+
+
 def test_consecutive_failures_counts_only_trailing_streak(tmp_path):
     """只数最近一段连续失败：中间成功一次即清零，窗口外不参与。"""
     db = Database(tmp_path / "streak.sqlite3")

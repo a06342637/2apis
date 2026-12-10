@@ -47,6 +47,17 @@ def repo(tmp_path):
 
 
 @pytest.fixture()
+def memory_repo():
+    """SQLite 仓储，不访问磁盘；供与文件权限无关的测试使用。"""
+    db = Database(":memory:")
+    try:
+        apply_schema(db.connect())
+        yield CredentialRepository(db, CredentialCipher(SECRET)), db
+    finally:
+        db.close()
+
+
+@pytest.fixture()
 def db(tmp_path):
     """建表后的裸 `Database` 临时库夹具（5 处逐字节等价的副本收敛到此）。"""
     database = Database(tmp_path / "t.sqlite3")

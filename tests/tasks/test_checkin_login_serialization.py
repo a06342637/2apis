@@ -65,7 +65,7 @@ async def test_autologin_and_refresh_read_and_commit_in_order(credentials):
     assert credentials.credential_data(cid)["refresh_token"] == "refresh-refresh"
 
 
-@pytest.mark.parametrize("change", ["replace", "delete", "corrupt"])
+@pytest.mark.parametrize("change", ["replace", "delete", "corrupt", "pause"])
 async def test_waiting_login_never_overwrites_changed_or_unreadable_credentials(
         credentials, change, caplog):
     original = {"access_token": "initial", "uid": "one"}
@@ -75,6 +75,8 @@ async def test_waiting_login_never_overwrites_changed_or_unreadable_credentials(
         credentials.save_credential_data(cid, {"access_token": "new-account", "uid": "two"})
     elif change == "delete":
         credentials.delete(cid)
+    elif change == "pause":
+        credentials.set_checkin_paused(cid, True)
     else:
         with credentials._db.transaction() as conn:
             conn.execute("UPDATE credentials SET data_enc=? WHERE id=?", (b"broken", cid))
@@ -94,8 +96,34 @@ async def test_waiting_login_never_overwrites_changed_or_unreadable_credentials(
         assert credentials.credential_data(cid)["uid"] == "two"
     elif change == "delete":
         assert credentials.credential_data(cid) is None
+    elif change == "pause":
+        assert credentials.credential_data(cid) == original
     else:
         assert "凭证解密失败" in caplog.text
+
+
+async def test_pause_during_autologin_commits_new_ticket_without_checking_in(credentials):
+    data = {"access_token": "initial", "uid": "one"}
+    cid = credentials.add(provider="raccoon", credential_data=data)
+    candidate = credentials.candidates()[0]
+    refreshed = {**data, "access_token": "rotated"}
+
+    class Provider:
+        async def relogin(self, original):
+            assert original == data
+            credentials.set_checkin_paused(cid, True)
+            return refreshed
+
+        async def checkin(self, _data):
+            pytest.fail("must not start another check-in after the pause")
+
+    provider = Provider()
+    task = CheckinTask(credentials, {"raccoon": provider}, auto_login=True)
+    failure = CheckinResult(ok=False)
+    result = await task._try_autologin(provider, candidate, data, failure, "day|one", "day")
+    assert result == (failure, refreshed)
+    assert credentials.credential_data(cid) == refreshed
+    assert credentials.is_checkin_paused(cid)
 
 
 async def test_cancelled_autologin_commits_rotated_token_before_releasing_lock(credentials):

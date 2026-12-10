@@ -429,6 +429,11 @@ export const api = {
       method: "POST",
       ...json({ action: "delete_zero", ids, confirmed: true, zero_tokens: zeroTokens }),
     }, BATCH_TIMEOUT_MS),
+  setCheckinPaused: (id: string, paused: boolean) =>
+    request<{ checkin_paused: boolean }>(`/api/credentials/${id}/checkin-settings`, {
+      method: "PUT",
+      body: JSON.stringify({ paused }),
+    }),
   checkinCredential: (id: string) =>
     request<CheckinResult>(`/api/credentials/${id}/checkin`, { method: "POST" }),
   checkinStatus: (id: string) =>

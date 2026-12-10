@@ -1,6 +1,7 @@
 import {
   ArrowDownIcon,
   CalendarCheck,
+  CalendarOff,
   Cookie,
   Download,
   FolderInput,
@@ -94,7 +95,7 @@ export function ColumnHeaderRow({
                     hint={<ColumnHint text="昵称；「已指定」＝调度器优先用该凭证（全局唯一）。渠道名与数量在分组标题行。" />} />
       <SortableHead label="状态 / 健康度" columnKey="health" active={sort === "health"}
                     direction={order} onToggle={toggle} testId={`sort-${groupKey}-health`}
-                    hint={<ColumnHint text="状态：可用/冷却中/已禁用/已暂停/额度耗尽。已暂停只摘对话流量，签到/刷新/探测照常；冷却中到期恢复。健康度四态：已知百分比/未探测/无探测/已耗尽——未探测＝探测失败或渠道未给额度（可重试）≠已耗尽；无探测＝免费层无额度接口。调度器优先百分比高者，打平比积分。" />} />
+                    hint={<ColumnHint text="状态：可用/冷却中/已禁用/已暂停/额度耗尽。已暂停只摘对话流量，不改变签到、刷新或探测设置；冷却中到期恢复。健康度四态：已知百分比/未探测/无探测/已耗尽——未探测＝探测失败或渠道未给额度（可重试）≠已耗尽；无探测＝免费层无额度接口。调度器优先百分比高者，打平比积分。" />} />
       <SortableHead label="额度" columnKey="quota_remaining"
                     active={sort === "quota_remaining"} direction={order}
                     onToggle={toggle} testId={`sort-${groupKey}-quota_remaining`}
@@ -116,7 +117,7 @@ export function ColumnHeaderRow({
         <TableHead aria-hidden />
       )}
       {canWrite && (
-        <TableHead className="text-right"><span className="inline-flex items-center gap-1">操作<ColumnHint text="探测/签到：行内常驻。更多操作（⋯）：成长中心（仅 CodeBuddy）、活跃上报（CodeBuddy 与 CodeBuddy 国际）、指定、暂停/恢复、删除。变动流水在额度列下箭头。" /></span></TableHead>
+        <TableHead className="text-right"><span className="inline-flex items-center gap-1">操作<ColumnHint text="探测/签到：行内常驻。更多操作（⋯）：停止/恢复签到、成长中心（仅 CodeBuddy）、活跃上报（CodeBuddy 与 CodeBuddy 国际）、指定、暂停/恢复、删除。变动流水在额度列下箭头。" /></span></TableHead>
       )}
     </TableRow>
   );
@@ -162,6 +163,8 @@ export function Row({
   // 本行讲哪本账由渠道决定（`providerLedger`）：数值、口径说明、流水入口都按
   // 它取——两本账在上游是两套接口、量级差一个数量级，混在一行里会被读成
   // 同一本账的两次读数。CodeArts 的额度来自积分接口，其余渠道是套餐口径。
+  const checkinSupported = supportsCheckin(credential.provider);
+  const checkinPaused = credential.checkin_paused === true;
   const creditsLedger = ledger === "credits";
   const remaining = credential.quota_remaining;
   const total = credential.quota_total;
@@ -372,7 +375,7 @@ export function Row({
                 {/* 探测 / 签到是高频日常动作，从「更多」菜单提出来常驻，
                     少一次点击；其余低频动作仍收在菜单里。
                     zen / kilo 免费层探测无意义（上游无额度接口，探测恒失败）；
-                    签到现全渠道支持（CodeArts 已接入）。 */}
+                    签到仅在支持的渠道显示。 */}
                 {hasQuotaProbe(credential.provider) && (
                   <>
                     <Button
@@ -384,15 +387,17 @@ export function Row({
                     >
                       <RefreshCw className="size-3.5" /> 探测
                     </Button>
-                    {supportsCheckin(credential.provider) && (
+                    {checkinSupported && (
                       <Button
                         size="sm"
                         variant="default"
-                        disabled={busy}
+                        disabled={busy || checkinPaused}
+                        title={checkinPaused ? "请在更多操作中恢复签到" : undefined}
                         data-testid={`checkin-${credential.id}`}
                         onClick={() => actions.checkin(credential)}
                       >
-                        <CalendarCheck className="size-3.5" /> 签到
+                        {checkinPaused ? <><CalendarOff className="size-3.5" /> 已停签</>
+                          : <><CalendarCheck className="size-3.5" /> 签到</>}
                       </Button>
                     )}
                   </>
@@ -423,13 +428,19 @@ export function Row({
                         <Radio className="size-4" /> 活跃上报
                       </DropdownMenuItem>
                     )}
-                    {supportsCheckin(credential.provider) && (
-                      <DropdownMenuItem
-                        onSelect={() => actions.checkinLog(credential)}
-                        title="签到审计日志：最近几次签到的时间/结果/领取积分/上游业务码"
-                      >
-                        <History className="size-4" /> 签到记录
-                      </DropdownMenuItem>
+                    {checkinSupported && (
+                      <>
+                        <DropdownMenuItem onSelect={() => actions.toggleCheckin(credential)}>
+                          {checkinPaused ? <><CalendarCheck className="size-4" /> 恢复签到</>
+                            : <><CalendarOff className="size-4" /> 停止签到</>}
+                        </DropdownMenuItem>
+                        <DropdownMenuItem
+                          onSelect={() => actions.checkinLog(credential)}
+                          title="签到审计日志：最近几次签到的时间/结果/领取积分/上游业务码"
+                        >
+                          <History className="size-4" /> 签到记录
+                        </DropdownMenuItem>
+                      </>
                     )}
                     <DropdownMenuSeparator />
                     {credential.disabled === 1 && (
