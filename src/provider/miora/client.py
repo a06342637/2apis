@@ -284,13 +284,19 @@ class _ToolHandoff:
     allowed: bool
     declared_names: frozenset[str] = frozenset()
     attempts: dict[str, str] = field(default_factory=dict)
+    early_denials: set[str] = field(default_factory=set)
     noop_commands: set[str] = field(default_factory=set)
     caller_prefixed: set[str] = field(default_factory=set)
     pending: int = 0
 
     def deny(self, tool_id: str) -> None:
-        if self.attempts.get(tool_id) == "pending":
+        state = self.attempts.get(tool_id)
+        if state == "pending":
             self.attempts[tool_id] = "denied"
+        elif state is None and len(self.early_denials) < MAX_NATIVE_TOOL_ATTEMPTS:
+            # GET/POST notifications can arrive in either order. This is a local ACK,
+            # not a tool start; only a later matching pending start may consume it.
+            self.early_denials.add(tool_id)
 
     def consume_unknown_caller_notice(self, chunk: str) -> bool:
         stripped = chunk.strip()
@@ -404,7 +410,8 @@ class _ToolHandoff:
                 self.attempts[tool_id] = "failed"
                 self.caller_prefixed.add(tool_id)
                 return
-            self.attempts[tool_id] = "pending"
+            self.attempts[tool_id] = "denied" if tool_id in self.early_denials else "pending"
+            self.early_denials.discard(tool_id)
             self.pending += 1
             return
         if not (confirmed_denial or sandbox_error):
@@ -1113,7 +1120,7 @@ class MioraClient(LazyClients):
                     has_reply = True
                 yield event
         if not has_reply:
-            raise MioraEmptyResponse("Miora returned no answer content")
+            raise MioraEmptyResponse("Miora returned no answer content or client tool calls")
         yield finish
 
 

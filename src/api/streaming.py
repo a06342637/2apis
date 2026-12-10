@@ -9,7 +9,9 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
 from anyio import CancelScope
+from starlette.requests import ClientDisconnect
 from starlette.responses import JSONResponse, Response, StreamingResponse
+from starlette.types import Receive
 
 from ..compat.openai.errors import error_payload
 from ..engine.context_stream import ContextBoundIterator
@@ -32,6 +34,33 @@ JSON_KEEPALIVE_BYTES = b"\n"
 # **不能取消在途取帧任务**——取消会穿透关闭上游流，慢上下文首字 40–71s
 # 的请求会被误杀成空回复。
 STREAM_START_GRACE_SECONDS = 5.0
+
+
+async def _wait_for_disconnect(receive: Receive) -> None:
+    while (await receive())["type"] != "http.disconnect":
+        # Queued ASGI messages can be returned without suspending the listener.
+        await asyncio.sleep(0)
+
+
+async def wait_before_response(tasks: set[asyncio.Future[Any]], *, receive: Receive | None,
+                               timeout: float | None = None) -> set[asyncio.Future[Any]]:
+    """Wait after reading the body, while this code owns ASGI receive exclusively."""
+    disconnected = (
+        asyncio.create_task(_wait_for_disconnect(receive)) if receive is not None else None
+    )
+    try:
+        waiting = tasks if disconnected is None else tasks | {disconnected}
+        done, _ = await asyncio.wait(waiting, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+        if disconnected is not None and disconnected in done:
+            disconnected.result()
+            raise ClientDisconnect()
+        return done
+    finally:
+        if disconnected is not None:
+            # The response (including its own listener) can take over only after we exit.
+            disconnected.cancel()
+            with CancelScope(shield=True):
+                await asyncio.gather(disconnected, return_exceptions=True)
 
 
 async def with_keepalive(frames: AsyncIterator[bytes],
@@ -201,6 +230,7 @@ async def respond_with_stream_start(frames: AsyncIterator[bytes],
                                     terminal: dict[str, str],
                                     media_type: str = "text/event-stream",
                                     release: Callable[[], None] | None = None,
+                                    *, receive: Receive | None = None,
                                     ) -> Response:
     """拉首帧后再发响应头：无效请求返回 400，运营暂停返回 503。
 
@@ -223,8 +253,7 @@ async def respond_with_stream_start(frames: AsyncIterator[bytes],
             grace_wait.close()
             raise
         try:
-            done, _ = await asyncio.wait({pending, grace},
-                                         return_when=asyncio.FIRST_COMPLETED)
+            done = await wait_before_response({pending, grace}, receive=receive)
         finally:
             grace.cancel()
             with CancelScope(shield=True):
@@ -278,10 +307,11 @@ async def respond_with_keepalive(
         *, grace: float,
         convert: Callable[[dict[str, Any]], Any] | None = None,
         release: Callable[[], None] | None = None,
-        encode: Callable[[Any], AsyncIterator[bytes]] | None = None) -> Response:
+        encode: Callable[[Any], AsyncIterator[bytes]] | None = None,
+        receive: Receive | None = None) -> Response:
     """非流式出口的保活（`nonstream_keepalive_seconds`，默认 0 关闭）。
 
-    **宽限期设计**：先等 `grace` 秒。
+    **宽限期设计**：先等 `grace` 秒；关闭保活（`grace <= 0`）时直接等完整结果。
 
     - 期间完成 → 返回普通 `JSONResponse`：状态码、`Content-Length`、字节内容
       与不开保活时**完全一致**，异常也照常抛给上层异常处理器（400/503 不变）。
@@ -297,7 +327,8 @@ async def respond_with_keepalive(
     """
     task = asyncio.ensure_future(work())
     try:
-        done, _ = await asyncio.wait({task}, timeout=grace)
+        done = await wait_before_response({task}, receive=receive,
+                                          timeout=grace if grace > 0 else None)
     except BaseException:
         # 客户端断开 / 上层取消：必须把工作协程一起收掉，否则它继续跑完整个
         # 上游调用（真实计费）却没人接收结果。

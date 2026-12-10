@@ -15,7 +15,6 @@ from typing import Any
 from anyio import CancelScope
 from fastapi import Request
 from fastapi.responses import JSONResponse, StreamingResponse
-from starlette.requests import ClientDisconnect
 
 from ..auth.access import model_allowed
 from ..compat.openai.request import ChatRequest, InvalidRequest
@@ -30,7 +29,12 @@ from .account_models import account_model_tables
 from .chat_media_gate import chat_account_tables, ensure_chat_endpoint, force_image_request
 from .deps import ApiKeyPrincipal, Services, _ensure_not_paused, get_services, read_json_body
 from .miora_preflight import miora_account_scope, preflight_miora
-from .streaming import respond_with_keepalive, respond_with_stream_start, with_keepalive
+from .streaming import (
+    respond_with_keepalive,
+    respond_with_stream_start,
+    wait_before_response,
+    with_keepalive,
+)
 
 # 目录在响应头/保活之前加载；为默认 60 秒准入排队留出代理超时余量。
 MIORA_CATALOG_PREFLIGHT_SECONDS = 35.0
@@ -128,12 +132,6 @@ async def dispatch_compat(
     )
 
 
-async def _wait_client_disconnect(request: Request) -> None:
-    # Only called after the JSON body is fully read and before a response owns receive().
-    while (await request.receive())["type"] != "http.disconnect":
-        pass
-
-
 async def _chat_miora_catalog(services: Services, request: Request, executor: Executor,
                               chat: ChatRequest, principal: ApiKeyPrincipal,
                               account_ids: tuple[str, ...], binding: str
@@ -150,23 +148,17 @@ async def _chat_miora_catalog(services: Services, request: Request, executor: Ex
     catalog = asyncio.create_task(account_model_tables(
         services, account_ids, binding, ready_for_chat=ready_for_chat,
     ))
-    disconnected = asyncio.create_task(_wait_client_disconnect(request))
     try:
         async with asyncio.timeout(MIORA_CATALOG_PREFLIGHT_SECONDS):
-            done, _ = await asyncio.wait({catalog, disconnected},
-                                         return_when=asyncio.FIRST_COMPLETED)
-            if disconnected in done:
-                disconnected.result()
-                raise ClientDisconnect()
+            await wait_before_response({catalog}, receive=request.receive)
             return catalog.result()
     except TimeoutError as error:
         # 尚未推理/占用 Key 配额，不能回落到全池目录。
         raise NoHealthyCredential("Miora account model catalog timed out", retry_after=5) from error
     finally:
         catalog.cancel()
-        disconnected.cancel()
         with CancelScope(shield=True):
-            await asyncio.gather(catalog, disconnected, return_exceptions=True)
+            await asyncio.gather(catalog, return_exceptions=True)
 
 
 async def dispatch_chat(
@@ -240,25 +232,13 @@ async def dispatch_chat(
             raise
         return await respond_with_stream_start(
             _release_when_done(frames, lease), terminal,
-            media_type="text/event-stream", release=lease.release)
-    # 非流式保活（`nonstream_keepalive_seconds`，默认 0 = 关闭）：宽限期内
-    # 完成仍是逐字节相同的 JSONResponse，超时才转 chunked 吐空白心跳。
+            media_type="text/event-stream", release=lease.release, receive=request.receive)
+    # 未发头时持续监听断开，即使上游尚未返回任何事件。发头后由响应接管 receive。
     keepalive = float(getattr(settings, "nonstream_keepalive_seconds", 0) or 0)
-    if keepalive > 0:
-        return await respond_with_keepalive(
-            lambda: executor.complete(chat_request, username=principal.username,
-                                      provider_binding=binding,
-                                      **execution_scope,
-                                      is_disconnected=request.is_disconnected),
-            grace=keepalive, convert=convert, release=lease.release)
-    try:
-        completion = await executor.complete(chat_request, username=principal.username,
-                                             provider_binding=binding,
-                                             **execution_scope,
-                                             is_disconnected=request.is_disconnected)
-    finally:
-        lease.release()
-    return JSONResponse(convert(completion) if convert else completion)
+    return await respond_with_keepalive(
+        lambda: executor.complete(chat_request, username=principal.username,
+                                  provider_binding=binding, **execution_scope),
+        grace=keepalive, convert=convert, release=lease.release, receive=request.receive)
 
 
 def _admit_quota(request: Request, principal: ApiKeyPrincipal,

@@ -90,8 +90,36 @@ async def test_acknowledged_failed_receipt_with_empty_object_preserves_handoff(
     assert not any(method == "session/cancel" for method, _ in acp.calls)
 
 
+async def test_denial_ack_before_tool_start_preserves_validated_handoff(acp, api):
+    frames = [
+        AcpPermissionDenied("native-fixture"),
+        native(),
+        native("tool_call_update", status="failed", rawOutput={}, content=[]),
+        update("agent_message_chunk", PROPOSAL),
+        FINISH,
+    ]
+    events = await collect(acp, api, frames)
+    assert [event.kind for event in events] == [EventKind.TOOL_CALLS, EventKind.FINISH]
+    assert events[0].tool_calls[0]["function"]["name"] == "read"
+    methods = [method for method, _ in acp.calls]
+    assert methods.count("session/prompt") == 1 and "session/cancel" not in methods
+
+
+async def test_unmatched_early_denials_are_bounded_and_do_not_mark_attempts(acp, api):
+    frames = [AcpPermissionDenied(str(index)) for index in range(MAX_NATIVE_TOOL_ATTEMPTS)]
+    frames += [AcpPermissionDenied("native-fixture"), native(),
+               native("tool_call_update", status="failed", rawOutput={}),
+               update("agent_message_chunk", PROPOSAL), FINISH]
+    with pytest.raises(MioraCloudToolBlocked):
+        await collect(acp, api, frames)
+    methods = [method for method, _ in acp.calls]
+    assert methods.count("session/prompt") == methods.count("session/cancel") == 1
+
+
 @pytest.mark.parametrize("prefix", [
     pytest.param([], id="unsolicited"),
+    pytest.param([AcpPermissionDenied("native-fixture")], id="ack-without-start"),
+    pytest.param([AcpPermissionDenied("other"), native()], id="early-mismatched-ack"),
     pytest.param([native()], id="no-ack"),
     pytest.param([native(), AcpPermissionDenied("unrelated")], id="wrong-id"),
     pytest.param([

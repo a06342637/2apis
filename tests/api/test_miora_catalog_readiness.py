@@ -23,7 +23,7 @@ from src.engine.executor import Executor, ExecutorDeps, NoHealthyCredential
 from src.engine.half_open import HalfOpenGuard
 from src.engine.inflight import InflightGuard
 from src.engine.scheduler import ErrorOutcome, Scheduler
-from src.key_quota import KeyQuotaGuard
+from src.key_quota import KeyQuota, KeyQuotaGuard
 from src.provider.base import Event, EventKind, Model, Quota
 from tests.helpers.constants import SECRET
 
@@ -241,6 +241,54 @@ async def test_disconnected_client_releases_a_pending_catalog_without_routing(mo
             ApiKeyPrincipal("root"), ("selected",), "",
         ), timeout=3)
     assert inbound == 2 and stopped.is_set()
+
+
+@pytest.mark.parametrize(("stream", "keepalive"), [(True, 0), (False, 0), (False, 60)])
+async def test_disconnect_before_answer_releases_inference_and_quota(
+    scoped, monkeypatch, stream, keepalive,
+):
+    from src.api import streaming
+
+    services, executor, provider, ids = scoped
+    entered, closed = asyncio.Event(), asyncio.Event()
+
+    async def list_models(data):
+        assert data["uid"] == "fast"
+        return list(TABLE.values())
+
+    async def stream_chat(data, _payload, model):
+        assert (data["uid"], model) == ("fast", SG)
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+            # Only cancellation can unblock the fake upstream in this test.
+            yield Event(kind=EventKind.CONTENT, content="unexpected")
+        finally:
+            closed.set()
+
+    async def receive():
+        await entered.wait()
+        return {"type": "http.disconnect"}
+
+    provider.list_models, provider.stream_chat = list_models, stream_chat
+    services.settings = SimpleNamespace(default_model=SG, nonstream_keepalive_seconds=keepalive)
+    services.model_aliases, services.model_list_cache = {}, {}
+    services.key_quota, services.user_quota = KeyQuotaGuard(), KeyQuotaGuard()
+    quota = KeyQuota(max_concurrency=1)
+    principal = ApiKeyPrincipal("root", key_id="key", quota=quota, user_quota=quota,
+                                credential_ids=(ids["fast"],), provider_binding="miora")
+    app = FastAPI()
+    app.state.services = services
+    request = Request({"type": "http", "app": app, "headers": []}, receive=receive)
+    req = parse_chat_request({**chat().raw, "stream": stream})
+    monkeypatch.setattr(streaming, "STREAM_START_GRACE_SECONDS", 60)
+    with pytest.raises(ClientDisconnect):
+        await asyncio.wait_for(endpoints.dispatch_chat(
+            services, executor, services.settings, request, principal, req,
+        ), timeout=2)
+    assert entered.is_set() and closed.is_set()
+    assert executor._deps.inflight.count(ids["fast"]) == 0
+    assert services.key_quota.inflight("key") == services.user_quota.inflight("root") == 0
 
 
 @pytest.mark.parametrize("change", ["none", "expired", "rotated"])

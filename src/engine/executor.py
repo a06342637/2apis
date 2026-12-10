@@ -3840,6 +3840,7 @@ def _failure_type(kind: ErrKind | None, error: Exception | None = None, *,
         return error.error_code
     if isinstance(error, UpstreamTurnFailure) and error.error_code in (
         "upstream_tool_blocked", "upstream_invalid_tool_response", "upstream_incomplete_response",
+        "upstream_empty_response",
     ):
         return error.error_code
     if _is_network_error(error):
