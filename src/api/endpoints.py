@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -24,6 +25,7 @@ from ..engine.executor import Executor, NoHealthyCredential, StreamSink
 from ..engine.sse import SSE_COMMENT
 from ..key_quota import Lease, QuotaExceeded
 from ..provider.base import Model, aclose_stream
+from ..request_context import MIORA_CATALOG_SCOPE_KEY
 from ..runtime_settings import RuntimeSettings
 from .account_models import account_model_tables
 from .chat_media_gate import chat_account_tables, ensure_chat_endpoint, force_image_request
@@ -136,10 +138,18 @@ async def _chat_miora_catalog(services: Services, request: Request, executor: Ex
                               chat: ChatRequest, principal: ApiKeyPrincipal,
                               account_ids: tuple[str, ...], binding: str
                               ) -> dict[str, dict[str, Model]]:
+    started = time.perf_counter()
     ready_for_chat = None
+    exact_chat_model = None
     if binding == "miora":
         policy = (principal.allowed_models, principal.user_allowed_models)
         can_route = executor.miora_catalog_readiness(chat, principal.username, account_ids, policy)
+        if (chat.model or "").strip().lower() not in ("", "auto"):
+            target = executor.resolve_target(chat, binding, account_bound=True)
+            model_id = target.model.lower()
+            mapped = services.model_aliases.get("miora", {}).get(model_id, model_id)
+            if mapped.lower() == model_id:
+                exact_chat_model = model_id
 
         def ready(tables: dict[str, dict[str, Model]]) -> bool:
             return can_route(chat_account_tables(tables))
@@ -147,6 +157,7 @@ async def _chat_miora_catalog(services: Services, request: Request, executor: Ex
         ready_for_chat = ready
     catalog = asyncio.create_task(account_model_tables(
         services, account_ids, binding, ready_for_chat=ready_for_chat,
+        exact_chat_model=exact_chat_model,
     ))
     try:
         async with asyncio.timeout(MIORA_CATALOG_PREFLIGHT_SECONDS):
@@ -157,8 +168,11 @@ async def _chat_miora_catalog(services: Services, request: Request, executor: Ex
         raise NoHealthyCredential("Miora account model catalog timed out", retry_after=5) from error
     finally:
         catalog.cancel()
-        with CancelScope(shield=True):
-            await asyncio.gather(catalog, return_exceptions=True)
+        try:
+            with CancelScope(shield=True):
+                await asyncio.gather(catalog, return_exceptions=True)
+        finally:
+            request.scope[MIORA_CATALOG_SCOPE_KEY] = int((time.perf_counter() - started) * 1000)
 
 
 async def dispatch_chat(

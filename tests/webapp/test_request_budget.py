@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 from anyio import CancelScope
 
+from src.request_context import BUDGET_WAIT_SCOPE_KEY
 from src.webapp import request_budget as mod
 from src.webapp.access_log import RequestLogMiddleware
 from src.webapp.request_budget import (
@@ -172,19 +173,25 @@ def test_unknown_invalid_duplicate_or_chunked_length_uses_authoritative_maximum(
     assert request_weight_mb(scope(path="/api/backups/restore", headers=headers)) == 512
 
 
-async def test_active_limit_queues_before_body_read_and_releases_after_completion():
+async def test_active_limit_queues_before_body_read_and_releases_after_completion(monkeypatch):
     app = App()
     app.gates["first"] = asyncio.Event()
+    clock = [1.0]
+    monkeypatch.setattr(mod, "time", SimpleNamespace(perf_counter=lambda: clock[0]))
     middleware = RequestBudgetMiddleware(app, settings=settings())
-    first, first_calls = invoke(middleware, scope("first"))
+    first_scope, second_scope = scope("first"), scope("second")
+    first, first_calls = invoke(middleware, first_scope)
     await until(lambda: app.entered == ["first"])
-    second, second_calls = invoke(middleware, scope("second"))
+    second, second_calls = invoke(middleware, second_scope)
     await until(lambda: middleware.budget.queued_requests == 1)
     assert first_calls.receives == 1 and second_calls.receives == 0
     assert middleware.budget.active_requests == middleware.budget.active_input_mb == 1
+    clock[0] = 1.25
     app.gates["first"].set()
     await asyncio.gather(first, second)
     assert app.entered == ["first", "second"] and second_calls.receives == 1
+    assert first_scope[BUDGET_WAIT_SCOPE_KEY] == 0
+    assert second_scope[BUDGET_WAIT_SCOPE_KEY] == 250
     assert middleware.budget.active_requests == middleware.budget.active_input_mb == 0
     assert middleware.budget.queued_requests == 0
 
@@ -259,6 +266,7 @@ async def test_queue_timeout_returns_503_and_removes_waiter_without_body_read(ti
     rejection, success = [r.getMessage() for r in records]
     assert "status=503" in rejection and rejection.endswith("error_code=resource_queue_timeout")
     assert "status=200" in success and "error_code=" not in success
+    assert all(" budget_wait_ms=" in line for line in (rejection, success))
 
 
 async def test_cancel_queued_request_cleans_waiter_and_does_not_read_body():

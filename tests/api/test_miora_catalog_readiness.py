@@ -24,7 +24,10 @@ from src.engine.half_open import HalfOpenGuard
 from src.engine.inflight import InflightGuard
 from src.engine.scheduler import ErrorOutcome, Scheduler
 from src.key_quota import KeyQuota, KeyQuotaGuard
-from src.provider.base import Event, EventKind, Model, Quota
+from src.provider.base import Event, EventKind, Model, Quota, UpstreamProtocolViolation
+from src.provider.miora import MioraProvider
+from src.request_context import MIORA_CATALOG_SCOPE_KEY
+from src.webapp.access_log import RequestLogMiddleware
 from tests.helpers.constants import SECRET
 
 SG = "deepseek-v4.1-flash-sg"
@@ -63,34 +66,46 @@ def chat(*, session=None):
 
 @pytest.mark.parametrize("stream", [False, True])
 async def test_bound_chat_uses_fast_sg_catalog_and_cancels_the_remaining_load(
-    scoped, monkeypatch, stream,
+    scoped, monkeypatch, stream, caplog,
 ):
-    services, executor, provider, ids = scoped
+    services, executor, _, ids = scoped
     selected = (ids["fast"], ids["slow"])
+    for label in ("fast", "slow"):
+        services.credentials.save_credential_data(
+            ids[label], {"uid": label, "access_token": f"fixture-{label}"},
+        )
+    moments = iter([1.0, 1.25])
+    monkeypatch.setattr(endpoints, "time", SimpleNamespace(perf_counter=lambda: next(moments)))
+    caplog.set_level("INFO", logger="src.access")
     pending = asyncio.Event()
     closed = asyncio.Event()
     calls = set()
 
-    async def list_models(data):
-        calls.add(data["uid"])
-        if data["uid"] == "fast":
+    async def fetch_models(credential):
+        calls.add(credential.uid)
+        if credential.uid == "fast":
             await pending.wait()
             return list(TABLE.values())
-        assert data["uid"] == "slow"
+        assert credential.uid == "slow"
         pending.set()
         try:
             await asyncio.Event().wait()
         finally:
             closed.set()
 
-    async def stream_chat(data, _payload, model):
+    async def stream_chat(credential, _payload, model):
         assert closed.is_set()
-        assert (data["uid"], model) == ("fast", SG)
+        assert (credential.uid, model) == ("fast", SG)
         yield Event(kind=EventKind.CONTENT, content="verified SG")
         yield Event(kind=EventKind.FINISH, finish_reason="stop")
 
-    provider.list_models = list_models
-    provider.stream_chat = stream_chat
+    async def unexpected_media(*_args, **_kwargs):
+        pytest.fail("a matched ACP text model must not wait for the media directory")
+
+    provider = MioraProvider(client=SimpleNamespace(fetch_models=fetch_models,
+                                                   stream_chat=stream_chat))
+    monkeypatch.setattr(provider.media_client, "catalog", unexpected_media)
+    services.registry["miora"] = provider
     monkeypatch.setattr(account_models, "MIORA_CATALOG_SETTLE_SECONDS", 0)
     principal = ApiKeyPrincipal("root", credential_ids=selected, provider_binding="miora")
     services.settings = SimpleNamespace(default_model=SG)
@@ -100,6 +115,7 @@ async def test_bound_chat_uses_fast_sg_catalog_and_cancels_the_remaining_load(
     services.user_quota = KeyQuotaGuard()
     app = FastAPI()
     app.state.services = services
+    app.add_middleware(RequestLogMiddleware)
 
     @app.post("/v1/chat/completions")
     async def respond(request: Request):
@@ -114,10 +130,116 @@ async def test_bound_chat_uses_fast_sg_catalog_and_cancels_the_remaining_load(
         ), timeout=3)
     assert response.status_code == 200
     assert "verified SG" in response.text
+    assert "miora_catalog_ms=250" in caplog.text
     assert closed.is_set() and calls == {"fast", "slow"}
     assert services.credential_model_cache[ids["fast"]][1] == TABLE
     assert ids["slow"] not in services.credential_model_cache
     assert not services.credentials.edit_lock(ids["slow"]).locked()
+
+
+async def test_ready_sg_chat_skips_media_but_full_listing_still_loads_it(scoped, monkeypatch):
+    services, executor, _, ids = scoped
+    account = ids["fast"]
+    services.credentials.save_credential_data(account, {"uid": "fast", "access_token": "fixture"})
+    text_calls, media_calls = [], []
+    release_media = asyncio.Event()
+    media = Model("fixture-image", account_available=False,
+                  gateway_endpoints=("/v1/images/generations",))
+
+    async def fetch_text(credential):
+        text_calls.append(credential.uid)
+        return list(TABLE.values())
+
+    async def fetch_media(credential, *, include_unavailable):
+        assert include_unavailable
+        media_calls.append(credential.uid)
+        await release_media.wait()
+        return [media]
+
+    provider = MioraProvider(client=SimpleNamespace(fetch_models=fetch_text))
+    monkeypatch.setattr(provider.media_client, "catalog", fetch_media)
+    services.registry["miora"] = provider
+    ready = executor.miora_catalog_readiness(chat(), "root", (account,), ("", ""))
+    async with asyncio.timeout(1):
+        for _ in range(2):
+            assert await account_models.account_model_tables(
+                services, (account,), "miora", ready_for_chat=ready, exact_chat_model=SG,
+            ) == {account: TABLE}
+    assert text_calls == ["fast"] and media_calls == []
+    assert services.credential_model_display_cache[account] is None
+    release_media.set()
+    assert await account_models.account_model_tables(
+        services, (account,), "miora", include_unavailable=True,
+    ) == {account: {**TABLE, media.id: media}}
+    assert media_calls == ["fast"] and text_calls == ["fast", "fast"]
+    assert await account_models.account_model_tables(services, (account,), "miora") == {
+        account: TABLE,
+    }
+
+
+@pytest.mark.parametrize("model,mapped,expected", [
+    ("deepseek-v4.1-flash-sg@miora", None, SG),
+    (SG, SG.upper(), SG),
+    (SG, "a-different-id", None),
+    ("auto", None, None),
+])
+async def test_catalog_shortcut_requires_an_explicit_non_redirected_model(
+    scoped, monkeypatch, model, mapped, expected,
+):
+    services, executor, _, ids = scoped
+    services.model_aliases = {"miora": {SG: mapped}} if mapped else {}
+    selected = (ids["fast"],)
+    seen = []
+
+    async def catalog(_services, accounts, binding, *, ready_for_chat, exact_chat_model):
+        assert accounts == selected and binding == "miora" and callable(ready_for_chat)
+        seen.append(exact_chat_model)
+        return {ids["fast"]: TABLE}
+
+    async def receive():
+        return await asyncio.Future()
+
+    monkeypatch.setattr(endpoints, "account_model_tables", catalog)
+    req = parse_chat_request({**chat().raw, "model": model})
+    result = await asyncio.wait_for(endpoints._chat_miora_catalog(
+        services, SimpleNamespace(receive=receive, scope={}), executor, req,
+        ApiKeyPrincipal("root"), selected, "miora",
+    ), timeout=2)
+    assert seen == [expected] and result == {ids["fast"]: TABLE}
+
+
+@pytest.mark.parametrize("rotate", [False, True])
+async def test_failed_full_catalog_cannot_promote_chat_only_cache(scoped, rotate):
+    services, _, _, ids = scoped
+    account = ids["fast"]
+    services.credentials.save_credential_data(account, {"uid": "fast", "access_token": "fixture"})
+    fail = False
+
+    async def fetch_text(_credential):
+        if fail:
+            raise UpstreamProtocolViolation("fixture catalog unavailable")
+        return list(TABLE.values())
+
+    services.registry["miora"] = MioraProvider(client=SimpleNamespace(fetch_models=fetch_text))
+    args = (services, (account,), "miora")
+    assert await account_models.account_model_tables(*args, exact_chat_model=SG) == {account: TABLE}
+    cached = services.credential_model_cache[account]
+    if rotate:
+        services.credentials.save_credential_data(
+            account, {"uid": "fast", "access_token": "replacement"},
+        )
+    fail = True
+    assert await account_models.account_model_tables(*args, include_unavailable=True) == {
+        account: {},
+    }
+    if rotate:
+        assert services.credential_model_cache[account][1] == {}
+    else:
+        assert services.credential_model_cache[account] == cached
+        assert services.credential_model_display_cache[account] is None
+        assert await account_models.account_model_tables(*args, exact_chat_model=SG) == {
+            account: TABLE,
+        }
 
 
 @pytest.mark.parametrize("priority", ["manual", "affinity"])
@@ -217,9 +339,9 @@ async def test_disconnected_client_releases_a_pending_catalog_without_routing(mo
     stopped = asyncio.Event()
     inbound = 0
 
-    async def slow(_services, ids, binding, *, ready_for_chat):
+    async def slow(_services, ids, binding, *, ready_for_chat, exact_chat_model):
         assert ids == ("selected",) and binding == ""
-        assert ready_for_chat is None
+        assert ready_for_chat is None and exact_chat_model is None
         started.set()
         try:
             await asyncio.Event().wait()
@@ -235,12 +357,14 @@ async def test_disconnected_client_releases_a_pending_catalog_without_routing(mo
         return {"type": "http.disconnect"}
 
     monkeypatch.setattr(endpoints, "account_model_tables", slow)
+    request = SimpleNamespace(receive=receive, scope={})
     with pytest.raises(ClientDisconnect):
         await asyncio.wait_for(endpoints._chat_miora_catalog(
-            SimpleNamespace(), SimpleNamespace(receive=receive), SimpleNamespace(), chat(),
+            SimpleNamespace(), request, SimpleNamespace(), chat(),
             ApiKeyPrincipal("root"), ("selected",), "",
         ), timeout=3)
     assert inbound == 2 and stopped.is_set()
+    assert request.scope[MIORA_CATALOG_SCOPE_KEY] >= 0
 
 
 @pytest.mark.parametrize(("stream", "keepalive"), [(True, 0), (False, 0), (False, 60)])
@@ -365,8 +489,8 @@ def test_readiness_respects_half_open_probe_owner(scoped):
 async def test_preflight_timeout_closes_catalog_and_disconnect_watch(monkeypatch):
     closed = set()
 
-    async def catalog(_services, _ids, _binding, *, ready_for_chat):
-        assert ready_for_chat is None
+    async def catalog(_services, _ids, _binding, *, ready_for_chat, exact_chat_model):
+        assert ready_for_chat is None and exact_chat_model is None
         try:
             await asyncio.Event().wait()
         finally:
@@ -380,12 +504,14 @@ async def test_preflight_timeout_closes_catalog_and_disconnect_watch(monkeypatch
 
     monkeypatch.setattr(endpoints, "account_model_tables", catalog)
     monkeypatch.setattr(endpoints, "MIORA_CATALOG_PREFLIGHT_SECONDS", 0.05)
+    request = SimpleNamespace(receive=receive, scope={})
     with pytest.raises(NoHealthyCredential, match="model catalog timed out") as caught:
         await endpoints._chat_miora_catalog(
-            SimpleNamespace(), SimpleNamespace(receive=receive), SimpleNamespace(), chat(),
+            SimpleNamespace(), request, SimpleNamespace(), chat(),
             ApiKeyPrincipal("root"), ("selected",), "",
         )
     assert closed == {"catalog", "receive"}
+    assert request.scope[MIORA_CATALOG_SCOPE_KEY] >= 0
     assert caught.value.retry_after == 5
 
 

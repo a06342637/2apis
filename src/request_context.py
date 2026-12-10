@@ -31,6 +31,10 @@ REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 # 响应头名（与入站同名，回显或生成值）。
 REQUEST_ID_HEADER = "X-Request-ID"
 
+# Internal ASGI scope fields. Only fixed timing values are added to access logs.
+BUDGET_WAIT_SCOPE_KEY = __name__ + ".budget_wait_ms"
+MIORA_CATALOG_SCOPE_KEY = __name__ + ".miora_catalog_ms"
+
 _current: ContextVar[str | None] = ContextVar("request_id", default=None)
 
 

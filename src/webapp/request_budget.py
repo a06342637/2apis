@@ -7,12 +7,14 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections import deque
 from dataclasses import dataclass
 
 from anyio import CancelScope
 from starlette.responses import JSONResponse
 
+from ..request_context import BUDGET_WAIT_SCOPE_KEY
 from .limits import _body_limit
 
 MIB = 1024 * 1024
@@ -157,8 +159,12 @@ class RequestBudgetMiddleware:
         if not inference_request(scope):
             await self.app(scope, receive, send)
             return
+        started = time.perf_counter()
         try:
-            reservation = await self.budget.acquire(request_weight_mb(scope))
+            try:
+                reservation = await self.budget.acquire(request_weight_mb(scope))
+            finally:
+                scope[BUDGET_WAIT_SCOPE_KEY] = int((time.perf_counter() - started) * 1000)
         except BudgetRejected as error:
             # 外层访问日志可区分排队/资源限制，不必读取响应体或增加一条重复日志。
             scope[BUDGET_ERROR_SCOPE_KEY] = error.code
