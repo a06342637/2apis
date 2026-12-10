@@ -15,6 +15,10 @@ class GroupConflict(ValueError):
     """分组已被其他管理员修改，不能覆盖较新的成员或名称。"""
 
 
+class GroupMembershipConflict(ValueError):
+    """已在其他组的账号应通过显式移动操作调整。"""
+
+
 def group_name(raw: object) -> str:
     if not isinstance(raw, str) or not raw.strip() or len(raw.strip()) > 128:
         raise ValueError("group name must be non-empty text up to 128 characters")
@@ -55,6 +59,19 @@ class CredentialGroupRepository:
                 raise ValueError(f"credential {account_id} does not belong to provider {provider}")
 
     @staticmethod
+    def _validate_additions(conn: sqlite3.Connection, provider: str,
+                            additions: list[str]) -> None:
+        # 在写事务中检查；批量编辑不能偷偷把别的组（可能已有 Key 绑定）的成员移走。
+        for credential_id in additions:
+            if conn.execute(
+                "SELECT 1 FROM credential_group_members m "
+                "JOIN credential_groups g ON g.id=m.group_id "
+                "WHERE m.credential_id=? AND g.provider=?",
+                (credential_id, provider),
+            ).fetchone():
+                raise GroupMembershipConflict("该账号已在其他分组，请通过「调整分组」移动")
+
+    @staticmethod
     def _replace_members(conn: sqlite3.Connection, group_id: str, members: list[str]) -> None:
         conn.execute("DELETE FROM credential_group_members WHERE group_id=?", (group_id,))
         conn.executemany(
@@ -70,6 +87,7 @@ class CredentialGroupRepository:
         try:
             with self._db.transaction() as conn:
                 self._validate_members(conn, provider, members)
+                self._validate_additions(conn, provider, members)
                 conn.execute(
                     "INSERT INTO credential_groups (id,provider,name,created_at,updated_at) "
                     "VALUES (?,?,?,?,?)", (group_id, provider, title, now, now))
@@ -112,6 +130,9 @@ class CredentialGroupRepository:
                 members = (before["credential_ids"] if credential_ids is None
                            else normalize_credential_ids(credential_ids))
                 self._validate_members(conn, before["provider"], members)
+                retained = set(before["credential_ids"])
+                self._validate_additions(conn, before["provider"], [
+                    account_id for account_id in members if account_id not in retained])
                 if title == before["name"] and sorted(members) == before["credential_ids"]:
                     return before
                 now = max(int(time.time()), before["updated_at"] + 1)
@@ -122,6 +143,44 @@ class CredentialGroupRepository:
             raise ValueError("group name already exists for this provider") from error
         return {**before, "name": title, "updated_at": now,
                 "credential_ids": sorted(members), "member_count": len(members)}
+
+    def move_credential(self, credential_id: str, *, group_id: str | None,
+                        expected_group_ids: list[str]) -> list[str]:
+        """原子调整单条账号的分组；保留其他成员、版本与既有 Key 绑定。"""
+        with self._db.transaction() as conn:
+            row = conn.execute("SELECT provider FROM credentials WHERE id=?",
+                               (credential_id,)).fetchone()
+            if row is None:
+                raise ValueError("credential not found")
+            provider = row["provider"]
+            current = {row[0] for row in conn.execute(
+                "SELECT m.group_id FROM credential_group_members m "
+                "JOIN credential_groups g ON g.id=m.group_id "
+                "WHERE m.credential_id=? AND g.provider=?", (credential_id, provider))}
+            if current != set(expected_group_ids):
+                raise GroupConflict("credential membership changed; reload before editing")
+            target = set()
+            if group_id is not None:
+                destination = conn.execute("SELECT provider FROM credential_groups WHERE id=?",
+                                           (group_id,)).fetchone()
+                if destination is None or destination["provider"] != provider:
+                    raise ValueError("target group must exist in the account's provider")
+                target.add(group_id)
+            # 旧数据可能有多组，只在管理员明确保存时整理；不在启动时迁移成员。
+            removed = current - target
+            added = target - current
+            conn.executemany(
+                "DELETE FROM credential_group_members WHERE group_id=? AND credential_id=?",
+                [(group, credential_id) for group in removed])
+            conn.executemany(
+                "INSERT INTO credential_group_members (group_id,credential_id) VALUES (?,?)",
+                [(group, credential_id) for group in added])
+            changed = sorted(removed | added)
+            now = int(time.time())
+            conn.executemany(
+                "UPDATE credential_groups SET updated_at=MAX(updated_at+1, ?) WHERE id=?",
+                [(now, group) for group in changed])
+            return changed
 
     def delete(self, group_id: str) -> bool:
         with self._db.transaction() as conn:

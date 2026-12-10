@@ -1,19 +1,24 @@
 import { FolderInput } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { ApiError } from "../api/client";
-import { updateCredentialGroup } from "../api/credentialGroups";
+import { moveCredentialToGroup } from "../api/credentialGroups";
 import { providerLabel } from "../api/providers";
 import type { Credential, CredentialGroup } from "../api/types";
 import { useDialogFocus } from "../hooks/useDialogFocus";
 import { errorText } from "../lib/errors";
-import { Button, Checkbox, Notice } from "../ui";
+import { Button, Notice } from "../ui";
 
-/**
- * 单条凭证调整所属分组（仅限同渠道下的已有分组，可多选或清空移回未分组）。
- *
- * 复用既有 `PUT /api/credential-groups/{id}`，仅对成员实际发生变化的分组发写请求，
- * 保留后端的同渠道校验、乐观锁冲突检测（409）与 `credential_group.update` 审计。
- */
+type Choice = { previous: string[]; selected: string | null | undefined };
+
+function membershipChoice(groups: CredentialGroup[], credential: Credential): Choice {
+  const previous = groups
+    .filter((group) => group.provider === credential.provider && group.credential_ids?.includes(credential.id))
+    .map((group) => group.id);
+  // 旧数据有多个分组时，不能默认把账号从可能仍有 Key 使用的组里移走。
+  return { previous, selected: previous.length > 1 ? undefined : previous[0] ?? null };
+}
+
+/** 单条账号只选择一个同渠道分组，或明确移回未分组；提交一次原子调整。 */
 export function CredentialMoveGroupsDialog({
   credential,
   groups,
@@ -30,72 +35,42 @@ export function CredentialMoveGroupsDialog({
   onClose: () => void;
 }) {
   const providerGroups = groups?.filter((group) => group.provider === credential.provider);
-  const initialSelected = () =>
-    new Set(
-      (providerGroups ?? [])
-        .filter((group) => group.credential_ids?.includes(credential.id))
-        .map((group) => group.id),
-    );
-  const [selected, setSelected] = useState<Set<string>>(initialSelected);
-  const [initialized, setInitialized] = useState(Boolean(groups));
+  const [choice, setChoice] = useState<Choice | undefined>(() => groups && membershipChoice(groups, credential));
+  const radioName = useId();
   const [busy, setBusy] = useState(false);
   const working = useRef(false);
   const [error, setError] = useState("");
   const [conflict, setConflict] = useState(false);
 
   useEffect(() => {
-    if (!initialized && groups) {
-      setSelected(
-        new Set(
-          groups
-            .filter(
-              (group) =>
-                group.provider === credential.provider
-                && group.credential_ids?.includes(credential.id),
-            )
-            .map((group) => group.id),
-        ),
-      );
-      setInitialized(true);
-    }
-  }, [credential.id, credential.provider, groups, initialized]);
+    if (!choice && groups) setChoice(membershipChoice(groups, credential));
+  }, [choice, credential, groups]);
 
   const close = () => {
     if (!working.current) onClose();
   };
   const dialogRef = useDialogFocus<HTMLDivElement>(close);
 
-  const toggle = (groupId: string, checked: boolean) => {
-    setSelected((prev) => {
-      const next = new Set(prev);
-      if (checked) next.add(groupId);
-      else next.delete(groupId);
-      return next;
-    });
+  const select = (selected: string | null) => {
+    setChoice((previous) => previous && { ...previous, selected });
   };
 
   const save = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (!providerGroups || working.current) return;
-    const missingMembers = providerGroups.some((group) => !Array.isArray(group.credential_ids));
-    if (missingMembers) {
-      setError("无法读取组成员，请重试分组列表后再保存。");
+    if (!providerGroups || choice?.selected === undefined || conflict || working.current) return;
+    if (providerGroups.some((group) => !Array.isArray(group.credential_ids))) {
+      setError("无法读取组成员，请重新载入分组后再保存。");
+      setConflict(true);
       return;
     }
-    const changes = providerGroups
-      .map((group) => {
-        const members = group.credential_ids ?? [];
-        const wasIn = members.includes(credential.id);
-        const nowIn = selected.has(group.id);
-        if (wasIn === nowIn) return null;
-        const nextMembers = nowIn
-          ? [...members, credential.id]
-          : members.filter((id) => id !== credential.id);
-        return { group, nextMembers };
-      })
-      .filter((item): item is { group: CredentialGroup; nextMembers: string[] } => item !== null);
-
-    if (changes.length === 0) {
+    const { selected, previous } = choice;
+    const target = providerGroups.find((group) => group.id === selected);
+    if (selected !== null && !target) {
+      setError("目标分组已不存在，请重新载入分组后再保存。");
+      setConflict(true);
+      return;
+    }
+    if (previous.length === (target ? 1 : 0) && (previous[0] ?? null) === selected) {
       onClose();
       return;
     }
@@ -105,20 +80,10 @@ export function CredentialMoveGroupsDialog({
     setError("");
     setConflict(false);
     try {
-      for (const { group, nextMembers } of changes) {
-        await updateCredentialGroup(group.id, {
-          credential_ids: nextMembers,
-          expected_updated_at: group.updated_at,
-        });
-      }
-      const names = providerGroups
-        .filter((group) => selected.has(group.id))
-        .map((group) => group.name);
-      onSaved(
-        names.length > 0
-          ? `已调整分组：${names.join("、")}`
-          : "已将该凭证移出全部分组（回到未分组）。",
-      );
+      await moveCredentialToGroup(credential.id, selected, previous);
+      onSaved(target
+        ? `已调整分组：${target.name}`
+        : "已将该凭证移出全部分组（回到未分组）。");
     } catch (caught) {
       const stale = caught instanceof ApiError && caught.status === 409;
       setConflict(stale);
@@ -134,24 +99,21 @@ export function CredentialMoveGroupsDialog({
   };
 
   const reload = async () => {
+    if (working.current) return;
+    working.current = true;
+    setBusy(true);
     setError("");
-    setConflict(false);
-    const latest = await onRetry();
-    if (!latest) {
+    try {
+      const latest = await onRetry();
+      if (!latest) throw new Error("重新载入分组失败");
+      setChoice(membershipChoice(latest, credential));
+      setConflict(false);
+    } catch {
       setError("重新载入分组失败，请稍后重试。");
-      return;
+    } finally {
+      working.current = false;
+      setBusy(false);
     }
-    setSelected(
-      new Set(
-        latest
-          .filter(
-            (group) =>
-              group.provider === credential.provider
-              && group.credential_ids?.includes(credential.id),
-          )
-          .map((group) => group.id),
-      ),
-    );
   };
 
   const label = credential.nickname || credential.id.slice(0, 12);
@@ -181,16 +143,17 @@ export function CredentialMoveGroupsDialog({
           </span>
         </div>
         <p className="mb-4 text-xs text-muted-foreground">
-          仅可调整到同渠道（{providerTitle}）下的分组；勾选目标分组或取消勾选移回未分组，保存后立即生效。
+          只能选择一个同渠道（{providerTitle}）分组，也可以移回未分组。保存后，相关分组绑定的 API Key 将使用调整后的账号范围。
         </p>
 
         {!groups ? (
           <div className="space-y-3">
-            <p className="text-xs text-muted-foreground" role={loading ? undefined : "alert"}>
+            <p className="text-xs text-muted-foreground" role={loading || error ? undefined : "alert"}>
               {loading ? "正在加载同渠道分组…" : "账号分组加载失败。"}
             </p>
+            {error && <Notice tone="danger">{error}</Notice>}
             {!loading && (
-              <Button size="sm" onClick={() => void reload()}>
+              <Button size="sm" disabled={busy} onClick={() => void reload()}>
                 重试分组列表
               </Button>
             )}
@@ -198,57 +161,55 @@ export function CredentialMoveGroupsDialog({
         ) : (
           <form onSubmit={save} className="space-y-4">
             {providerGroups && providerGroups.length > 0 ? (
-              <div className="space-y-2" data-testid="move-group-options">
+              <fieldset className="space-y-2" data-testid="move-group-options" disabled={busy || !choice}>
+                <legend className="sr-only">目标分组（单选）</legend>
+                {(choice?.previous.length ?? 0) > 1 && (
+                  <p className="text-xs text-warn-ink">此账号原在多个分组。请选择要保留的一组，或选择未分组。</p>
+                )}
                 {providerGroups.map((group) => {
-                  const checked = selected.has(group.id);
                   return (
                     <label
                       key={group.id}
                       className="flex cursor-pointer items-center justify-between gap-3 rounded-lg border border-border px-3 py-2 text-sm hover:bg-muted/40"
                     >
                       <span className="flex min-w-0 items-center gap-2.5">
-                        <Checkbox
-                          checked={checked}
-                          disabled={busy}
+                        <input
+                          type="radio"
+                          name={radioName}
+                          checked={choice?.selected === group.id}
                           data-testid={`move-group-${group.id}`}
-                          onCheckedChange={(value) => toggle(group.id, value === true)}
+                          className="size-4 shrink-0 accent-primary"
+                          onChange={() => select(group.id)}
                         />
                         <span className="truncate font-medium">{group.name}</span>
                       </span>
                       <span className="shrink-0 text-xs text-muted-foreground">
-                        {group.member_count} 个账号
+                        {choice?.previous.includes(group.id) ? "原分组 · " : ""}{group.member_count} 个账号
                       </span>
                     </label>
                   );
                 })}
-                {selected.size > 0 && (
-                  <div className="flex justify-end">
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      disabled={busy}
-                      data-testid="move-group-clear"
-                      onClick={() => setSelected(new Set())}
-                    >
-                      移出全部分组
-                    </Button>
-                  </div>
-                )}
-              </div>
+                <label className="flex cursor-pointer items-center gap-2.5 rounded-lg border border-border px-3 py-2 text-sm hover:bg-muted/40">
+                  <input
+                    type="radio"
+                    name={radioName}
+                    checked={choice?.selected === null}
+                    data-testid="move-group-clear"
+                    className="size-4 shrink-0 accent-primary"
+                    onChange={() => select(null)}
+                  />
+                  未分组（移出全部分组）
+                </label>
+              </fieldset>
             ) : (
               <p className="rounded-lg border border-dashed border-border p-3 text-xs text-muted-foreground">
                 {providerTitle} 渠道下暂无账号分组，请先在渠道组头点击「账号分组」新建分组。
               </p>
             )}
 
-            {error && (
-              <div role="alert">
-                <Notice tone="danger">{error}</Notice>
-              </div>
-            )}
+            {error && <Notice tone="danger">{error}</Notice>}
             {conflict && (
-              <Button type="button" size="sm" variant="ghost" onClick={() => void reload()}>
+              <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => void reload()}>
                 重新载入分组
               </Button>
             )}
@@ -261,7 +222,7 @@ export function CredentialMoveGroupsDialog({
                 type="submit"
                 size="sm"
                 variant="primary"
-                disabled={busy || !providerGroups?.length}
+                disabled={busy || conflict || !providerGroups?.length || choice?.selected === undefined}
                 data-testid="move-group-save"
               >
                 {busy ? "保存中…" : "保存分组"}

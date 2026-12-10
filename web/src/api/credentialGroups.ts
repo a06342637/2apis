@@ -21,6 +21,14 @@ export function updateCredentialGroup(id: string, payload: {
   });
 }
 
+export function moveCredentialToGroup(
+  id: string, groupId: string | null, expectedGroupIds: string[],
+): Promise<{ ok: boolean }> {
+  return request(`/api/credentials/${encodeURIComponent(id)}/group`, {
+    method: "PUT", body: JSON.stringify({ group_id: groupId, expected_group_ids: expectedGroupIds }),
+  });
+}
+
 export function deleteCredentialGroup(id: string): Promise<{ ok: boolean }> {
   return request(`/api/credential-groups/${encodeURIComponent(id)}`, { method: "DELETE" });
 }

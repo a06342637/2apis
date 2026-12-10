@@ -1676,16 +1676,18 @@ class CheckinEventRepository:
             return []
         rows = self._db.connect().execute(
             "SELECT credential_id, ts, ok, message FROM checkin_events "
-            "WHERE ts >= ? ORDER BY credential_id, ts DESC", (since,)).fetchall()
+            "WHERE ts >= ? ORDER BY credential_id, ts DESC, rowid DESC", (since,)).fetchall()
         streaks: dict[str, dict[str, Any]] = {}
+        finished: set[str] = set()
         for row in rows:
             credential_id = row["credential_id"]
-            state = streaks.get(credential_id)
-            if state is not None and state.get("done"):
-                continue                      # 该凭证已遇到成功，后面更早的行无关
-            if row["ok"]:
-                streaks[credential_id] = {"done": True}
+            if credential_id in finished:
                 continue
+            if row["ok"]:
+                # 只截断更早的记录，保留这次成功之后已累计的连续失败。
+                finished.add(credential_id)
+                continue
+            state = streaks.get(credential_id)
             if state is None:
                 state = streaks[credential_id] = {
                     "streak": 0, "last_ts": int(row["ts"]),
@@ -1695,7 +1697,7 @@ class CheckinEventRepository:
             {"credential_id": credential_id, "streak": state["streak"],
              "last_ts": state["last_ts"], "message": state["message"]}
             for credential_id, state in streaks.items()
-            if not state.get("done") and state["streak"] >= min_streak
+            if state["streak"] >= min_streak
         ]
         return sorted(result, key=lambda item: item["streak"], reverse=True)
 

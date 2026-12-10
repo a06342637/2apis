@@ -28,6 +28,8 @@ ACCOUNT_MODEL_TTL_SECONDS = 300
 MAX_ACCOUNT_MODEL_CACHES = 512
 # A cold session/load can exceed 8s. Keep it bounded beneath the HTTP deadline.
 MIORA_ACCOUNT_CATALOG_SECONDS = 20.0
+# 整段预算含账号编辑锁、共享槽位与上游拉取，须短于聊天入口的 35s 整体预检。
+MIORA_ACCOUNT_CATALOG_BUDGET_SECONDS = 25.0
 MIORA_CATALOG_TIMEOUT_RETRY_SECONDS = 15.0
 
 
@@ -143,10 +145,21 @@ async def account_model_tables(
             _remember(services, account_id, (now, table), version, display)
             return display if include_unavailable else table
 
+    async def load_miora(candidate: Candidate) -> dict[str, Model] | None:
+        budget = asyncio.timeout(MIORA_ACCOUNT_CATALOG_BUDGET_SECONDS)
+        try:
+            async with budget:
+                return await load(candidate)
+        except TimeoutError:
+            # 槽位/编辑锁拥堵并非坏凭证。保留同批已完成结果，不为未完成账号
+            # 写空目录缓存或改变健康状态；也不能在未校验凭证版本时复用旧表。
+            logger.debug("Miora 账号目录预检超过总预算: %s", candidate.credential_id)
+            return None
+
     # 账号锁仍去重；不同 Miora 账号不再串行等待前一个运行时。
     # 其他渠道保持原有顺序，同一 HTTP 请求被取消时同时关闭所有子任务。
     async with asyncio.TaskGroup() as group:
-        miora_tasks = {candidate.credential_id: group.create_task(load(candidate))
+        miora_tasks = {candidate.credential_id: group.create_task(load_miora(candidate))
                        for candidate in candidates if candidate.provider == "miora"}
         other = {candidate.credential_id: await load(candidate) for candidate in candidates
                  if candidate.provider != "miora"}

@@ -20,6 +20,7 @@
 为什么要静默窗：评估每 N 分钟一轮，而池耗尽 / token 到期这类状态会持续存在。
 没有静默窗就会每轮落一行、每轮推一次，把记录和群聊都刷屏。同一条
 `(rule, scope)` 在静默窗内只落库一次；窗口过后若仍命中，再报一次（提醒还在）。
+签到失败单独按北京时间自然日去重：每条凭证当天只新增一次告警，即使已恢复或重启。
 
 为什么要迟滞（`for_ticks` / `clear_ticks`）：单轮采样可能只是毛刺（一次探测
 超时、一轮统计窗口内的偶发 5xx）。**连续 N 轮命中**才认为真的出事、才告警；
@@ -57,6 +58,7 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from ..db.repo import AlertRepository, CredentialRepository
+from ..engine.limits import day_start
 from ..runtime_settings import blocked_webhook_host
 from ..stats.collector import StatsCollector
 from .status import TASK_BY_KEY, TaskStatusStore
@@ -600,11 +602,13 @@ class AlertTask:
 
         - **进入迟滞**：同一 `(rule, scope)` 连续命中 `for_ticks` 轮才真正告警，
           之前的轮次只累加计数（记 `pending`，不落库不推送）。
-        - **静默窗**：已在告警中的条目在静默窗内不重复落库/推送。
+        - **静默窗**：已在告警中的条目在静默窗内不重复落库/推送；签到失败按自然日，
+          不因恢复而清除当天的告警记录。
         - **恢复迟滞**：告警中的条目连续 `clear_ticks` 轮未再命中才确认恢复，
           写 `resolved_at` 并外推一条 `status="resolved"` 通知。
         """
         silence = max(0, self._silence_minutes()) * 60
+        today = day_start(now)
         for_ticks = max(1, self._for_ticks())
         clear_ticks = max(1, self._clear_ticks())
         fired = suppressed = pending = resolved = delivered = 0
@@ -618,7 +622,12 @@ class AlertTask:
             if self._streak[key] < for_ticks:
                 pending += 1
                 continue
-            if key in self._active:
+            if alert.rule == "checkin_failing":
+                last = self._alerts.last_ts(alert.rule, alert.scope)
+                if last is not None and last >= today:
+                    suppressed += 1
+                    continue
+            elif key in self._active:
                 last = self._alerts.last_ts(alert.rule, alert.scope)
                 if last is not None and silence > 0 and now - last < silence:
                     suppressed += 1
