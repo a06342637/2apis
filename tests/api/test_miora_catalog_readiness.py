@@ -1,0 +1,364 @@
+"""Scoped catalog latency and cancellation, with no real upstream or persistent credentials."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from fastapi import FastAPI, Request
+from starlette.requests import ClientDisconnect
+
+from src.api import account_models, endpoints
+from src.api.deps import ApiKeyPrincipal
+from src.compat.openai.request import parse_chat_request
+from src.db.conn import Database
+from src.db.crypto import CredentialCipher
+from src.db.migrate import apply_schema
+from src.db.repo import CredentialRepository
+from src.engine.affinity import ConversationAffinity
+from src.engine.executor import Executor, ExecutorDeps, NoHealthyCredential
+from src.engine.half_open import HalfOpenGuard
+from src.engine.inflight import InflightGuard
+from src.engine.scheduler import ErrorOutcome, Scheduler
+from src.key_quota import KeyQuotaGuard
+from src.provider.base import Event, EventKind, Model, Quota
+from tests.helpers.constants import SECRET
+
+SG = "deepseek-v4.1-flash-sg"
+TABLE = {SG: Model(SG, credit_rate=1)}
+
+
+@pytest.fixture()
+def scoped():
+    db = Database(":memory:")
+    apply_schema(db.connect())
+    try:
+        credentials = CredentialRepository(db, CredentialCipher(SECRET))
+        ids = {label: credentials.add(provider="miora", credential_data={"uid": label})
+               for label in ("fast", "slow", "outside")}
+        provider = SimpleNamespace()
+        services = SimpleNamespace(
+            credentials=credentials, registry={"miora": provider}, credential_model_cache={},
+            credential_model_versions={}, credential_model_display_cache={},
+            miora_catalog_slots=asyncio.Semaphore(3),
+        )
+        executor = Executor(ExecutorDeps(
+            credentials=credentials, scheduler=Scheduler(), providers=services.registry,
+            affinity=ConversationAffinity(ttl_seconds=60), inflight=InflightGuard(lambda: 1),
+        ))
+        yield services, executor, provider, ids
+    finally:
+        db.close()
+
+
+def chat(*, session=None):
+    raw = {"model": SG, "messages": [{"role": "user", "content": "Hello"}]}
+    if session is not None:
+        raw["conversation_id"] = session
+    return parse_chat_request(raw)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_bound_chat_uses_fast_sg_catalog_and_cancels_the_remaining_load(
+    scoped, monkeypatch, stream,
+):
+    services, executor, provider, ids = scoped
+    selected = (ids["fast"], ids["slow"])
+    pending = asyncio.Event()
+    closed = asyncio.Event()
+    calls = set()
+
+    async def list_models(data):
+        calls.add(data["uid"])
+        if data["uid"] == "fast":
+            await pending.wait()
+            return list(TABLE.values())
+        assert data["uid"] == "slow"
+        pending.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            closed.set()
+
+    async def stream_chat(data, _payload, model):
+        assert closed.is_set()
+        assert (data["uid"], model) == ("fast", SG)
+        yield Event(kind=EventKind.CONTENT, content="verified SG")
+        yield Event(kind=EventKind.FINISH, finish_reason="stop")
+
+    provider.list_models = list_models
+    provider.stream_chat = stream_chat
+    monkeypatch.setattr(account_models, "MIORA_CATALOG_SETTLE_SECONDS", 0)
+    principal = ApiKeyPrincipal("root", credential_ids=selected, provider_binding="miora")
+    services.settings = SimpleNamespace(default_model=SG)
+    services.model_aliases = {}
+    services.model_list_cache = {}
+    services.key_quota = KeyQuotaGuard()
+    services.user_quota = KeyQuotaGuard()
+    app = FastAPI()
+    app.state.services = services
+
+    @app.post("/v1/chat/completions")
+    async def respond(request: Request):
+        return await endpoints.dispatch_compat(
+            executor, services.settings, request, principal, parse=parse_chat_request,
+        )
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                 base_url="http://testserver") as client:
+        response = await asyncio.wait_for(client.post(
+            "/v1/chat/completions", json={**chat().raw, "stream": stream},
+        ), timeout=3)
+    assert response.status_code == 200
+    assert "verified SG" in response.text
+    assert closed.is_set() and calls == {"fast", "slow"}
+    assert services.credential_model_cache[ids["fast"]][1] == TABLE
+    assert ids["slow"] not in services.credential_model_cache
+    assert not services.credentials.edit_lock(ids["slow"]).locked()
+
+
+@pytest.mark.parametrize("priority", ["manual", "affinity"])
+def test_catalog_readiness_preserves_in_scope_priority(scoped, priority):
+    services, executor, _, ids = scoped
+    req = chat(session="catalog-priority")
+    if priority == "manual":
+        services.credentials.set_pinned(ids["slow"])
+    else:
+        executor._deps.affinity.remember(req.raw, "root", ids["slow"])
+    ready = executor.miora_catalog_readiness(req, "root", (ids["fast"], ids["slow"]), ("", ""))
+    assert not ready({ids["fast"]: TABLE})
+    assert ready({ids["fast"]: TABLE, ids["slow"]: TABLE})
+
+
+def test_catalog_readiness_uses_exact_model_scope_and_live_capacity(scoped):
+    services, executor, _, ids = scoped
+    fast = ids["fast"]
+    ready = executor.miora_catalog_readiness(chat(), "root", (fast,), ("", ""))
+    assert not ready({fast: {}})
+    assert not ready({ids["outside"]: TABLE})
+    regular = "deepseek-v4.1-flash"
+    assert not ready({fast: {regular: Model(regular)}})
+    assert ready({fast: TABLE})
+    executor._deps.inflight.acquire(fast)
+    assert not ready({fast: TABLE})
+    executor._deps.inflight.release(fast)
+    services.credentials.save_quota(fast, Quota(remaining=0, total=100))
+    assert not ready({fast: TABLE})
+
+
+async def test_catalog_settle_rechecks_readiness_before_cancelling(scoped, monkeypatch):
+    services, executor, provider, ids = scoped
+    started = asyncio.Event()
+    probe = asyncio.Event()
+    allow_slow = asyncio.Event()
+    fast = ids["fast"]
+    slow = ids["slow"]
+
+    async def list_models(data):
+        if data["uid"] == "fast":
+            await started.wait()
+        else:
+            started.set()
+            await allow_slow.wait()
+        return list(TABLE.values())
+
+    provider.list_models = list_models
+    ready = executor.miora_catalog_readiness(chat(), "root", (fast, slow), ("", ""))
+    attempts = []
+
+    def check(tables):
+        attempts.append(ready(tables))
+        if len(attempts) == 1:
+            executor._deps.inflight.acquire(fast)
+        else:
+            probe.set()
+        return attempts[-1]
+
+    monkeypatch.setattr(account_models, "MIORA_CATALOG_SETTLE_SECONDS", 0)
+    load = asyncio.create_task(account_models.account_model_tables(
+        services, (fast, slow), "miora", ready_for_chat=check,
+    ))
+    try:
+        await asyncio.wait_for(probe.wait(), timeout=3)
+        assert attempts == [True, False] and not load.done()
+        allow_slow.set()
+        assert await asyncio.wait_for(load, timeout=3) == {fast: TABLE, slow: TABLE}
+    finally:
+        allow_slow.set()
+        await asyncio.gather(load, return_exceptions=True)
+        executor._deps.inflight.release(fast)
+
+
+async def test_catalog_ignores_timed_out_lock_without_adding_negative_entry(scoped, monkeypatch):
+    services, executor, provider, ids = scoped
+    selected = (ids["fast"], ids["slow"])
+
+    async def list_models(data):
+        assert data["uid"] == "fast"
+        # This account is visible but does not offer the requested model.
+        return [Model("ordinary")]
+
+    provider.list_models = list_models
+    monkeypatch.setattr(account_models, "MIORA_ACCOUNT_CATALOG_BUDGET_SECONDS", 0.05)
+    ready = executor.miora_catalog_readiness(chat(), "root", selected, ("", ""))
+    async with services.credentials.edit_lock(ids["slow"]):
+        result = await asyncio.wait_for(account_models.account_model_tables(
+            services, selected, "miora", ready_for_chat=ready,
+        ), timeout=3)
+    assert result == {ids["fast"]: {"ordinary": Model("ordinary")}}
+    assert ids["slow"] not in services.credential_model_cache
+
+
+async def test_disconnected_client_releases_a_pending_catalog_without_routing(monkeypatch):
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+    inbound = 0
+
+    async def slow(_services, ids, binding, *, ready_for_chat):
+        assert ids == ("selected",) and binding == ""
+        assert ready_for_chat is None
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    async def receive():
+        nonlocal inbound
+        inbound += 1
+        if inbound == 1:
+            return {"type": "http.request", "body": b"", "more_body": False}
+        await started.wait()
+        return {"type": "http.disconnect"}
+
+    monkeypatch.setattr(endpoints, "account_model_tables", slow)
+    with pytest.raises(ClientDisconnect):
+        await asyncio.wait_for(endpoints._chat_miora_catalog(
+            SimpleNamespace(), SimpleNamespace(receive=receive), SimpleNamespace(), chat(),
+            ApiKeyPrincipal("root"), ("selected",), "",
+        ), timeout=3)
+    assert inbound == 2 and stopped.is_set()
+
+
+@pytest.mark.parametrize("change", ["none", "expired", "rotated"])
+async def test_warm_catalog_only_skips_cold_work_if_same_version_is_ready(scoped, change):
+    services, executor, provider, ids = scoped
+    fast, slow = ids["fast"], ids["slow"]
+    calls = []
+
+    async def list_models(data):
+        calls.append(data["uid"])
+        return list(TABLE.values())
+
+    provider.list_models = list_models
+    assert await account_models.account_model_tables(services, (fast,), "miora") == {fast: TABLE}
+    if change == "expired":
+        services.credential_model_cache[fast] = (
+            time.monotonic() - account_models.ACCOUNT_MODEL_TTL_SECONDS, TABLE,
+        )
+    elif change == "rotated":
+        services.credentials.save_credential_data(fast, {"uid": "fast", "new_ticket": True})
+    ready = executor.miora_catalog_readiness(chat(), "root", (fast, slow), ("", ""))
+    assert await account_models.account_model_tables(
+        services, (fast, slow), "miora", ready_for_chat=ready,
+    ) == ({fast: TABLE} if change == "none" else {fast: TABLE, slow: TABLE})
+    assert calls.count("fast") == (1 if change == "none" else 2)
+    assert ("slow" in calls) == (change != "none")
+
+
+@pytest.mark.parametrize("read_options", [{}, {"force": True}, {"include_unavailable": True}])
+async def test_catalog_list_collects_all_members_even_with_a_warm_result(scoped, read_options):
+    services, executor, provider, ids = scoped
+    selected = (ids["fast"], ids["slow"])
+
+    async def list_models(_data):
+        return list(TABLE.values())
+
+    provider.list_models = list_models
+    assert await account_models.account_model_tables(services, selected[:1], "miora") == {
+        selected[0]: TABLE,
+    }
+    ready = (executor.miora_catalog_readiness(chat(), "root", selected, ("", ""))
+             if read_options else None)
+    result = await account_models.account_model_tables(
+        services, selected, "miora", ready_for_chat=ready, **read_options,
+    )
+    assert result == dict.fromkeys(selected, TABLE)
+
+
+@pytest.mark.parametrize("delay", [None, 0, 2])
+def test_readiness_does_not_shortcut_for_a_paced_account(scoped, delay, monkeypatch):
+    services, executor, provider, ids = scoped
+    fast = ids["fast"]
+    provider.queue_delay = lambda data: delay if data["uid"] == "fast" else None
+    ready = executor.miora_catalog_readiness(chat(), "root", (fast,), ("", ""))
+    assert ready({fast: TABLE}) is (delay == 0)
+    monkeypatch.setattr(services.credentials, "credential_data", lambda _: None)
+    assert not ready({fast: TABLE})
+
+
+def test_readiness_respects_half_open_probe_owner(scoped):
+    services, executor, _, ids = scoped
+    fast = ids["fast"]
+    guard = HalfOpenGuard()
+    executor._deps.half_open = guard
+    ready = executor.miora_catalog_readiness(chat(), "root", (fast,), ("", ""))
+    assert ready({fast: TABLE})
+    services.credentials.save_error(fast, ErrorOutcome(cooling_until=int(time.time()) - 5))
+    assert guard.acquire((fast, ""))
+    assert not ready({fast: TABLE})
+    guard.release((fast, ""))
+    assert ready({fast: TABLE})
+
+
+async def test_preflight_timeout_closes_catalog_and_disconnect_watch(monkeypatch):
+    closed = set()
+
+    async def catalog(_services, _ids, _binding, *, ready_for_chat):
+        assert ready_for_chat is None
+        try:
+            await asyncio.Event().wait()
+        finally:
+            closed.add("catalog")
+
+    async def receive():
+        try:
+            await asyncio.Event().wait()
+        finally:
+            closed.add("receive")
+
+    monkeypatch.setattr(endpoints, "account_model_tables", catalog)
+    monkeypatch.setattr(endpoints, "MIORA_CATALOG_PREFLIGHT_SECONDS", 0.05)
+    with pytest.raises(NoHealthyCredential, match="model catalog timed out") as caught:
+        await endpoints._chat_miora_catalog(
+            SimpleNamespace(), SimpleNamespace(receive=receive), SimpleNamespace(), chat(),
+            ApiKeyPrincipal("root"), ("selected",), "",
+        )
+    assert closed == {"catalog", "receive"}
+    assert caught.value.retry_after == 5
+
+
+async def test_catalog_settle_can_collect_all_fast_peers(scoped):
+    services, executor, provider, ids = scoped
+    fast, slow = ids["fast"], ids["slow"]
+    release = asyncio.Event()
+
+    async def list_models(data):
+        if data["uid"] == "slow":
+            await release.wait()
+        return list(TABLE.values())
+
+    provider.list_models = list_models
+    ready = executor.miora_catalog_readiness(chat(), "root", (fast, slow), ("", ""))
+
+    def allow_peer(tables):
+        release.set()
+        return ready(tables)
+
+    result = await asyncio.wait_for(account_models.account_model_tables(
+        services, (fast, slow), "miora", ready_for_chat=allow_peer,
+    ), timeout=3)
+    assert result == {fast: TABLE, slow: TABLE}

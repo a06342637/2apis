@@ -670,6 +670,44 @@ class Executor:
         return _CandidateSnapshot(rows=rows, bound=bool(credential_ids),
                                   upstream_models=raw_models, credit_rates=credit_rates)
 
+    def miora_catalog_readiness(
+        self, request: ChatRequest, username: str, credential_ids: tuple[str, ...],
+        model_policy: tuple[str, str],
+    ) -> Callable[[dict[str, dict[str, Model]]], bool]:
+        """Early catalog completion is allowed only for a currently usable bound candidate."""
+        target = self.resolve_target(request, "miora", account_bound=True)
+        with self._request_scope(target.model, credential_ids=credential_ids,
+                                 credential_model_policy=model_policy) as roster:
+            affinity_id = self._affinity_for(request, target, username)
+            priority = {row.credential_id for row in roster.all_rows(("miora",))
+                        if row.enabled and not row.disabled
+                        and (row.pinned or row.credential_id == affinity_id)}
+
+        def ready(tables: dict[str, dict[str, Model]]) -> bool:
+            if not priority.issubset(tables) or not any(tables.values()):
+                return False
+            with self._request_scope(target.model, credential_ids=credential_ids,
+                                     credential_models=tables,
+                                     credential_model_policy=model_policy) as scope:
+                now = int(time.time())
+                candidates = self._selectable(scope.all_rows(("miora",)), target, now, scope)
+                guard = self._deps.half_open
+                delay_for = getattr(self._deps.providers.get("miora"), "queue_delay", None)
+                for candidate in candidates:
+                    if guard is not None:
+                        key = self._half_open_key(candidate, target, now)
+                        if key is not None and guard.acquired(key):
+                            continue
+                    if delay_for is not None:
+                        data = self._safe_credential_data(candidate.credential_id)
+                        delay = None if data is None else delay_for(data)
+                        if delay is None or delay > 0:
+                            continue
+                    return True
+            return False
+
+        return ready
+
     def _scope(self) -> _CandidateSnapshot:
         """当前请求的快照；不在请求作用域里（自检 / 直接单测）时现取一份。
 
@@ -3801,7 +3839,7 @@ def _failure_type(kind: ErrKind | None, error: Exception | None = None, *,
     if isinstance(error, (UpstreamUploadTimeout, UpstreamUploadTooLarge)):
         return error.error_code
     if isinstance(error, UpstreamTurnFailure) and error.error_code in (
-        "upstream_tool_blocked", "upstream_invalid_tool_response",
+        "upstream_tool_blocked", "upstream_invalid_tool_response", "upstream_incomplete_response",
     ):
         return error.error_code
     if _is_network_error(error):

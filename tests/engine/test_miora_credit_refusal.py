@@ -298,7 +298,10 @@ async def test_miora_non_credit_or_progressed_turn_failure_never_replays(
     assert row0["enabled"] == 1
     assert row0["cooling_until"] is None
     logged = db.connect().execute("SELECT ok, error_type FROM usage_events").fetchone()
-    assert logged["ok"] == 0 and logged["error_type"] == "upstream_protocol"
+    assert logged["ok"] == 0
+    assert logged["error_type"] == (
+        "upstream_protocol" if case == "non_candidate" else "upstream_incomplete_response"
+    )
 
 
 @pytest.mark.parametrize("stream", [False, True])

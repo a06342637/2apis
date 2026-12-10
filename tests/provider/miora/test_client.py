@@ -212,6 +212,36 @@ async def test_missing_catalog_snapshot_discards_session_and_recovers(acp, api, 
         assert not any(method == "session/prompt" for method, _ in acp.calls)
 
 
+async def test_untrusted_catalog_link_discards_reference_but_never_connects(acp, api, monkeypatch):
+    _, transport = api
+    credential = MioraCredential("fixture", uid="account")
+    original_request = mod.MioraClient._request
+    offer_untrusted = False
+
+    async def request(self, cred, method, path, **kwargs):
+        if offer_untrusted and path.endswith("/runtimes/runtime"):
+            return {"links": {"acpLink": {"url": "https://untrusted.invalid/acp",
+                                        "token": LINK["token"]}}}
+        return await original_request(self, cred, method, path, **kwargs)
+
+    monkeypatch.setattr(mod.MioraClient, "_request", request)
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = MioraClient(short_client=http, stream_client=http)
+        models = await client.fetch_models(credential)
+        account = client._account(credential)
+        assert account.runtime_id and account.catalog_session_id
+        entered = list(acp.entered)
+        offer_untrusted = True
+        with pytest.raises(UpstreamProtocolViolation, match="不受信任的 ACP 通路"):
+            await client.fetch_models(credential)
+        assert acp.entered == entered
+        assert not account.runtime_id and not account.catalog_session_id
+        assert account.models == models
+        offer_untrusted = False
+        assert await client.fetch_models(credential) == models
+        assert len(acp.entered) == len(entered) + 1
+
+
 async def test_stream_cold_models_tier_effort_and_other_session_filter(acp, api):
     _, transport = api
     acp.frames = [
@@ -424,15 +454,22 @@ async def test_upstream_error_never_releases_buffered_tool_proposals(acp, api, f
         await client.aclose()
 
 
-@pytest.mark.parametrize("current_mode", ["bypassPermissions", "acceptEdits", "default"])
-async def test_inference_disables_native_tool_auto_approval(acp, api, monkeypatch, current_mode):
+@pytest.mark.parametrize("loaded_mode,selected_mode", [
+    ("bypassPermissions", None), ("acceptEdits", None),
+    ("default", "acceptEdits"), ("default", "default"),
+])
+async def test_inference_disables_native_tool_auto_approval(
+    acp, api, monkeypatch, loaded_mode, selected_mode,
+):
     _, transport = api
     call = acp.call
 
     async def loaded(self, method, params):
         result = await call(self, method, params)
         if method == "session/load":
-            return {**result, "modes": {"currentModeId": current_mode}}
+            return {**result, "modes": {"currentModeId": loaded_mode}}
+        if method == "session/set_model" and selected_mode is not None:
+            return {**result, "modes": {"currentModeId": selected_mode}}
         return result
 
     monkeypatch.setattr(acp, "call", loaded)
@@ -445,12 +482,35 @@ async def test_inference_disables_native_tool_auto_approval(acp, api, monkeypatc
         (EventKind.CONTENT, "answer"), (EventKind.FINISH, None),
     ]
     methods = [method for method, _ in acp.calls]
-    if current_mode == "default":
+    if loaded_mode == selected_mode == "default":
         assert "session/set_mode" not in methods
     else:
         assert methods.count("session/set_mode") == 1
+        assert methods.index("session/set_model") < methods.index("session/set_mode")
         assert methods.index("session/set_mode") < methods.index("session/prompt")
         assert ("session/set_mode", {"sessionId": "session", "modeId": "default"}) in acp.calls
+
+
+async def test_inference_does_not_send_prompt_if_auto_approval_remains_on(acp, api, monkeypatch):
+    _, transport = api
+    call = acp.call
+
+    async def still_unsafe(self, method, params):
+        result = await call(self, method, params)
+        if method in {"session/set_model", "session/set_mode"}:
+            return {"modes": {"currentModeId": "bypassPermissions"}}
+        return result
+
+    monkeypatch.setattr(acp, "call", still_unsafe)
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = MioraClient(short_client=http, stream_client=http)
+        cred = MioraCredential("long")
+        with pytest.raises(UpstreamProtocolViolation, match="未关闭云端工具自动审批"):
+            stream = client.stream_chat(cred, {"messages": []}, "hy4flash-free")
+            _ = [event async for event in stream]
+        assert not client._account(cred).runtime_id
+    assert not any(method == "session/prompt" for method, _ in acp.calls)
+    assert any(method == "close" for method, _ in acp.calls)
 
 
 async def test_native_model_without_subagent_tier(acp, api):

@@ -234,8 +234,8 @@ def test_slow_miora_account_catalog_returns_503_before_start(gateway, monkeypatc
     app, client, boundary, _provider, headers, key = gateway
     closed = []
 
-    async def slow_catalog(_services, ids, binding):
-        assert ids and binding == "miora"
+    async def slow_catalog(_services, ids, binding, *, ready_for_chat):
+        assert ids and binding == "miora" and callable(ready_for_chat)
         try:
             await asyncio.sleep(10)
         finally:

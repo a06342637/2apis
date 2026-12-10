@@ -39,6 +39,7 @@ from src.provider.base import (
     ErrKind,
     Event,
     EventKind,
+    UpstreamIncompleteResponse,
     UpstreamProtocolViolation,
     UpstreamReloginRequired,
     Usage,
@@ -323,6 +324,7 @@ def turn_failure_repo():
     (MioraEmptyResponse, "upstream_protocol"),
     (MioraCloudToolBlocked, "upstream_tool_blocked"),
     (MioraToolResponseError, "upstream_invalid_tool_response"),
+    (UpstreamIncompleteResponse, "upstream_incomplete_response"),
 ])
 @pytest.mark.parametrize("path", ["complete", "early", "partial", "no_callback", "no_usage"])
 async def test_submitted_turn_failure_is_not_replayed_or_treated_as_account_failure(
