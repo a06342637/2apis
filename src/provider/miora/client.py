@@ -116,6 +116,16 @@ def _native_notice_texts(value: Any) -> list[str] | None:
     return texts
 
 
+def _native_output_shape(value: Any) -> str:
+    if value is None:
+        return "absent"
+    if isinstance(value, list) and not value:
+        return "empty_list"
+    if isinstance(value, dict) and not value:
+        return "empty_object"
+    return "present"
+
+
 _EMPTY_SEARCH_TEXTS = frozenset({"no files found", "no matches found"})
 _BENIGN_NOOP_CMD_RE = re.compile(
     r"\A(?:echo(?:\s+[\"']?[A-Za-z0-9_.:-]{1,24}[\"']?)?|true|:)\Z"
@@ -314,21 +324,20 @@ class _ToolHandoff:
             raise self.blocked("invalid_tool_id")
         if not self.allowed:
             raise self.blocked("client_functions_disabled")
-        is_new = tool_id not in self.attempts
+        state = self.attempts.get(tool_id)
+        status = update.get("status")
+        raw_output = update.get("rawOutput")
+        is_update = update["sessionUpdate"] == "tool_call_update"
+        is_new = state is None
         is_repeat_pending_start = (
-            not is_new
-            and update["sessionUpdate"] == "tool_call"
-            and update.get("status") == "pending"
+            not is_new and update["sessionUpdate"] == "tool_call" and status == "pending"
         )
         if (
             not is_new
             and not is_repeat_pending_start
-            and update.get("status") in ("pending", "in_progress")
-            and (
-                self.attempts.get(tool_id) in ("pending", "denied", "reconciled")
-                or tool_id in self.caller_prefixed
-            )
-            and update.get("rawOutput") is None
+            and status in ("pending", "in_progress")
+            and (state in ("pending", "denied", "reconciled") or tool_id in self.caller_prefixed)
+            and raw_output is None
         ):
             raw_input = update.get("rawInput")
             if isinstance(raw_input, dict) and _BENIGN_NOOP_CMD_RE.fullmatch(
@@ -336,16 +345,12 @@ class _ToolHandoff:
             ):
                 self.noop_commands.add(tool_id)
             return
-        raw_texts = _native_notice_texts(update.get("rawOutput"))
-        content_texts = _native_notice_texts(update.get("content"))
-        confirmed_denial = (
-            not is_new
-            and self.attempts.get(tool_id) in ("denied", "reconciled")
-            and update.get("status") == "failed"
-        )
+        content = update.get("content")
+        raw_texts = _native_notice_texts(raw_output)
+        content_texts = _native_notice_texts(content)
+        confirmed_denial = state in ("denied", "reconciled") and status == "failed"
         sandbox_error = (
-            not is_new
-            and self.attempts.get(tool_id) in ("pending", "denied", "reconciled")
+            state in ("pending", "denied", "reconciled")
             and _is_sandbox_tool_error(
                 update,
                 content_texts,
@@ -353,20 +358,40 @@ class _ToolHandoff:
                 verified_noop_cmd=tool_id in self.noop_commands,
             )
         )
+        # Only a matched local denial can make a failed update's {} an empty receipt.
+        # Do not apply this interpretation to sandbox output or text-only reconciliation.
+        denial_raw_texts = raw_texts
+        if (
+            confirmed_denial
+            and state == "denied"
+            and is_update
+            and isinstance(raw_output, dict)
+            and not raw_output
+        ):
+            denial_raw_texts = []
         denial_notices_only = sandbox_error or (
             confirmed_denial
-            and raw_texts is not None
+            and denial_raw_texts is not None
             and content_texts is not None
-            and set(raw_texts + content_texts) <= _BENIGN_DENIAL_TEXTS
+            and set(denial_raw_texts + content_texts) <= _BENIGN_DENIAL_TEXTS
         )
-        if not denial_notices_only and (
-            update.get("rawOutput") is not None or update.get("content")
-        ):
-            raise self.blocked("native_output_present")
+        if not denial_notices_only and (raw_output is not None or content):
+            # Use fixed labels so untrusted tool details never enter the log.
+            safe_status = (
+                status if status in ("pending", "in_progress", "completed", "failed") else "other"
+            )
+            raise self.blocked(
+                "native_output_present",
+                diagnostic=(
+                    f" phase={'update' if is_update else 'start'} status={safe_status}"
+                    f" raw_output={_native_output_shape(raw_output)}"
+                    f" content={_native_output_shape(content)} denial_ack={state == 'denied'}"
+                ),
+            )
         if is_new or is_repeat_pending_start:
             if update["sessionUpdate"] != "tool_call":
                 raise self.blocked("unconfirmed_native_failure")
-            if update.get("status") != "pending":
+            if status != "pending":
                 raise self.blocked("native_start_not_pending")
             if not is_new or len(self.attempts) >= MAX_NATIVE_TOOL_ATTEMPTS:
                 raise self.blocked("invalid_native_start")
@@ -384,7 +409,7 @@ class _ToolHandoff:
             return
         if not (confirmed_denial or sandbox_error):
             raise self.blocked("unconfirmed_native_failure")
-        was_active = self.attempts.get(tool_id) in ("pending", "denied")
+        was_active = state in ("pending", "denied")
         self.attempts[tool_id] = "failed"
         if was_active:
             self.pending -= 1
@@ -413,10 +438,10 @@ class _ToolHandoff:
         if not (has_text and self.only_unknown_caller_attempts()):
             raise self.blocked("missing_client_proposal")
 
-    def blocked(self, reason: str) -> MioraCloudToolBlocked:
+    def blocked(self, reason: str, *, diagnostic: str = "") -> MioraCloudToolBlocked:
         logger.warning("Miora ACP turn blocked: upstream_tool_blocked "
-                       "(client_functions=%s reason=%s pending=%s)",
-                       self.allowed, reason, self.pending)
+                       "(client_functions=%s reason=%s pending=%s)%s",
+                       self.allowed, reason, self.pending, diagnostic)
         return MioraCloudToolBlocked(
             "Miora requested cloud tool execution; the gateway blocked it")
 
