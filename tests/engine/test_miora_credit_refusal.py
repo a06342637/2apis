@@ -261,11 +261,14 @@ async def test_miora_funded_zero_progress_refusal_soft_cools_and_rotates_to_heal
 
 
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("case", ["partial_output", "non_candidate"])
+@pytest.mark.parametrize("case,expected_code", [
+    ("partial_output", "upstream_incomplete_response"),
+    ("non_candidate", "upstream_empty_response"),
+])
 async def test_miora_non_credit_or_progressed_turn_failure_never_replays(
-    isolated_repo, stream, case,
+    memory_repo, stream, case, expected_code,
 ):
-    executor, credentials, db, provider, ids, uids, tables = _setup_engine(isolated_repo)
+    executor, credentials, db, provider, ids, uids, tables = _setup_engine(memory_repo)
     req = _chat_request(f"no-replay-{case}")
     executor._deps.affinity.remember(req.raw, "alice", ids[0])
     if case == "partial_output":
@@ -281,15 +284,11 @@ async def test_miora_non_credit_or_progressed_turn_failure_never_replays(
     scope = {"username": "alice", "credential_ids": tuple(ids), "credential_models": tables}
     if stream:
         payload = await _execute(executor, True, req, **scope)
-        expected_code = (
-            b"upstream_empty_response"
-            if case == "non_candidate"
-            else b"upstream_incomplete_response"
-        )
-        assert expected_code in payload
+        assert expected_code.encode() in payload
     else:
-        with pytest.raises((UpstreamIncompleteResponse, MioraEmptyResponse)):
+        with pytest.raises((UpstreamIncompleteResponse, MioraEmptyResponse)) as caught:
             await _execute(executor, False, req, **scope)
+        assert caught.value.error_code == expected_code
 
     # 已出正文或非零进展拒单绝不重放到账号 1，也不得误停或冷却账号 0。
     assert provider.calls == [uids[0]]
@@ -299,9 +298,7 @@ async def test_miora_non_credit_or_progressed_turn_failure_never_replays(
     assert row0["cooling_until"] is None
     logged = db.connect().execute("SELECT ok, error_type FROM usage_events").fetchone()
     assert logged["ok"] == 0
-    assert logged["error_type"] == (
-        "upstream_protocol" if case == "non_candidate" else "upstream_incomplete_response"
-    )
+    assert logged["error_type"] == expected_code
 
 
 @pytest.mark.parametrize("stream", [False, True])
