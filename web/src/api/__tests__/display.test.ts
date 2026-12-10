@@ -478,6 +478,7 @@ describe("display helpers", () => {
     expect(usageErrorLabel("upstream_tool_blocked")).toBe("上游云端工具被拦截");
     expect(usageErrorLabel("upstream_invalid_tool_response")).toBe("上游工具响应格式异常");
     expect(usageErrorLabel("upstream_incomplete_response")).toBe("上游未正常结束对话");
+    expect(usageErrorLabel("upstream_empty_response")).toBe("上游未返回正文或工具调用");
     // A1 流式超时：两个新枚举都要有中文文案（不能落到兜底「失败（xxx）」）
     expect(usageErrorLabel("upstream_first_event_timeout")).toBe("上游首字超时");
     expect(usageErrorLabel("upstream_upload_timeout")).toBe("上传请求超时");

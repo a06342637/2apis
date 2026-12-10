@@ -392,6 +392,11 @@ class AcpConnection:
                         yield frame
                 # GET endTurn 是内容已全部送达的栅栏；POST result 先到也不丢尾帧。
                 if result is not None and end_params is not None:
+                    # An empty RPC acknowledgement carries no stop reason. Use the
+                    # explicit successful endTurn without replacing any RPC decision.
+                    reason = end_params.get("stopReason")
+                    if result.get("result") == {} and reason in SUCCESS_STOP_REASONS:
+                        result = {**result, "result": {"stopReason": reason}}
                     yield result
                     return
                 if (post_eof and end_params is not None and self._queue.empty()):

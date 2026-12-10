@@ -321,7 +321,7 @@ def turn_failure_repo():
 
 
 @pytest.mark.parametrize(("failure", "error_type"), [
-    (MioraEmptyResponse, "upstream_protocol"),
+    (MioraEmptyResponse, "upstream_empty_response"),
     (MioraCloudToolBlocked, "upstream_tool_blocked"),
     (MioraToolResponseError, "upstream_invalid_tool_response"),
     (UpstreamIncompleteResponse, "upstream_incomplete_response"),

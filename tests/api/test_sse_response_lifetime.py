@@ -425,12 +425,11 @@ async def test_playground_unstarted_prefetch_releases_admitted_user_quota(monkey
     route = next(route for route in playground.create_router(services).routes
                  if route.path == "/api/playground/chat/completions")
 
-    async def receive():
-        return {"type": "http.request", "body": (
-            b'{"model":"chat","messages":[{"role":"user","content":"hi"}],"stream":true}'),
-            "more_body": False}
-
-    request = Request({"type": "http"}, receive)
+    mailbox: asyncio.Queue[dict] = asyncio.Queue()
+    mailbox.put_nowait({"type": "http.request", "body": (
+        b'{"model":"chat","messages":[{"role":"user","content":"hi"}],"stream":true}'),
+        "more_body": False})
+    request = Request({"type": "http"}, mailbox.get)
     schedule = asyncio.ensure_future
 
     def cancel_read(coroutine):

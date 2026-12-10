@@ -639,6 +639,33 @@ async def test_late_rpc_result_or_error_is_not_delivered_to_current_prompt(monke
         assert frames == [frame, {"id": 1, "result": {"stopReason": "length"}}]
 
 
+@pytest.mark.parametrize("result_first", [True, False])
+@pytest.mark.parametrize("result,reason,expected", [
+    ({}, "end_turn", {"stopReason": "end_turn"}),
+    ({}, "length", {"stopReason": "length"}),
+    ({}, None, {}),
+    ({"stopReason": "refusal"}, "end_turn", {"stopReason": "refusal"}),
+])
+async def test_prompt_ack_uses_only_explicit_successful_end_turn(
+    monkeypatch, result_first, result, reason, expected,
+):
+    async with httpx.AsyncClient() as http:
+        connection = AcpConnection(http, URL, "synthetic")
+
+        async def post(request):
+            terminal = {"id": request["id"], "result": result}
+            end = {"method": "session/endTurn", "params": {"sessionId": "s", "stopReason": reason}}
+            connection._queue.put_nowait(_long_update("agent_message_chunk"))
+            for frame in ([terminal, end] if result_first else [end, terminal]):
+                connection._queue.put_nowait(frame)
+
+        monkeypatch.setattr(connection, "_post", post)
+        frames = [frame async for frame in connection.rpc_frames(
+            "session/prompt", {"sessionId": "s"})]
+    assert frames[0] == _long_update("agent_message_chunk")
+    assert frames[-1] == {"id": 1, "result": expected}
+
+
 async def test_rejected_callback_is_last_frame_after_successful_post_eof(monkeypatch):
     async with httpx.AsyncClient() as client:
         connection = AcpConnection(client, URL, "synthetic", timeout=.25)

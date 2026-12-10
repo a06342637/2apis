@@ -85,6 +85,7 @@ CONTROLLED_ERROR_TYPES = frozenset({
     #   upstream_tool_blocked — 网关拒收上游原生工具事件，不是凭证故障
     #   upstream_invalid_tool_response — 上游的客户端工具提案不符合约定
     #   upstream_incomplete_response — 上游未正常结束，不猜测拒绝原因
+    #   upstream_empty_response — 上游正常结束，但没有正文或有效客户端工具调用
     #   upstream_error / upstream_protocol — 其它上游失败
     #   upstream_first_event_timeout — 出帧前上游不吐首个数据事件（A1）
     #   upstream_idle_timeout        — 已出帧后上游停止吐数据（A1）
@@ -98,7 +99,7 @@ CONTROLLED_ERROR_TYPES = frozenset({
     "upstream_upload_timeout", "upstream_first_event_timeout", "upstream_idle_timeout",
     "upstream_upload_repeat", "upstream_upload_too_large",
     "upstream_tool_blocked", "upstream_invalid_tool_response", "upstream_incomplete_response",
-    "truncated_stream",
+    "upstream_empty_response", "truncated_stream",
 })
 MAX_MODEL_LENGTH = 64
 

@@ -558,6 +558,7 @@ export type UsageErrorType =
   | "upstream_tool_blocked"
   | "upstream_invalid_tool_response"
   | "upstream_incomplete_response"
+  | "upstream_empty_response"
   | "upstream_timeout"
   | "upstream_upload_timeout"
   | "upstream_upload_repeat"
@@ -585,6 +586,7 @@ export const USAGE_ERROR_LABEL: Record<UsageErrorType, string> = {
   upstream_tool_blocked: "上游云端工具被拦截",
   upstream_invalid_tool_response: "上游工具响应格式异常",
   upstream_incomplete_response: "上游未正常结束对话",
+  upstream_empty_response: "上游未返回正文或工具调用",
   upstream_timeout: "上游超时",
   upstream_upload_timeout: "上传请求超时",
   upstream_upload_repeat: "相同请求近期上传超时",
