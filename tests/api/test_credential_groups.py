@@ -76,6 +76,59 @@ def test_group_crud_permission_visibility_csrf_audit_and_edit_conflict(miora_app
     assert "access_token" not in str(audits) and "refresh_token" not in str(audits)
 
 
+def test_move_group_validates_membership_and_preserves_other_members(miora_app):
+    app, client, _network = miora_app
+    account, teammate, other = add_accounts(app)
+    team = create_group(client, [account, teammate])
+    target = create_group(client, [other], "Target")
+    groups = app.state.services.credential_groups
+    path = f"/api/credentials/{account}/group"
+    team_id, target_id = team["id"], target["id"]
+
+    duplicate = client.put(f"/api/credential-groups/{target_id}",
+                           json={"credential_ids": [account, other]})
+    assert duplicate.status_code == 400
+    assert "调整分组" in duplicate.json()["error"]["message"]
+    assert client.post("/api/credential-groups", json={
+        "provider": "miora", "name": "Duplicate", "credential_ids": [account],
+    }).status_code == 400
+    assert groups.get(target_id) == target
+
+    move = {"group_id": target_id, "expected_group_ids": [team_id]}
+    assert client.put(path, json=move,
+                      headers={"Origin": "https://foreign.example"}).status_code == 403
+    invalid_target = {"group_id": [target_id], "expected_group_ids": [team_id]}
+    assert client.put(path, json=invalid_target).status_code == 400
+    assert client.put(path, json={**move, "group_id": " "}).status_code == 400
+    assert client.put(path, json={"group_id": target_id}).status_code == 400
+    assert client.put(path, json={**move, "expected_group_ids": []}).status_code == 409
+    assert groups.get(team_id) == team
+    with app.state.credentials._db.transaction() as conn:
+        conn.execute("UPDATE users SET role='viewer' WHERE username='root'")
+    assert client.put(path, json=move).status_code == 403
+    with app.state.credentials._db.transaction() as conn:
+        conn.execute("UPDATE users SET role='operator' WHERE username='root'")
+
+    key = app.state.api_keys.create("root", group_ids=[team_id])
+    assert client.put(path, json=move).json() == {"ok": True}
+    assert groups.get(team_id)["credential_ids"] == [teammate]
+    assert groups.get(target_id)["credential_ids"] == sorted([account, other])
+    assert groups.get(team_id)["updated_at"] > team["updated_at"]
+    assert groups.get(target_id)["updated_at"] > target["updated_at"]
+    assert app.state.api_keys.authenticate(key["api_key"])["group_ids"] == [team_id]
+    assert groups.resolve(key["group_ids"]) == (teammate,)
+
+    audited = [row["target"] for row in app.state.audit.query()
+               if row["action"] == "credential_group.update"]
+    assert set(audited) == {team_id, target_id} and len(audited) == 2
+    unchanged = {"group_id": target_id, "expected_group_ids": [target_id]}
+    assert client.put(path, json=unchanged).json() == {"ok": True}
+    assert sum(row["action"] == "credential_group.update"
+               for row in app.state.audit.query()) == 2
+    assert client.put(path, json={**unchanged, "group_id": None}).json() == {"ok": True}
+    assert groups.get(target_id)["credential_ids"] == [other]
+
+
 @pytest.mark.parametrize("payload", [
     {"provider": "miora"}, {"provider": "miora", "name": ""},
     {"provider": "unknown", "name": "Team"}, {"provider": None, "name": "Team"},

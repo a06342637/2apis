@@ -74,8 +74,8 @@ async def test_recycle_pooled_drops_exhausted_client_and_ignores_stale() -> None
     assert not second.is_closed
     assert holder._stream is not second
     second._transport._pool._connections.clear()
-    await second.aclose()
     await holder.aclose()
+    assert second.is_closed
 
 
 async def test_miora_connection_recycles_stream_pool_on_enter_pool_timeout() -> None:
@@ -135,6 +135,39 @@ async def test_miora_connection_recycles_rpc_and_control_pools_on_body_pool_time
     assert first_control.is_closed
     assert client._rpc is not first_rpc
     assert client._control is not first_control
+    await client.aclose()
+
+
+async def test_recycled_idle_clients_stay_open_until_last_acp_session_finishes(monkeypatch):
+    from src.provider.miora.acp import AcpConnection
+
+    client = MioraClient()
+    rpc, control = client._rpc, client._control
+    cleanup = []
+
+    async def enter(connection):
+        return connection
+
+    async def exit_connection(connection, *_args):
+        # ACP holds the client between HTTP requests, even when httpcore has no active sockets.
+        assert not connection.control_client.is_closed
+        assert not connection.post_client.is_closed
+        cleanup.append(connection)
+
+    monkeypatch.setattr(AcpConnection, "__aenter__", enter)
+    monkeypatch.setattr(AcpConnection, "__aexit__", exit_connection)
+    credential = MioraCredential(access_token="fixture", uid="test")
+    account = client._account(credential)
+    endpoint = "https://fixture.sandbox.cloudstudio.club/acp"
+    async with client._connection(credential, account, endpoint, "short-ticket") as healthy:
+        with pytest.raises(httpx.PoolTimeout):
+            async with client._connection(credential, account, endpoint, "short-ticket"):
+                raise httpx.PoolTimeout("rpc pool full")
+        assert cleanup and healthy not in cleanup
+        assert not rpc.is_closed and not control.is_closed
+        assert client._rpc is not rpc and client._control is not control
+    assert cleanup[-1] is healthy
+    assert rpc.is_closed and control.is_closed
     await client.aclose()
 
 

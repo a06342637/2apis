@@ -35,6 +35,7 @@ export function CredentialSelector({
   selectionHint = "不勾选 = 当前渠道全部账号；勾选多个后只在这些账号中负载均衡，均不可用时返回错误。",
   clearText = "清空选择，允许当前渠道全部账号",
   groupNames,
+  blockedIds,
 }: {
   credentials: Credential[] | undefined;
   selected: string[];
@@ -49,6 +50,7 @@ export function CredentialSelector({
   selectionHint?: string;
   clearText?: string;
   groupNames?: ReadonlyMap<string, readonly string[]>;
+  blockedIds?: ReadonlySet<string>;
 }) {
   const indexed = new Map((credentials ?? []).map((item) => [item.id, item]));
   const compatible = (credentials ?? []).filter((item) => !binding || item.provider === binding);
@@ -69,6 +71,7 @@ export function CredentialSelector({
         <input
           type="checkbox"
           checked={selected.includes(id)}
+          disabled={!selected.includes(id) && blockedIds?.has(id)}
           data-testid={`${testidPrefix}-credential-${id}`}
           onChange={(event) => toggle(id, event.target.checked)}
         />

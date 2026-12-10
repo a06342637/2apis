@@ -21,9 +21,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from contextlib import suppress
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, suppress
 
 import httpx
+from anyio import CancelScope
 
 from ..request_context import get_credential_id
 from .proxy import SHORT_TIMEOUT, STREAM_TIMEOUT, build_client, credential_proxy
@@ -105,6 +107,36 @@ class LazyClients:
             return self._short_client
         return self._pooled(SHORT_TIMEOUT, "short")
 
+    @asynccontextmanager
+    async def _lease_pool_clients(self, *clients: httpx.AsyncClient) -> AsyncIterator[None]:
+        """Pin each captured client until its protocol session (including cleanup) exits."""
+        leases: dict[httpx.AsyncClient, int] = getattr(self, "_pool_leases", {})
+        self._pool_leases = leases
+        unique = dict.fromkeys(clients)
+        for client in unique:
+            leases[client] = leases.get(client, 0) + 1
+        try:
+            yield
+        finally:
+            retired = getattr(self, "_retired_pools", ())
+            drained = []
+            for client in unique:
+                remaining = leases[client] - 1
+                if remaining:
+                    leases[client] = remaining
+                else:
+                    del leases[client]
+                    if client in retired:
+                        drained.append(client)
+            for client in drained:
+                await self._close_retired(client)
+
+    async def _close_retired(self, client: httpx.AsyncClient) -> None:
+        # 保留未关成功的池供 shutdown 再清理；断连时仍尽量完成本地清理。
+        with CancelScope(shield=True), suppress(Exception):
+            await asyncio.wait_for(client.aclose(), timeout=2.0)
+            self._retired_pools.discard(client)
+
     async def _recycle_pooled(
         self, kind: str, failed_client: httpx.AsyncClient
     ) -> bool:
@@ -130,16 +162,21 @@ class LazyClients:
             bool(matched_key[1]),
             _pool_snapshot(failed_client),
         )
-        # 仍有在途请求时不立即强制 aclose()，避免把健康在途请求打成 RuntimeError(client closed)。
-        if active == 0:
-            with suppress(Exception, TimeoutError):
-                await asyncio.wait_for(failed_client.aclose(), timeout=2.0)
+        retired: set[httpx.AsyncClient] = getattr(self, "_retired_pools", set())
+        self._retired_pools = retired
+        retired.add(failed_client)
+        # httpcore 显示空闲，不代表没有 ACP 会话下一步还要发回调或 DELETE。
+        if active == 0 and failed_client not in getattr(self, "_pool_leases", {}):
+            await self._close_retired(failed_client)
         return True
 
     async def aclose(self) -> None:
         """释放全部池（默认池 + 各出口池）；从未建立的跳过。"""
         clients = [self._stream_client, self._short_client]
         clients.extend(getattr(self, "_pools", {}).values())
+        retired = getattr(self, "_retired_pools", set())
+        clients.extend(retired)
         for client in clients:
             if client is not None:
                 await client.aclose()
+        retired.clear()

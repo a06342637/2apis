@@ -26,7 +26,11 @@ def test_snapshot_intersects_key_groups_with_actual_account_and_survives_edits(r
     b = credentials.add(provider="miora", credential_data={"authToken": "synthetic-b"})
     groups = CredentialGroupRepository(db)
     selected = groups.create("miora", "生产组", [a, b])
-    overlapping = groups.create("miora", "账号的其他组", [a])
+    overlapping = groups.create("miora", "账号的其他组")
+    # 老库可能已经重叠；新版不允许在常规创建路径上引入多组成员。
+    with db.transaction() as conn:
+        conn.execute("INSERT INTO credential_group_members (group_id,credential_id) VALUES (?,?)",
+                     (overlapping["id"], a))
     keys = ApiKeyRepository(db, credentials._cipher)
     key = keys.create("alice", "synthetic-key", provider_binding="miora",
                       group_ids=[selected["id"]])

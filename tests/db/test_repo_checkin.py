@@ -106,22 +106,29 @@ def test_consecutive_failures_counts_only_trailing_streak(tmp_path):
     row("c1", False, 0)
     row("c1", False, 10)
     row("c1", False, 20)
-    # c2：失败、成功、失败 → 最近一次成功 → 不算
+    # c2：失败、成功、失败 → 只保留最后一次失败。
+    # 同秒内按写入顺序区分，不能通过随机 id 决定哪轮更新。
     row("c2", False, 0)
-    row("c2", True, 10)
-    row("c2", False, 20)
+    row("c2", True, 20)
+    row("c2", False, 20, "最后一次失败")
     # c3：只有 1 次失败（不到阈值）
     row("c3", False, 30, "上游繁忙")
     # c4：窗口外的连续失败不计
     row("c4", False, -10_000)
     row("c4", False, -9_000)
+    # c5：最新一次成功 → 早先失败不算，包含同秒内的失败。
+    row("c5", False, 10)
+    row("c5", False, 20)
+    row("c5", True, 20)
 
     rows = events.consecutive_failures(min_streak=2, since=now)
     assert rows == [{"credential_id": "c1", "streak": 3, "last_ts": now + 20,
                      "message": ""}]
-    # 阈值 1：c3 也进来（c2 最近一次成功仍排除）
+    # 阈值 1：c2 只计成功之后的一次失败；c5 最新为成功，仍排除。
     short = events.consecutive_failures(min_streak=1, since=now)
-    assert {item["credential_id"] for item in short} == {"c1", "c3"}
+    assert {item["credential_id"] for item in short} == {"c1", "c2", "c3"}
+    assert short[1] == {"credential_id": "c2", "streak": 1, "last_ts": now + 20,
+                        "message": "最后一次失败"}
     assert short[0]["credential_id"] == "c1"          # 按 streak 降序
     assert "上游繁忙" in {item["message"] for item in short}
     # 规则关闭：阈值 0 恒空

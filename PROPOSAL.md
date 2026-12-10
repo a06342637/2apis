@@ -1,5 +1,11 @@
 # Neon2API 设计文档
 
+## Neon2API v0.1.46 账号分组单选、签到降噪与 Miora 稳定性
+
+- 账号最多新加入一个同渠道分组。`PUT /api/credentials/{credential_id}/group` 提交目标 `group_id`（`null` 为未分组）及原归属 `expected_group_ids`；旧归属已变返回 409。移动和各受影响分组的版本递增在一个事务内，不改 Key 的绑定关系，不在升级时自动移动旧多组成员。
+- Miora 账号目录把编辑锁、共享槽位和拉取纳入同一预算。超时未完成的账号不写负缓存、也不参加本次选号；同批已通过校验的账号目录仍可用。不扩大账号范围，不改变 ACP 地址校验和工具防护。
+- ACP 会话持有 GET、RPC 和控制池的租约，直到本地流和远端连接完成清理。连接池回收只切换后续会话，不关闭仍可能发送回调、取消或 DELETE 的旧会话客户端。
+
 ## Neon2API v0.1.42 修复连接池 PoolTimeout 泄漏、Miora 工具收口与全新 README
 
 - `miora.acp._finish_shielded` 使用 `asyncio.shield` 配合 `anyio.CancelScope(shield=True)` 保护 `__aenter__` 异常清理、`__aexit__` 本地流关闭与 `rpc_frames` 后台 `_post` 任务收尾，杜绝 `asyncio.timeout` / `TaskGroup` 嵌套取消中断 `response.aclose()` 造成的 `httpcore` 连接池槽位永久泄漏；同时将 `MAX_ACCOUNTS` 提至 `1024`、`MAX_ACCOUNT_MODEL_CACHES` 提至 `512`、`UPSTREAM_MAX_CONNECTIONS` 提至 `256`，并将 `httpx.TimeoutException` 纳入 Miora 目录短重试。
@@ -409,7 +415,7 @@ Provider 只管上游私有部分（发请求、解析事件、分类错误、�
 ### 3.6 观测与告警口径
 
 - **失败归因按尝试计**：硬失败每次尝试一行，限流 / 额度 / 超时 / 上下文等每次请求一行且类型取最后一次错误的真实归因；`failures − rescued` 是未被救回的失败尝试数。
-- **九类告警**：池耗尽、任务连续失败、token 到期、上游错误率、单 Key 用量暴涨、非工作时段请求、预算分层、渠道零成功、签到连续失败。后两类补的是既有规则的两个盲区：`channel_dead` 绕开错误率被 fallback 稀释，`checkin_failing` 绕开「任务跑成功但上游回失败」不计任务失败。
+- **九类告警**：池耗尽、任务连续失败、token 到期、上游错误率、单 Key 用量暴涨、非工作时段请求、预算分层、渠道零成功、签到连续失败。`channel_dead` 不会被 fallback 稀释；`checkin_failing` 只计最近一次成功后的连续业务失败。签到告警按凭证、北京时间自然日去重，即使当日恢复并再次失败、或服务重启也不重复新增告警；已触发告警仍可正常恢复。
 - **上游状态聚合只做解释不做决策**，不进选号与熔断；只存内存不落盘（重启后拿几小时前的「一切正常」比「尚未抓取」更危险）。
 
 

@@ -227,6 +227,55 @@ def test_parallel_miora_catalog_is_bounded_and_skips_stalled_account(miora_app, 
     assert len(attempted) == 3
 
 
+@pytest.mark.parametrize("contention", ["edit_lock", "slots"])
+async def test_miora_contention_does_not_discard_healthy_catalog_or_write_negative_cache(
+    monkeypatch, contention,
+):
+    from contextlib import AsyncExitStack
+
+    class Account:
+        enabled = True
+        disabled = False
+        provider = "miora"
+
+        def __init__(self, credential_id):
+            self.credential_id = credential_id
+
+    accounts = [Account(cid) for cid in ("busy", "healthy")]
+    locks = {row.credential_id: asyncio.Lock() for row in accounts}
+    attempts = []
+
+    async def list_models(data):
+        attempts.append(data["id"])
+        return [Model(id=data["id"])]
+
+    services = SimpleNamespace(
+        credentials=SimpleNamespace(candidates=lambda: accounts, edit_lock=locks.__getitem__,
+                                    credential_data=lambda cid: {"id": cid},
+                                    quota_detail=lambda _: {}),
+        registry={"miora": SimpleNamespace(list_models=list_models)},
+        credential_model_cache={}, credential_model_versions={},
+        credential_model_display_cache={}, miora_catalog_slots=asyncio.Semaphore(1),
+    )
+    monkeypatch.setattr(account_models, "MIORA_ACCOUNT_CATALOG_BUDGET_SECONDS", 0.05)
+    good = {"healthy": {"healthy": Model(id="healthy")}}
+    assert await account_model_tables(services, ("healthy",)) == good
+    async with AsyncExitStack() as waiters:
+        resource = locks["busy"] if contention == "edit_lock" else services.miora_catalog_slots
+        await waiters.enter_async_context(resource)
+        tables = await asyncio.wait_for(account_model_tables(services, ("busy", "healthy")), 2)
+        assert tables == good
+        assert attempts == ["healthy"]
+        assert "busy" not in services.credential_model_cache
+        assert "busy" not in services.credential_model_versions
+    assert not locks["busy"].locked()
+    assert not services.miora_catalog_slots.locked()
+    assert await account_model_tables(services, ("busy", "healthy")) == {
+        "busy": {"busy": Model(id="busy")}, **good,
+    }
+    assert attempts == ["healthy", "busy"]
+
+
 @pytest.mark.parametrize("failure_kind", ["timeout", "pool_timeout"])
 @pytest.mark.parametrize("warm", [False, True], ids=["cold", "stale"])
 def test_miora_catalog_timeout_retries_early_without_expanding_permissions(

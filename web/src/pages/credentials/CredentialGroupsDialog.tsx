@@ -41,7 +41,10 @@ export function CredentialGroupsDialog({ provider, label, credentials, groups, l
       groupNames.set(id, names);
     }
   }
-  const issue = credentialSelectionIssue(members, credentials, provider);
+  const existingMembers = new Set(editing?.credential_ids ?? []);
+  const blockedIds = new Set([...groupNames.keys()].filter((id) => !existingMembers.has(id)));
+  const issue = credentialSelectionIssue(members, credentials, provider)
+    ?? (members.some((id) => blockedIds.has(id)) ? "已有分组的账号请通过「调整分组」移动。" : null);
 
   const openEditor = (group: CredentialGroup | null) => {
     editingGeneration.current += 1;
@@ -131,9 +134,10 @@ export function CredentialGroupsDialog({ provider, label, credentials, groups, l
         </Field>
         <fieldset disabled={busy}><CredentialSelector legend="组成员" credentials={credentials} selected={members} binding={provider}
           onChange={setMembers} testidPrefix="group-edit" emptySummary="当前分组无成员"
-          groupNames={groupNames}
-          selectionHint="账号后显示已加入的分组，同一账号可加入多个分组。暂停、禁用或过期账号仍可加入；不勾选会创建空组。"
+          groupNames={groupNames} blockedIds={blockedIds}
+          selectionHint="分组可有多个账号，但每个账号只能选一个分组。已有分组的账号请通过「调整分组」移动；不勾选会创建空组。"
           clearText="清空组成员" /></fieldset>
+        {issue && members.some((id) => blockedIds.has(id)) && <Notice tone="warn">{issue}</Notice>}
         <div className="flex justify-end gap-2">
           <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => {
             editingGeneration.current += 1; setEditorOpen(false); setEditing(null); setError(""); setConflict(false);

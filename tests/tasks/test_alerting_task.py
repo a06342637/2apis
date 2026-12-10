@@ -8,6 +8,8 @@ import time
 
 import httpx
 
+from src.db.repo import CheckinEventRepository
+from src.provider.base import CheckinResult
 from src.tasks.alerting import SEVERITY_CRITICAL, SEVERITY_WARNING, Alert
 from src.tasks.status import TASK_BY_KEY
 from tests.tasks._alerting_support import StubCredentials as _StubCredentials
@@ -970,6 +972,61 @@ async def test_alert_task_reports_checkin_failure_streak(tmp_path):
         checkin_fail_min_streak=lambda: 3)
     assert (await off.run_once())["evaluated"] == 0
     off_db.close()
+
+
+async def test_checkin_alert_daily_limit_survives_recovery_restart_and_beijing_midnight(tmp_path):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    midnight = int(datetime(2026, 12, 10, tzinfo=ZoneInfo("Asia/Shanghai")).timestamp())
+    clock = midnight - 3600
+    notifications: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        notifications.append((body["scope"], body["status"]))
+        return httpx.Response(200)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        task, alerts, db = _task(tmp_path, now=lambda: clock, silence_minutes=lambda: 0,
+                                 clear_ticks=lambda: 1, checkin_fail_min_streak=lambda: 1,
+                                 webhook_url=lambda: "https://hooks.example/demo", client=client)
+        checkins = CheckinEventRepository(db)
+        task._checkins = checkins
+
+        def checkin(scope: str, ok: bool) -> None:
+            checkins.record(credential_id=scope, result=CheckinResult(ok=ok), now=clock)
+
+        checkin("c1", False)
+        assert (await task.run_once())["fired"] == 1
+        clock += 1
+        checkin("c2", False)
+        report = await task.run_once()
+        assert (report["fired"], report["suppressed"]) == (1, 1)
+        clock += 1
+        checkin("c1", True)
+        assert (await task.run_once())["resolved"] == 1
+        assert [(row["scope"], row["resolved_at"]) for row in alerts.recent()] == [
+            ("c2", None), ("c1", clock)]
+
+        clock = midnight - 1
+        checkin("c1", False)
+        report = await task.run_once()
+        assert (report["fired"], report["suppressed"]) == (0, 2)
+        db.close()
+
+        task, alerts, db = _task(tmp_path, now=lambda: clock, silence_minutes=lambda: 1440,
+                                 checkin_fail_min_streak=lambda: 1,
+                                 webhook_url=lambda: "https://hooks.example/demo", client=client)
+        task._checkins = CheckinEventRepository(db)
+        assert (await task.run_once())["suppressed"] == 2
+        clock = midnight
+        assert (await task.run_once())["fired"] == 2
+        assert sorted(row["ts"] for row in alerts.recent()) == [
+            midnight - 3600, midnight - 3599, midnight, midnight]
+        assert notifications[:3] == [("c1", "firing"), ("c2", "firing"), ("c1", "resolved")]
+        assert sorted(notifications[3:]) == [("c1", "firing"), ("c2", "firing")]
+        db.close()
 
 
 def test_alert_public_scope_leaves_non_matching_parts_untouched():

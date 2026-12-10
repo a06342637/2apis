@@ -89,6 +89,30 @@ def create_router(services: Services) -> APIRouter:
             audit(request, principal, ACTION_GROUP_UPDATE, row)
         return row
 
+    @router.put("/api/credentials/{credential_id}/group")
+    async def move_credential(credential_id: str, payload: dict, request: Request,
+                              _csrf: None = Depends(csrf_protected),
+                              principal=Depends(principal_from_request)):
+        require_operator(principal)
+        try:
+            if set(payload) != {"group_id", "expected_group_ids"}:
+                raise ValueError("group_id and expected_group_ids are required")
+            group_id = payload["group_id"]
+            if group_id is not None and (not isinstance(group_id, str) or not group_id.strip()):
+                raise ValueError("group_id must be a group ID or null")
+            changed = groups.move_credential(
+                credential_id, group_id=group_id,
+                expected_group_ids=normalize_credential_ids(payload["expected_group_ids"]))
+        except GroupConflict as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except ValueError as error:
+            raise InvalidRequest(str(error)) from error
+        for group in changed:
+            services.audit.record(actor=principal.username, action=ACTION_GROUP_UPDATE,
+                                  target=group, detail=f"调整凭证 {credential_id} 的分组",
+                                  ip=request_ip(request, services.settings))
+        return {"ok": True}
+
     @router.delete("/api/credential-groups/{group_id}")
     async def delete_group(group_id: str, request: Request,
                            _csrf: None = Depends(csrf_protected),
