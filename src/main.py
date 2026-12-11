@@ -599,7 +599,7 @@ def build_app(settings: Settings | None = None, *, providers: dict | None = None
             client=MioraClient(
                 host=_miora_endpoint(config),
                 proxy=proxies.get("miora"),
-                tool_block_retries=lambda: config.miora_tool_block_retries,
+                tool_block_retries=lambda: runtime.miora_tool_block_retries,
             ),
             pacer=miora_pacer),
         "officeace": OfficeAceProvider(

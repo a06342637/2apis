@@ -726,6 +726,35 @@ async def test_tool_block_retries_buffer_reasoning_and_self_heal_in_fresh_sessio
     assert events[0].content == "final clean thought"
     assert events[1].tool_calls[0]["function"]["name"] == "read"
 
+    # 仍有重试配额时首轮直接成功，须按原顺序回放缓冲的思考帧与客户端提案。
+    prompts_seen.clear()
+
+    async def first_try_ok(self, method, params):
+        if method != "session/prompt":
+            yield {"jsonrpc": "2.0", "id": 1, "result": {}}
+            return
+        prompts_seen.append(params["prompt"])
+        yield update("agent_thought_chunk", "buffered first thought")
+        yield update("agent_message_chunk", PROPOSAL)
+        yield FINISH
+
+    monkeypatch.setattr(FakeAcp, "rpc_frames", first_try_ok)
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = MioraClient(short_client=http, stream_client=http, tool_block_retries=2)
+        first_events = [
+            event
+            async for event in client.stream_chat(
+                MioraCredential("long", uid="account"), PAYLOAD, "hy4flash-free"
+            )
+        ]
+    assert len(prompts_seen) == 1
+    assert [e.kind for e in first_events] == [
+        EventKind.REASONING,
+        EventKind.TOOL_CALLS,
+        EventKind.FINISH,
+    ]
+    assert first_events[0].content == "buffered first thought"
+
     # 重试用尽仍保持 fail-closed 报错
     prompts_seen.clear()
 
