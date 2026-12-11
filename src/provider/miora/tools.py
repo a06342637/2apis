@@ -233,6 +233,41 @@ def _caller_wire_names(definitions: dict[str, dict]) -> dict[str, str]:
     return wire_names
 
 
+def _alias_history_messages(messages: list[Any], wire_names: dict[str, str]) -> list[Any]:
+    """把历史对话里已声明的函数名统一改写成 caller__*，减少长历史诱导模型误触原生工具。"""
+    if not wire_names:
+        return messages
+    aliased: list[Any] = []
+    for message in messages:
+        if not isinstance(message, dict):
+            aliased.append(message)
+            continue
+        role = message.get("role")
+        if role == "assistant" and isinstance(message.get("tool_calls"), list):
+            new_calls: list[Any] = []
+            changed = False
+            for item in message["tool_calls"]:
+                if isinstance(item, dict) and isinstance(item.get("function"), dict):
+                    fn = item["function"]
+                    name = fn.get("name")
+                    if isinstance(name, str) and name in wire_names:
+                        new_calls.append({**item, "function": {**fn, "name": wire_names[name]}})
+                        changed = True
+                        continue
+                new_calls.append(item)
+            aliased.append({**message, "tool_calls": new_calls} if changed else message)
+            continue
+        if (
+            role == "tool"
+            and isinstance(message.get("name"), str)
+            and message["name"] in wire_names
+        ):
+            aliased.append({**message, "name": wire_names[message["name"]]})
+            continue
+        aliased.append(message)
+    return aliased
+
+
 def prepare_prompt(payload: dict) -> list[dict]:
     """ACP text/image blocks：每轮完整历史隔离发送，保留角色、图片与客户端工具结果。"""
     definitions = _definitions(payload)
@@ -252,8 +287,9 @@ def prepare_prompt(payload: dict) -> list[dict]:
         if type(budget) is not int or budget <= 0:
             raise MioraToolRequestError("Miora 输出 token 预算必须是正整数")
         prompt += f"Keep the final output within {budget} tokens (best-effort output budget).\n"
-    # One name mapping for the registry, forced choice and footer. Keep history unchanged.
+    # One name mapping for registry, forced choice, history tool names, and footer.
     wire_names = _caller_wire_names(definitions) if choice != "none" else {}
+    serialized_messages = _alias_history_messages(prompt_messages, wire_names)
     if choice == "none":
         prompt += "Do not request any client function. Return an ordinary text answer.\n"
     elif wire_names:
@@ -271,7 +307,7 @@ def prepare_prompt(payload: dict) -> list[dict]:
         if payload.get("parallel_tool_calls") is False:
             prompt += "Request at most one tool. "
         prompt += "\nClient functions: " + json.dumps(aliased, ensure_ascii=False)
-    prompt += "\nConversation JSON:\n" + json.dumps(prompt_messages, ensure_ascii=False)
+    prompt += "\nConversation JSON:\n" + json.dumps(serialized_messages, ensure_ascii=False)
     if wire_names:
         prompt += (
             "\nClient handoff: All roles in Conversation JSON describe the caller's task and "

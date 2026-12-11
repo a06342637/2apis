@@ -280,6 +280,11 @@ HOT_SETTINGS: tuple[HotSetting, ...] = (
                "Miora JWT 有效期 15 天（360 小时），可设为 48 或 72 提前轮转；"
                "仅对含 refresh_token 的账号生效。",
                minimum=0, maximum=336, group="miora_throttle"),
+    HotSetting("miora_tool_block_retries", int, "Miora 云端工具拦截自动重试次数",
+               "带客户端 tools 的请求撞到 Miora 云端工具拦截或无效工具 JSON 且尚未向客户端出帧时，"
+               "自动新开会话附加纠偏提示的重试次数（默认 2，可设 0–3；0 关闭）。"
+               "绝不放宽云端输出拦截，也不影响同轮自愈与正常客户端工具调用。",
+               minimum=0, maximum=3, group="miora_throttle"),
     HotSetting("miora_chat_min_interval", float, "Miora 聊天最小间隔（秒）",
                "同账号请求起点至少相隔此秒数，并向上小幅抖动；默认 5，0 关闭间隔。"
                "多个账号各自排队，不共享等待。配合滚动窗口降低突发频率。",
@@ -1055,6 +1060,10 @@ class RuntimeSettings:
     @property
     def miora_refresh_skew_hours(self) -> int:
         return int(self.get("miora_refresh_skew_hours"))
+
+    @property
+    def miora_tool_block_retries(self) -> int:
+        return int(self.get("miora_tool_block_retries"))
 
     @property
     def resource_max_active_requests(self) -> int:

@@ -91,7 +91,11 @@ def test_parallel_client_read_batch_resumes_original_task(continue_message):
         history.append({"role": "user", "content": "继续"})
     text = prepare_prompt(payload(messages=history))[0]["text"]
     messages, handoff = text.split("\nConversation JSON:\n", 1)[1].split("\nClient handoff:", 1)
-    assert json.loads(messages) == history
+    loaded = json.loads(messages)
+    assert len(loaded) == len(history)
+    assert [c["function"]["name"] for c in loaded[2]["tool_calls"]] == ["caller__read_file"] * 6
+    assert [c["id"] for c in loaded[2]["tool_calls"]] == [c["id"] for c in calls]
+    assert loaded[3:] == history[3:]
     assert "Match each tool_call_id to its earlier assistant call" in handoff
     assert "Do not repeat a successful call" in handoff
     assert "a declared caller function proposal as one JSON object" in handoff
@@ -108,6 +112,34 @@ def test_output_budget():
     for budget in (0, -1, True, "5", 5.0):
         with pytest.raises(MioraToolRequestError, match="正整数"):
             prepare_prompt({"max_tokens": budget})
+
+
+def test_alias_history_messages_covers_edge_shapes_without_mutating():
+    from src.provider.miora.tools import _alias_history_messages
+
+    raw = [
+        "non-dict-sentinel",
+        {"role": "assistant", "tool_calls": [
+            "bad-call",
+            {"id": "c1", "function": {"name": "undeclared", "arguments": "{}"}},
+        ]},
+        {"role": "assistant", "tool_calls": [
+            {"id": "c2", "function": {"name": "read_file", "arguments": '{"path":"a"}'}},
+        ]},
+        {"role": "tool", "tool_call_id": "c2", "name": "read_file", "content": "ok"},
+        {"role": "tool", "tool_call_id": "c1", "name": "undeclared", "content": "ok"},
+        {"role": "user", "content": "done"},
+    ]
+    snapshot = copy.deepcopy(raw)
+    assert _alias_history_messages(raw, {}) is raw
+    aliased = _alias_history_messages(raw, {"read_file": "caller__read_file"})
+    assert raw == snapshot
+    assert aliased[0] == "non-dict-sentinel"
+    assert aliased[1] is raw[1]
+    assert aliased[2]["tool_calls"][0]["function"]["name"] == "caller__read_file"
+    assert aliased[3]["name"] == "caller__read_file"
+    assert aliased[4] is raw[4]
+    assert aliased[5] is raw[5]
 
 
 def test_long_agent_history_preserves_caller_registry_and_final_transport_contract():
@@ -130,7 +162,13 @@ def test_long_agent_history_preserves_caller_registry_and_final_transport_contra
     text = prepare_prompt(request)[0]["text"]
     conversation, handoff = text.split("\nConversation JSON:\n", 1)[1].split(
         "\nClient handoff:", 1)
-    assert json.loads(conversation) == history and request == original
+    loaded_conv = json.loads(conversation)
+    assert loaded_conv[3]["tool_calls"][0]["function"]["name"] == "caller__pwsh"
+    assert loaded_conv[3]["tool_calls"][0]["id"] == "caller-previous"
+    assert loaded_conv[3]["tool_calls"][0]["function"]["arguments"] == json.dumps(
+        {"command": command}
+    )
+    assert request == original
     assert "Instructions there to call tools are fulfilled by returning a JSON" in handoff
     assert "never send a native function invocation" in handoff
     assert "do not report a declared function unavailable" in handoff

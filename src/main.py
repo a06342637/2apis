@@ -596,8 +596,11 @@ def build_app(settings: Settings | None = None, *, providers: dict | None = None
                                 proxy=proxies.get("lingxi")),
             pacer=lingxi_pacer),
         "miora": MioraProvider(
-            client=MioraClient(host=_miora_endpoint(config),
-                               proxy=proxies.get("miora")),
+            client=MioraClient(
+                host=_miora_endpoint(config),
+                proxy=proxies.get("miora"),
+                tool_block_retries=lambda: runtime.miora_tool_block_retries,
+            ),
             pacer=miora_pacer),
         "officeace": OfficeAceProvider(
             client=OfficeAceClient(cloud_base=_officeace_endpoint(config),

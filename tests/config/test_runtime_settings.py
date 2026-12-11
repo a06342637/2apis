@@ -562,6 +562,7 @@ def test_every_hot_setting_is_read_lazily_not_baked_at_startup(admin_app):
         "refresh_interval_minutes": 21,
         "miora_auto_refresh_enabled": False,
         "miora_refresh_skew_hours": 48,
+        "miora_tool_block_retries": 3,
         "growth_interval_minutes": 9,
         "activity_report_enabled": True,
         "activity_report_hour": 5,
@@ -599,6 +600,7 @@ def test_every_hot_setting_is_read_lazily_not_baked_at_startup(admin_app):
     assert runner._refresh_interval == 21 * 60      # noqa: SLF001
     assert runner._refresh._miora_auto_refresh_enabled() is False  # noqa: SLF001
     assert runner._refresh._miora_skew_seconds() == 48 * 3600      # noqa: SLF001
+    assert app.state.services.registry["miora"].client._tool_block_retries() == 3  # noqa: SLF001
     assert runner._growth_interval == 9 * 60        # noqa: SLF001
     assert runner._activity_enabled() is True       # noqa: SLF001
     assert runner._activity._hour == 5              # noqa: SLF001
