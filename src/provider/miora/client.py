@@ -55,6 +55,7 @@ from .subscription import subscription_state
 from .tools import (
     MioraCapabilityError,
     MioraToolRequestError,
+    MioraToolResponseError,
     declared_tool_names,
     parse_image_block,
     parse_response,
@@ -605,11 +606,17 @@ async def validate_acp_link(link: Any) -> tuple[str, str]:
 class MioraClient(LazyClients):
     def __init__(self, host: str = "https://miora.design", *, proxy: str | None = None,
                  stream_client: httpx.AsyncClient | None = None,
-                 short_client: httpx.AsyncClient | None = None) -> None:
+                 short_client: httpx.AsyncClient | None = None,
+                 tool_block_retries: Callable[[], int] | int = 0) -> None:
         self.host = host.rstrip("/")
         self._proxy = proxy
         self._stream_client = stream_client
         self._short_client = short_client
+        self._tool_block_retries = (
+            tool_block_retries
+            if callable(tool_block_retries)
+            else (lambda: int(tool_block_retries))
+        )
         self._accounts: OrderedDict[str, _Account] = OrderedDict()
         self._identity_locks: dict[str, asyncio.Lock] = {}
         self.reload_credential: CredentialReader | None = None
@@ -953,31 +960,65 @@ class MioraClient(LazyClients):
         prompt: list[dict],
         selected: tuple[str, str],
     ) -> AsyncIterator[Event]:
-        retry_refusal = [False]
-        async with aclosing(
-            self._stream_session_once(
-                credential, account, payload, prompt, selected, retry_refusal
-            )
-        ) as stream:
-            async for event in stream:
-                yield event
-        if retry_refusal[0]:
-            retry_prompt = [
-                *prompt,
-                {
-                    "type": "text",
-                    "text": (
-                        "\nReminder: Do NOT emit any native tool call block. "
-                        "If a caller function is needed or required, put only its JSON "
-                        "proposal in the final assistant text as described above."
-                    ),
-                },
-            ]
-            async with aclosing(
-                self._stream_session_once(credential, account, payload, retry_prompt, selected)
-            ) as stream:
-                async for event in stream:
-                    yield event
+        tools_active = bool(payload.get("tools")) and payload.get("tool_choice") != "none"
+        max_retries = max(0, int(self._tool_block_retries())) if tools_active else 0
+        current_prompt = prompt
+        attempt = 0
+        while True:
+            can_retry = attempt < max_retries
+            retry_refusal = [False]
+            try:
+                async with aclosing(
+                    self._stream_session_once(
+                        credential, account, payload, current_prompt, selected,
+                        retry_refusal, buffer_for_retry=can_retry,
+                    )
+                ) as stream:
+                    async for event in stream:
+                        yield event
+            except (MioraCloudToolBlocked, MioraToolResponseError) as error:
+                if not can_retry:
+                    raise
+                attempt += 1
+                logger.info(
+                    "Miora ACP tool turn failed (%s); retrying in a fresh session (%d/%d)",
+                    error.error_code,
+                    attempt,
+                    max_retries,
+                )
+                current_prompt = [
+                    *prompt,
+                    {
+                        "type": "text",
+                        "text": (
+                            "\nCorrection: Your previous attempt invoked a forbidden Miora "
+                            "built-in cloud tool or returned malformed JSON. Never invoke "
+                            "Terminal, Bash, Read, Find, Grep, Write, or any native tool. "
+                            "Return ONLY one valid JSON object matching "
+                            '{"content":null,"tool_calls":[{"name":"caller__<function>",'
+                            '"arguments":{"parameter":"value"}}]} as final assistant text.'
+                        ),
+                    },
+                ]
+                continue
+            if retry_refusal[0]:
+                retry_prompt = [
+                    *current_prompt,
+                    {
+                        "type": "text",
+                        "text": (
+                            "\nReminder: Do NOT emit any native tool call block. "
+                            "If a caller function is needed or required, put only its JSON "
+                            "proposal in the final assistant text as described above."
+                        ),
+                    },
+                ]
+                async with aclosing(
+                    self._stream_session_once(credential, account, payload, retry_prompt, selected)
+                ) as stream:
+                    async for event in stream:
+                        yield event
+            return
 
     async def _stream_session_once(
         self,
@@ -987,6 +1028,8 @@ class MioraClient(LazyClients):
         prompt: list[dict],
         selected: tuple[str, str],
         retry_refusal: list[bool] | None = None,
+        *,
+        buffer_for_retry: bool = False,
     ) -> AsyncIterator[Event]:
         raw_model, tier = selected
         paid = next(
@@ -1010,6 +1053,7 @@ class MioraClient(LazyClients):
             declared_tool_names(payload),
         )
         text: list[str] = []
+        buffered_events: list[Event] = []
         text_length = 0
         has_reply = False
         progressed = False
@@ -1101,6 +1145,8 @@ class MioraClient(LazyClients):
                                 text.append(event.content or "")
                             elif event.kind == EventKind.FINISH:
                                 finish = event
+                            elif tools and buffer_for_retry:
+                                buffered_events.append(event)
                             else:
                                 if (event.kind == EventKind.CONTENT
                                         and (event.content or "").strip()):
@@ -1134,6 +1180,8 @@ class MioraClient(LazyClients):
             if handoff.attempts:
                 handoff.validate_recovery(events)
                 logger.info("Miora ACP native denial followed by a validated caller proposal")
+            for event in buffered_events:
+                yield event
             for event in events:
                 if event.kind == EventKind.TOOL_CALLS:
                     finish = Event(kind=EventKind.FINISH, finish_reason="tool_calls")

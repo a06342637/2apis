@@ -1,5 +1,10 @@
 # Neon2API 设计文档
 
+## Neon2API v0.1.55 Miora 历史工具名隔离与云端工具拦截无感自愈
+
+- **历史对话工具名统一隔离**：`miora.tools.prepare_prompt` 在序列化 `Conversation JSON` 时，将历史 `assistant` 消息的 `tool_calls[].function.name` 及 `tool` 消息的 `name` 中命中已声明客户端函数表的名称统一改写成 `caller__*` 别名（不改动原始 `payload`，保留全部 `tool_call_id` 与参数），避免几十万 token 长历史里的原始工具名反复诱导模型误触 Miora 内置云端 `Terminal`。
+- **缓冲思考帧与无感纠偏重试**：在「网关配置 → Miora 账号」新增热配置 `MIORA_TOOL_BLOCK_RETRIES`（默认 `2`，范围 `0–3`；裸构造 `MioraClient` 保持默认 `0`）。带启用客户端 `tools` 的请求在尚有重试配额时本地缓冲思考/用量帧，不做 `pending` 提前掐断，完整保留现有同轮自愈与客户端工具调用；仅在确实触发 `MioraCloudToolBlocked` 或 `MioraToolResponseError`（无效工具 JSON）且未向客户端吐出任何可见帧时，自动新开会话附带纠偏提示重试，仍严格维持 fail-closed 云端输出拦截，不切其他渠道也不消耗其他分组额度。
+
 ## Neon2API v0.1.54 信任 Miora 新沙箱域名 `*.agentos-app.space` 与 `/v1/models` 后台刷新
 
 - **Miora 新官方沙箱集群兼容**：实测 Miora 已将部分新账号运行时分配至 `*.agentos-app.space`（如 `ap-johorbahru.agentos-app.space`）。`validate_acp_link` 将受信任沙箱后缀扩展为 `.sandbox.cloudstudio.club` 与 `.agentos-app.space`（均要求非裸根域名），其余 HTTPS / 443 / `/acp` / 无查询片段 / 非空短票 / `ensure_public_host` 公网 SSRF 防护保持完全不变，消除「Miora 返回了不受信任的 ACP 通路」误拦截。

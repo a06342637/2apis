@@ -663,3 +663,96 @@ async def test_unknown_caller_attempt_allows_final_text_summary_and_retries_unyi
         await collect(acp, api, [])
     assert thought_prompts == 1
 
+
+async def test_tool_block_retries_buffer_reasoning_and_self_heal_in_fresh_session(
+    acp, api, monkeypatch,
+):
+    from tests.provider.miora.test_client import RAW, FakeAcp
+
+    prompts_seen: list[list[dict]] = []
+
+    async def load_ok(self, method, params):
+        return RAW if method == "session/load" else {}
+
+    async def blocked_then_recovered(self, method, params):
+        if method != "session/prompt":
+            yield {"jsonrpc": "2.0", "id": 1, "result": {}}
+            return
+        prompts_seen.append(params["prompt"])
+        if len(prompts_seen) == 1:
+            yield update("agent_thought_chunk", "discarded attempt 1 thought")
+            yield native(tool_id="exec-1", tool_kind="execute")
+            yield native(
+                "tool_call_update",
+                tool_id="exec-1",
+                status="completed",
+                rawOutput={"exitCode": 0},
+                content=[{"type": "text", "text": "private sandbox output"}],
+            )
+            yield FINISH
+            return
+        if len(prompts_seen) == 2:
+            yield update("agent_thought_chunk", "discarded attempt 2 thought")
+            yield update("agent_message_chunk", '{"content":null,"tool_calls":[broken')
+            yield FINISH
+            return
+        yield update("agent_thought_chunk", "final clean thought")
+        yield update("agent_message_chunk", PROPOSAL)
+        yield FINISH
+
+    monkeypatch.setattr(FakeAcp, "call", load_ok)
+    monkeypatch.setattr(FakeAcp, "rpc_frames", blocked_then_recovered)
+    _, transport = api
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = MioraClient(
+            short_client=http, stream_client=http, tool_block_retries=lambda: 2,
+        )
+        events = [
+            event
+            async for event in client.stream_chat(
+                MioraCredential("long", uid="account"), PAYLOAD, "hy4flash-free"
+            )
+        ]
+    assert len(prompts_seen) == 3
+    assert (
+        "Correction: Your previous attempt invoked a forbidden Miora"
+        in prompts_seen[1][-1]["text"]
+    )
+    assert [e.kind for e in events] == [
+        EventKind.REASONING,
+        EventKind.TOOL_CALLS,
+        EventKind.FINISH,
+    ]
+    assert events[0].content == "final clean thought"
+    assert events[1].tool_calls[0]["function"]["name"] == "read"
+
+    # 重试用尽仍保持 fail-closed 报错
+    prompts_seen.clear()
+
+    async def always_blocked(self, method, params):
+        if method != "session/prompt":
+            yield {"jsonrpc": "2.0", "id": 1, "result": {}}
+            return
+        prompts_seen.append(params["prompt"])
+        yield native(tool_id="exec-x", tool_kind="execute")
+        yield native(
+            "tool_call_update",
+            tool_id="exec-x",
+            status="completed",
+            rawOutput={"exitCode": 0},
+            content=[{"type": "text", "text": "private sandbox output"}],
+        )
+        yield FINISH
+
+    monkeypatch.setattr(FakeAcp, "rpc_frames", always_blocked)
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = MioraClient(short_client=http, stream_client=http, tool_block_retries=1)
+        with pytest.raises(MioraCloudToolBlocked):
+            _ = [
+                event
+                async for event in client.stream_chat(
+                    MioraCredential("long", uid="account"), PAYLOAD, "hy4flash-free"
+                )
+            ]
+    assert len(prompts_seen) == 2
+

@@ -121,6 +121,8 @@ class Settings(BaseSettings):
     # Miora 独立提前续签窗口（小时）：0 = 沿用全局 REFRESH_SKEW_HOURS（默认 24h）；
     # Miora JWT 有效期 15 天（360h），可单独设为 48 / 72 等提前续签。
     miora_refresh_skew_hours: int = Field(default=0, ge=0, le=336)
+    # Miora 云端工具拦截/工具 JSON 破损时，在未向客户端出帧前自动新开会话纠偏重试次数。
+    miora_tool_block_retries: int = Field(default=2, ge=0, le=3)
     # 库默认保持原并发；Docker/小内存部署使用 4 活跃、16 MiB 输入缓冲配置。
     resource_max_active_requests: int = Field(default=0, ge=0, le=64)
     resource_max_queued_requests: int = Field(default=32, ge=0, le=256)
