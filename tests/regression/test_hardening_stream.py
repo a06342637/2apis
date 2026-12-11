@@ -247,7 +247,7 @@ async def test_stream_done_disconnect_without_credential(monkeypatch):
     executor = Executor(ExecutorDeps(
         providers={"trae": Provider()}, credentials=Creds(),
         scheduler=_Scheduler(), stats=_Collector(recorded)))
-    async def _no_pick(target, tried, affinity_id=None):
+    async def _no_pick(target, tried, affinity_id=None, **_kwargs):
         return None, None
 
     monkeypatch.setattr(executor, "_pick", _no_pick)
