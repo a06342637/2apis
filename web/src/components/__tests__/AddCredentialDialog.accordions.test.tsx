@@ -1,7 +1,7 @@
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { AddCredentialDialog } from "../AddCredentialDialog";
+import { AddCredentialDialog, MIORA_EXTRACT_COMMAND } from "../AddCredentialDialog";
 import * as clipboard from "../../lib/clipboard";
 
 function setup() {
@@ -45,7 +45,7 @@ describe("凭证渠道说明统一折叠", () => {
     setup();
     await userEvent.click(screen.getByTestId("miora-login-summary"));
     await userEvent.click(screen.getByTestId("miora-copy-command"));
-    expect(copy).toHaveBeenCalledWith('copy(JSON.stringify({authToken:localStorage.getItem("authToken"),refreshToken:localStorage.getItem("refreshToken")},null,2))');
+    expect(copy).toHaveBeenCalledWith(MIORA_EXTRACT_COMMAND);
     expect(screen.getByTestId("miora-copy-command")).toHaveTextContent("已复制");
     await userEvent.click(screen.getByTestId("add-miora-account"));
     await userEvent.click(screen.getByTestId("miora-json-help").querySelector("summary")!);

@@ -147,11 +147,13 @@ export function BatchImportDialog({
           <span className="ml-auto text-xs text-muted-foreground">最多 100 条</span>
         </div>
         <p className="text-xs text-muted-foreground">
-          粘贴多份 JSON（可换行）、一行一个 Cookie 或完整 token，也支持 JSON 数组/JSONL。
-          Miora 也支持每行粘贴 <code>{"邮箱{authToken=...; refreshToken=...}"}</code>，
-          或让邮箱紧贴 JSON 对象。邮箱会作为账号备注（昵称），也可单独放在上一行。
-          新 Miora 账号未填昵称时按北京时间自动编号，
-          已有账号或重复凭证会跳过。新增账号按导入顺序自动查询额度，关闭窗口不影响查询。
+          支持多份 JSON（可换行）、JSON 数组 / JSONL、一行一个 Cookie 或完整 token。
+          Miora 新旧格式均兼容：推荐新版完整 JSON（<code>credential</code> 内含{" "}
+          <code>access_token</code> 与 <code>refresh_token</code>，支持自动续签），也兼容仅含{" "}
+          <code>access_token</code> 的旧票及每行{" "}
+          <code>{"邮箱{authToken=...; refreshToken=...}"}</code>。
+          默认跳过已有账号；勾选下方「更新已有账号凭证」可按 <code>uid</code> 原地补齐{" "}
+          <code>refresh_token</code> 或换新票。新增账号按导入顺序自动探测额度，关闭窗口不影响探测。
         </p>
         <label className="flex items-center gap-2 text-xs text-muted-foreground">
           原始 token 默认渠道
@@ -223,7 +225,7 @@ export function BatchImportDialog({
           disabled={blocked || readingFile}
           autoComplete="off"
           spellCheck={false}
-          placeholder={'mail@example.com{authToken=TOKEN; refreshToken=REFRESH}\nanother@example.com{"authToken":"ANOTHER_TOKEN","refreshToken":"ANOTHER_REFRESH"}'}
+          placeholder={'{"provider":"miora","nickname":"mail@example.com","tags":["2026-12-11"],"credential":{"access_token":"ACCESS_TOKEN","refresh_token":"REFRESH_TOKEN","uid":"UID"}}\nanother@example.com{authToken=ACCESS_TOKEN; refreshToken=REFRESH_TOKEN}'}
           className="w-full resize-y rounded-md border border-border bg-background p-2 font-mono text-xs"
         />
         {result && (

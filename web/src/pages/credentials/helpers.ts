@@ -1,5 +1,5 @@
 import { probeFailureLabel } from "../../api/display";
-import { CHECKIN_PROVIDERS } from "../../api/providers";
+import { CHECKIN_PROVIDERS, REFRESH_PROVIDERS } from "../../api/providers";
 import type { BatchAction, BatchResult, Credential, GrowthRunResult } from "../../api/types";
 
 /**
@@ -15,6 +15,11 @@ export function supportsCheckin(provider: string): boolean {
   // 能力清单与后端同源（Zen / Kilo 无签到接口、国际站上游无活动），
   // 集中定义在 `api/providers.ts`，组头汇总与行内按钮共用一份判定。
   return CHECKIN_PROVIDERS.has(provider);
+}
+
+/** 渠道是否支持使用已保存的刷新令牌一键续签。 */
+export function supportsRefresh(provider: string): boolean {
+  return REFRESH_PROVIDERS.has(provider);
 }
 
 /**

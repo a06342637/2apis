@@ -1,5 +1,12 @@
 # Neon2API 设计文档
 
+## Neon2API v0.1.53 Miora 自动续签热配置、全渠道一键手动续签与 `/v1/models` 快速目录
+
+- **Miora 自动续签独立热配置**：在 `任务与配置 → 网关配置 → Miora 账号` 新增两项热更新配置：`MIORA_AUTO_REFRESH_ENABLED`（默认开启，关闭时仅跳过 Miora 后台预刷新，不影响手动续签与其他渠道）与 `MIORA_REFRESH_SKEW_HOURS`（默认 `0` 沿用全局 `REFRESH_SKEW_HOURS`，可单独设 `1..336` 小时提前轮转 15 天票据），实时传入 `RefreshTask` 生效。
+- **全渠道三点菜单一键「手动续签」**：在凭证行三点菜单中为全部支持 `refresh` 的渠道（Miora、CodeBuddy、CodeBuddy 国际、TRAE、Qoder、CodeArts、OfficeAce、小浣熊）新增直达「手动续签」入口，直接触发 `POST /api/credentials/{id}/refresh` 并刷新状态；无 `refresh_token` 的旧版 Miora 凭证保持置灰并提示先补齐续签票。保留下方「重新提取 Key」用于替换凭证或重新授权。
+- **修复 Miora 绑定分组 `GET /v1/models` 25 秒超时**：`_scoped_http_entries` 调用 `account_model_tables(..., fast_listing=True)`，按 `(subscription_signature, allowed_models)` 分桶交错排布并提前收口，覆盖每个订阅档位与账号白名单分桶后即返回（温缓存毫秒级返回、冷目录数秒返回），不再让 50 账号大组占满 `miora_catalog_slots` 拖到 25 秒触发客户端 `context deadline exceeded`。
+- **Miora 提取教程与工具防误触优化**：更新「添加凭证」与「批量导入」中的 Miora 新版 JSON 提取脚本（带 `return` 显式校验，兼容网页屏蔽 `console.log` 与无痕登录提示）；`tools.py` 在 `Client handoff` 末尾显式加强禁止调用云端内置 `Terminal` / `Bash` / `Read` / `Find` / `Grep` / `Write` 约束。
+
 ## Neon2API v0.1.52 Miora 新旧凭证双兼容、批量续签补全与多渠道工具分流
 
 - **Miora 新旧凭证兼容与防呆**：`MioraCredential` 与前端导入解析同时支持仅含 `access_token` 的旧格式（15 天有效期内正常调用、`needs_refresh` 恒为 `False`）及在 `credential` 内附带 `refresh_token` / `refreshToken` 的新格式（支持 `RefreshTask` 自动与手动轮转续签）；同时过滤 `"null"` / `"undefined"` / `"none"` 占位串，避免采集脚本序列化缺失值触发无效 401 续签并误禁用健康账号。同 `uid` 就地合并时保留既有 `project_id`。

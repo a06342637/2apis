@@ -100,6 +100,18 @@ export const CHECKIN_PROVIDERS: ReadonlySet<string> = new Set([
   "lingxi",
 ]);
 
+/** 支持使用已保存令牌直接续签的渠道（与后端实现 `async def refresh` 同源）。 */
+export const REFRESH_PROVIDERS: ReadonlySet<string> = new Set([
+  "codebuddy",
+  "codebuddy_intl",
+  "trae",
+  "qoder",
+  "codearts",
+  "officeace",
+  "raccoon",
+  "miora",
+]);
+
 /** 渠道排序权重；未知渠道排在已知渠道之后。 */
 export function providerRank(provider: string): number {
   const index = PROVIDER_ORDER.indexOf(provider as Provider);

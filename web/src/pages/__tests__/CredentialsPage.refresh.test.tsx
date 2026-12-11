@@ -114,3 +114,37 @@ it("Miora 凭证列表与续签弹窗按 has_refresh_token 区分自动续签与
   expect(dialog.getByRole("button", { name: "使用已保存的令牌重新提取" })).toBeDisabled();
   expect(dialog.getByTestId("miora-no-refresh-hint")).toHaveTextContent("不含 refresh_token");
 });
+
+it("三点菜单为 Miora 及其他可续签渠道提供一键手动续签，无 refresh_token 的 Miora 置灰", async () => {
+  const fetch = mockCredentialsFetch({
+    "/api/credentials": () => jsonResponse({
+      is_admin: true,
+      is_operator: true,
+      credentials: [
+        makeCredential({ provider: "miora", id: "m-ok", nickname: "ok@mexta.top", has_refresh_token: true }),
+        makeCredential({ provider: "miora", id: "m-no", nickname: "no@mexta.top", has_refresh_token: false }),
+        makeCredential({ provider: "codearts", id: "ca-1", nickname: "ca-account" }),
+      ],
+    }),
+    "/api/credentials/m-ok/refresh": () => jsonResponse({ ok: true }),
+    "/api/credentials/ca-1/refresh": () => jsonResponse({ ok: true }),
+  });
+  renderPage(<CredentialsPage />, { username: "root", is_admin: true });
+  await settle();
+  await expandCredentialGroups();
+
+  await userEvent.click(await screen.findByTestId("actions-m-no"));
+  expect(screen.getByRole("menuitem", { name: "手动续签" })).toHaveAttribute("aria-disabled", "true");
+  await userEvent.keyboard("{Escape}");
+
+  await userEvent.click(await screen.findByTestId("actions-m-ok"));
+  await userEvent.click(screen.getByRole("menuitem", { name: "手动续签" }));
+  await waitFor(() => expect(screen.getByText("续签成功：已更新令牌并入队重新探测额度。")).toBeVisible());
+  expect(fetch.mock.calls.some(([path, init]) => path === "/api/credentials/m-ok/refresh" && init?.method === "POST")).toBe(true);
+
+  await userEvent.click(await screen.findByTestId("actions-ca-1"));
+  await userEvent.click(screen.getByRole("menuitem", { name: "手动续签" }));
+  await waitFor(() => expect(
+    fetch.mock.calls.some(([path, init]) => path === "/api/credentials/ca-1/refresh" && init?.method === "POST"),
+  ).toBe(true));
+});

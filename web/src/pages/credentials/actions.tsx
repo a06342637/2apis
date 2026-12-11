@@ -67,6 +67,7 @@ export interface Actions {
   tags: (credential: Credential) => void;
   groups?: (credential: Credential) => void;
   nickname: (credential: Credential) => void;
+  manualRefresh: (credential: Credential) => void;
   refreshCredential: (credential: Credential) => void;
   weight: (credential: Credential) => void;
   webCookie: (credential: Credential) => void;
@@ -259,6 +260,11 @@ export function buildActions(deps: ActionsDeps): Actions {
     // 单条导出：文件内容与「批量导入」的条目同形，可原样再导入。
     // 只开对话框；保存与探测由对话框/后端负责
     webCookie: (credential) => setWebCookieFor(credential.id),
+    manualRefresh: (credential) =>
+      void run(
+        () => api.refreshCredential(credential.id),
+        "续签成功：已更新令牌并入队重新探测额度。",
+      ),
     refreshCredential: (credential) => setRefreshFor(credential.id),
     loginSecret: (credential) => setLoginSecretFor(credential.id),
     export: deps.exportCredential,

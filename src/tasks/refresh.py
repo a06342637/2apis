@@ -35,15 +35,34 @@ class RefreshTask:
     def __init__(self, credentials: CredentialRepository, providers: dict,
                  *, skew_seconds: int, now: Callable[[], int] | None = None,
                  pacer: Pacer | None = None,
-                 maintenance: MaintenanceQueue | None = None) -> None:
+                 maintenance: MaintenanceQueue | None = None,
+                 miora_auto_refresh_enabled: Callable[[], bool] | bool = True,
+                 miora_skew_seconds: Callable[[], int] | int = 0) -> None:
         self._credentials = credentials
         self._providers = providers
         self._maintenance = maintenance
         self.skew_seconds = skew_seconds
+        self._miora_auto_refresh_enabled = (
+            miora_auto_refresh_enabled
+            if callable(miora_auto_refresh_enabled)
+            else (lambda: bool(miora_auto_refresh_enabled))
+        )
+        self._miora_skew_seconds = (
+            miora_skew_seconds
+            if callable(miora_skew_seconds)
+            else (lambda: int(miora_skew_seconds))
+        )
         self._now = now or (lambda: int(time.time()))
         self._pacer = pacer
         self._rotations: set[asyncio.Task] = set()
         self._stopping = False
+
+    def _skew_for(self, provider_id: str) -> int:
+        if provider_id == "miora":
+            custom = int(self._miora_skew_seconds())
+            if custom > 0:
+                return custom
+        return self.skew_seconds
 
     def resume(self) -> None:
         """仅 runner 明确重新启动时恢复维护，停机闸门不改数据库启停状态。"""
@@ -61,6 +80,9 @@ class RefreshTask:
             if candidate.disabled:
                 report.skipped += 1
                 continue
+            if candidate.provider == "miora" and not self._miora_auto_refresh_enabled():
+                report.skipped += 1
+                continue
             provider = self._providers.get(candidate.provider)
             # 解不开（APP_SECRET 换过 / 密文损坏）→ 跳过这条凭证：一条坏凭证
             # 不该让整轮预刷新失败（早先直接冒泡 → 整轮任务挂掉）。
@@ -74,7 +96,8 @@ class RefreshTask:
             if provider is None or data is None:
                 report.skipped += 1
                 continue
-            if not _needs_refresh(provider, data, self.skew_seconds, current):
+            skew = self._skew_for(candidate.provider)
+            if not _needs_refresh(provider, data, skew, current):
                 report.skipped += 1
                 continue
             async with background_slot(
@@ -109,7 +132,7 @@ class RefreshTask:
                         report.skipped += 1
                         continue
                     # 等锁期间可能已被另一轮续期或手工登录更新，不能再消费一张新刷新票。
-                    if not _needs_refresh(provider, data, self.skew_seconds, current):
+                    if not _needs_refresh(provider, data, skew, current):
                         report.skipped += 1
                         continue
                     if self._stopping:

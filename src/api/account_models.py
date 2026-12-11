@@ -81,11 +81,28 @@ def _remember(services: Services, account_id: str, entry: tuple[float, dict[str,
         _forget(services, next(iter(services.credential_model_cache)))
 
 
+def _interleave_buckets(
+    buckets: dict[tuple[str, str], list[Candidate]],
+) -> list[Candidate]:
+    """按不同订阅档位/白名单轮询交错排布，让首波并发覆盖每个档位。"""
+    ordered: list[Candidate] = []
+    queues = [list(items) for items in buckets.values()]
+    while queues:
+        next_queues: list[list[Candidate]] = []
+        for queue in queues:
+            ordered.append(queue.pop(0))
+            if queue:
+                next_queues.append(queue)
+        queues = next_queues
+    return ordered
+
+
 async def account_model_tables(
     services: Services, credential_ids: tuple[str, ...], provider_binding: str = "", *,
     include_unavailable: bool = False, force: bool = False,
     ready_for_chat: Callable[[dict[str, dict[str, Model]]], bool] | None = None,
     exact_chat_model: str | None = None,
+    fast_listing: bool = False,
 ) -> dict[str, dict[str, Model]]:
     """仅加载已选启用账号；聊天可提前结束，显式目录读取仍收集所有就绪结果。"""
     if provider_binding != "miora" or include_unavailable or force:
@@ -212,24 +229,71 @@ async def account_model_tables(
             logger.debug("Miora 账号目录预检超过总预算: %s", candidate.credential_id)
             return None
 
-    if ready_for_chat is not None:
+    miora_candidates = [candidate for candidate in candidates if candidate.provider == "miora"]
+    other_candidates = [candidate for candidate in candidates if candidate.provider != "miora"]
+    ready_check = ready_for_chat
+    if (
+        fast_listing
+        and ready_check is None
+        and not include_unavailable
+        and not force
+        and miora_candidates
+    ):
+        # /v1/models 只需覆盖作用域内每个「订阅档位 × 账号白名单」分桶即可返回，
+        # 避免 50 账号大组被目录槽位排满 25 秒触发客户端 timeout。
+        allowed_by_id = {
+            row["id"]: row["allowed_models"] for row in services.credentials.list_all()
+        }
+        now_epoch = int(time.time())
+        buckets: dict[tuple[str, str], list[Candidate]] = {}
+        for candidate in miora_candidates:
+            sig = subscription_signature(
+                services.credentials.quota_detail(candidate.credential_id), now=now_epoch,
+            )
+            buckets.setdefault(
+                (sig, allowed_by_id.get(candidate.credential_id, "")), []
+            ).append(candidate)
+        miora_candidates = _interleave_buckets(buckets)
+        bucket_ids = [tuple(item.credential_id for item in items) for items in buckets.values()]
+
+        def ready_for_listing(tables: dict[str, dict[str, Model]]) -> bool:
+            return all(any(bool(tables.get(cid)) for cid in members) for members in bucket_ids)
+
+        ready_check = ready_for_listing
+
+    warm_miora: dict[str, dict[str, Model]] | None = None
+    if ready_check is not None:
         # 先用版本已校验的新鲜目录；有候选时不启动将立刻被取消的冷目录拉取。
-        warm = {candidate.credential_id: table for candidate in candidates
+        warm = {candidate.credential_id: table for candidate in miora_candidates
                 if (table := await load(candidate, cached_only=True)) is not None}
-        if warm and ready_for_chat(warm):
-            return warm
+        if warm and ready_check(warm):
+            warm_miora = warm
+    if warm_miora is not None and not other_candidates:
+        return warm_miora
 
     # 账号锁仍去重；不同 Miora 账号不再串行等待前一个运行时。
     # 其他渠道保持原有顺序，同一 HTTP 请求被取消时同时关闭所有子任务。
     async with asyncio.TaskGroup() as group:
-        miora_tasks = {candidate.credential_id: group.create_task(load_miora(candidate))
-                       for candidate in candidates if candidate.provider == "miora"}
-        other = {candidate.credential_id: await load(candidate) for candidate in candidates
-                 if candidate.provider != "miora"}
-        partial = (await _ready_miora_tables(miora_tasks, ready_for_chat)
-                   if ready_for_chat is not None else None)
-    values = {**other, **(partial if partial is not None else
-                         {account_id: task.result() for account_id, task in miora_tasks.items()})}
+        miora_tasks = (
+            {}
+            if warm_miora is not None
+            else {candidate.credential_id: group.create_task(load_miora(candidate))
+                  for candidate in miora_candidates}
+        )
+        other = {candidate.credential_id: await load(candidate) for candidate in other_candidates}
+        partial = (
+            await _ready_miora_tables(miora_tasks, ready_check)
+            if ready_check is not None and miora_tasks
+            else None
+        )
+    miora_values = (
+        warm_miora
+        if warm_miora is not None
+        else partial
+        if partial is not None
+        else {account_id: task.result() for account_id, task in miora_tasks.items()}
+    )
+    values = {**other, **miora_values}
     return {row.credential_id: table for row in candidates
             if (table := values.get(row.credential_id)) is not None}
 

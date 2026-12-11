@@ -536,3 +536,72 @@ async def test_catalog_settle_can_collect_all_fast_peers(scoped):
         services, (fast, slow), "miora", ready_for_chat=allow_peer,
     ), timeout=3)
     assert result == {fast: TABLE, slow: TABLE}
+
+
+async def test_fast_listing_returns_once_each_subscription_and_policy_bucket_is_ready(
+    scoped, monkeypatch,
+):
+    services, _executor, provider, ids = scoped
+    fast, slow = ids["fast"], ids["slow"]
+    vip = services.credentials.add(provider="miora", credential_data={"uid": "vip"})
+    services.credentials.save_quota(
+        vip,
+        Quota(
+            remaining=100,
+            total=100,
+            probed_at=1_000,
+            detail={"miora_subscription": {"tier": "pro", "status": "active", "vip": True}},
+        ),
+    )
+    other = services.credentials.add(provider="codearts", credential_data={"uid": "ca"})
+    other_calls = []
+
+    class _OtherProvider:
+        async def list_models(self, _data):
+            other_calls.append("ca")
+            return [Model("other-model")]
+
+    services.registry["codearts"] = _OtherProvider()
+    calls = []
+    cancelled = asyncio.Event()
+
+    async def list_models(data):
+        calls.append(data["uid"])
+        if data["uid"] == "slow":
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+        if data["uid"] == "vip":
+            return [Model("vip-model")]
+        return list(TABLE.values())
+
+    provider.list_models = list_models
+    monkeypatch.setattr(account_models, "MIORA_CATALOG_SETTLE_SECONDS", 0)
+    # 1. 冷目录：fast(free) 与 vip(pro) 覆盖两个分桶即提前返回并取消慢账号 slow，
+    #    不会拖满 25s；同批还覆盖跨分桶交错排布（free 有 2 个号、pro 有 1 个号）。
+    cold = await asyncio.wait_for(
+        account_models.account_model_tables(
+            services, (fast, slow, vip), "miora", fast_listing=True,
+        ),
+        timeout=3,
+    )
+    await asyncio.wait_for(cancelled.wait(), timeout=3)
+    assert set(cold) == {fast, vip}
+    assert "vip-model" in cold[vip]
+
+    # 2. 温目录（纯 Miora）：两个分桶都有缓存时零上游请求直接返回。
+    calls.clear()
+    warm = await account_models.account_model_tables(
+        services, (fast, slow, vip), "miora", fast_listing=True,
+    )
+    assert set(warm) == {fast, vip}
+    assert calls == []
+
+    # 3. 温目录（混合 Miora + CodeArts）：Miora 跳过冷拉，CodeArts 照常拉取。
+    mixed = await account_models.account_model_tables(
+        services, (fast, slow, vip, other), "", fast_listing=True,
+    )
+    assert set(mixed) == {fast, vip, other}
+    assert calls == []
+    assert other_calls == ["ca"]
