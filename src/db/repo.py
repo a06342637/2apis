@@ -128,6 +128,20 @@ def _ladder_text(ladder: list[tuple[int, float]] | None) -> str | None:
     return json.dumps([[end, remaining] for end, remaining in ladder])
 
 
+_EMPTY_REFRESH_TOKENS = frozenset({"null", "undefined", "none"})
+
+
+def _refresh_token_flag(credential_data: dict[str, Any]) -> int:
+    """是否携带有效 refresh_token：1=可自动/手动续签，0=无；不回显明文。"""
+    for key in ("refresh_token", "refreshToken"):
+        value = credential_data.get(key)
+        if isinstance(value, str):
+            cleaned = value.strip().strip("\"'").strip()
+            if cleaned and cleaned.lower() not in _EMPTY_REFRESH_TOKENS:
+                return 1
+    return 0
+
+
 def _login_secret_flag(credential_data: dict[str, Any]) -> int | None:
     """账号密码齐不齐：两个都非空 → 1，否则 None（= 未配置）。
 
@@ -280,6 +294,18 @@ def _decode_credential_blob(data_enc: bytes, cipher: CredentialCipher) -> Any:
     return json.loads(text)
 
 
+def _decode_blob_dict(
+    data_enc: bytes | None, cipher: CredentialCipher,
+) -> dict[str, Any] | None:
+    if not data_enc:
+        return None
+    try:
+        data = _decode_credential_blob(data_enc, cipher)
+    except (CredentialDecryptError, ValueError, UnicodeDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def _token_times_from_blob(
     data_enc: bytes | None, cipher: CredentialCipher,
 ) -> tuple[int, int]:
@@ -289,13 +315,15 @@ def _token_times_from_blob(
     改在列表读到时按需派生。写回后（导入 / 预刷新 / 账号切换）直接走列值，
     不再解密，避免每次列表都付一次密码学开销。
     """
-    if not data_enc:
-        return 0, 0
-    try:
-        data = _decode_credential_blob(data_enc, cipher)
-    except (CredentialDecryptError, ValueError, UnicodeDecodeError):
-        return 0, 0
-    return credential_token_times(data) if isinstance(data, dict) else (0, 0)
+    data = _decode_blob_dict(data_enc, cipher)
+    return credential_token_times(data) if data is not None else (0, 0)
+
+
+def _refresh_token_from_blob(
+    data_enc: bytes | None, cipher: CredentialCipher,
+) -> bool:
+    data = _decode_blob_dict(data_enc, cipher)
+    return data is not None and _refresh_token_flag(data) == 1
 
 
 def quota_ledger(provider: str) -> str:
@@ -343,11 +371,11 @@ class CredentialRepository:
         with self._db.transaction() as conn:
             conn.execute(
                 "INSERT INTO credentials (id, provider, nickname, data_enc, created_at, added_by, "
-                "token_expires_at, token_issued_at, tags, login_secret) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                "token_expires_at, token_issued_at, tags, login_secret, has_refresh_token) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                 (credential_id, provider, nickname, self._cipher.encrypt(payload),
                  created, added_by, expires_at, issued_at, tags_text(tags or []),
-                 _login_secret_flag(credential_data)),
+                 _login_secret_flag(credential_data), _refresh_token_flag(credential_data)),
             )
         return credential_id
 
@@ -759,10 +787,11 @@ class CredentialRepository:
         with self._db.transaction() as conn:
             conn.execute(
                 "UPDATE credentials SET data_enc = ?, quota_zero_token = NULL, "
-                "token_expires_at = ?, "
-                "token_issued_at = ?, login_secret = ? WHERE id = ?",
+                "token_expires_at = ?, token_issued_at = ?, "
+                "login_secret = ?, has_refresh_token = ? WHERE id = ?",
                 (self._cipher.encrypt(payload), expires_at, issued_at,
-                 _login_secret_flag(credential_data), credential_id))
+                 _login_secret_flag(credential_data), _refresh_token_flag(credential_data),
+                 credential_id))
 
     def set_web_cookie_state(self, credential_id: str, state: str | None) -> None:
         """写入/清除网页 Cookie 状态（管理台提示用，不参与调度）。
@@ -901,14 +930,14 @@ class CredentialRepository:
             conn.execute(
                 "UPDATE credentials SET data_enc = ?, quota_zero_token = NULL, "
                 "token_expires_at = ?, "
-                "token_issued_at = ?, login_secret = ?, "
+                "token_issued_at = ?, login_secret = ?, has_refresh_token = ?, "
                 "enabled = CASE WHEN miora_exhausted_at IS NULL THEN enabled ELSE 1 END, "
                 f"nickname = CASE WHEN ? = '' THEN nickname ELSE ? END, "
                 f"disabled = 0, disabled_reason = NULL, miora_exhausted_at = NULL, {cooling_sql}"
                 "err_count = 0 WHERE id = ?",
                 (self._cipher.encrypt(payload), expires_at, issued_at,
-                 _login_secret_flag(credential_data), nickname, nickname,
-                 credential_id))
+                 _login_secret_flag(credential_data), _refresh_token_flag(credential_data),
+                 nickname, nickname, credential_id))
             _clear_model_cooldowns(conn, credential_id)
         return True
 
@@ -1293,7 +1322,8 @@ class CredentialRepository:
             "quota_probed_at, quota_zero_token, growth_last_run_at, growth_last_result, "
             "created_at, added_by, "
             "quota_expiry_ladder, quota_packages, quota_detail, data_enc, "
-            "web_cookie_state, routing_weight, login_secret, miora_exhausted_at, "
+            "web_cookie_state, routing_weight, login_secret, has_refresh_token, "
+            "miora_exhausted_at, "
             "checkin_paused, token_expires_at, token_issued_at, "
             # 编辑版本号 + 账号级模型白名单：管理台编辑对话框据此带
             # `expected_updated_at`（冲突检测）并回显 glob 列表。
@@ -1324,6 +1354,10 @@ class CredentialRepository:
                 issued_at, expires_at = row["token_issued_at"] or 0, row["token_expires_at"]
             rec["token_expires_at"] = expires_at
             rec["token_issued_at"] = issued_at
+            if row["has_refresh_token"] is None:
+                rec["has_refresh_token"] = _refresh_token_from_blob(data_enc, self._cipher)
+            else:
+                rec["has_refresh_token"] = bool(row["has_refresh_token"])
             ladder = _ladder_value(row["quota_expiry_ladder"])
             rec["quota_expiry_ladder"] = ladder
             rec["quota_packages"] = _packages_value(row["quota_packages"])

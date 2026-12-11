@@ -160,14 +160,33 @@ export function TokenExpiry({
   credential: Credential;
   view: TokenExpiryView;
 }) {
-  if (view.remaining === null) return <span className="text-muted-foreground">—</span>;
+  const mioraRefreshHint =
+    credential.provider === "miora" && credential.has_refresh_token !== undefined ? (
+      <div
+        className={`text-[11px] ${credential.has_refresh_token ? "text-ok" : "text-muted-foreground"}`}
+        data-testid={`token-refreshable-${credential.id}`}
+      >
+        {credential.has_refresh_token ? "自动续签" : "仅短期票"}
+      </div>
+    ) : null;
+  if (view.remaining === null) {
+    return (
+      <div className="text-muted-foreground">
+        <span>—</span>
+        {mioraRefreshHint}
+      </div>
+    );
+  }
   return (
     <div
       className={view.expiring ? "text-destructive" : "text-muted-foreground"}
       data-testid={`token-expiry-${credential.id}`}
     >
-      {view.remaining <= 0 ? "已过期" : view.label}
-      {view.expiring && view.remaining > 0 && "，即将到期"}
+      <div>
+        {view.remaining <= 0 ? "已过期" : view.label}
+        {view.expiring && view.remaining > 0 && "，即将到期"}
+      </div>
+      {mioraRefreshHint}
     </div>
   );
 }

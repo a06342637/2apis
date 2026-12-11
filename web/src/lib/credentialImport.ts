@@ -362,8 +362,15 @@ export interface ParsedBatchCredentials {
 const EMAIL_PREFIX = /^([A-Za-z0-9.!#$%&'*+/=?^_{}|~-]+@[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\.[A-Za-z]{2,})(?:[ \t\r]+|(?=\{)|$)/;
 const WRAPPED_COOKIE_START = /^\{\s*(?:cookie\s*:\s*)?[A-Za-z0-9_\-]+\s*=/i;
 
+const EMPTY_REFRESH_TOKENS = new Set(["null", "undefined", "none"]);
+
 function cleanAuthToken(value: string): string {
   return value.trim().replace(/^["']|["']$/g, "").trim().replace(/^Bearer\s+/i, "").trim();
+}
+
+function cleanRefreshToken(value: string): string {
+  const cleaned = value.trim().replace(/^["']|["']$/g, "").trim();
+  return EMPTY_REFRESH_TOKENS.has(cleaned.toLowerCase()) ? "" : cleaned;
 }
 
 function completeBatchJwt(token: string): boolean {
@@ -399,7 +406,10 @@ function mioraBatchCredential(raw: Record<string, unknown>): {
   }
   if (typeof raw.cookie === "string") cookies.push(raw.cookie);
   for (const key of ["refresh_token", "refreshToken"]) {
-    if (typeof raw[key] === "string" && raw[key].trim()) refresh.add(raw[key].trim());
+    if (typeof raw[key] === "string") {
+      const cleaned = cleanRefreshToken(raw[key]);
+      if (cleaned) refresh.add(cleaned);
+    }
   }
   for (const cookie of cookies) {
     for (const part of cookie.replace(/^cookie\s*:\s*/i, "").split(";")) {
@@ -409,7 +419,10 @@ function mioraBatchCredential(raw: Record<string, unknown>): {
       const value = part.slice(split + 1).trim().replace(/^["']|["']$/g, "").trim();
       if (!value) continue;
       if (key === "authtoken") auth.add(cleanAuthToken(value));
-      if (key === "refreshtoken") refresh.add(value);
+      if (key === "refreshtoken") {
+        const cleaned = cleanRefreshToken(value);
+        if (cleaned) refresh.add(cleaned);
+      }
     }
   }
   if (!auth.size) return { error: "Miora 凭证缺少 authToken，不能拼接其它记录补齐" };
@@ -420,9 +433,12 @@ function mioraBatchCredential(raw: Record<string, unknown>): {
   if (looksLikeBatchJwt(token) && !completeBatchJwt(token)) {
     return { error: "JWT 不完整或格式错误，请复制完整 token，不要拆行" };
   }
+  const rest = { ...raw };
+  delete rest.refresh_token;
+  delete rest.refreshToken;
   return {
     credential: {
-      ...raw,
+      ...rest,
       authToken: token,
       ...(refresh.size ? { refreshToken: [...refresh][0] } : {}),
     },

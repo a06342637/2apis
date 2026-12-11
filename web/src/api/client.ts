@@ -352,10 +352,13 @@ export const api = {
     return response.blob();
   },
   /** 批量导入：逐条校验，坏条目只进 failed、不连累其他条目。 */
-  batchImportCredentials: (items: BatchImportEntry[]) =>
+  batchImportCredentials: (
+    items: BatchImportEntry[],
+    options?: { updateExisting?: boolean },
+  ) =>
     request<BatchImportResult>("/api/credentials/batch-import", {
       method: "POST",
-      ...json({ items }),
+      ...json(options?.updateExisting ? { items, update_existing: true } : { items }),
     }),
   reviveCredential: (id: string, force = false) =>
     request<{ ok: boolean }>(`/api/credentials/${id}/revive`, {

@@ -135,9 +135,33 @@ async def test_empty_failed_receipt_requires_active_matched_denial(acp, api, cap
     with pytest.raises(MioraCloudToolBlocked):
         await collect(acp, api, [*prefix, receipt, update("agent_message_chunk", PROPOSAL), FINISH])
     assert "reason=native_output_present" in caplog.text
-    assert "raw_output=empty_object content=empty_list denial_ack=False" in caplog.text
+    assert "raw_output=empty_object content=empty_list denial_ack=False kind=other" in caplog.text
     methods = [method for method, _ in acp.calls]
     assert methods.count("session/prompt") == methods.count("session/cancel") == 1
+
+
+@pytest.mark.parametrize(
+    ("tool_kind", "expected_kind"),
+    [("execute", "execute"), ("read", "read"), ("untrusted_custom_tool", "other")],
+)
+async def test_native_output_present_logs_fixed_label_tool_kind(
+    acp, api, caplog, tool_kind, expected_kind,
+):
+    frames = [
+        native(tool_kind=tool_kind),
+        native(
+            "tool_call_update",
+            status="completed",
+            rawOutput={"exitCode": 0},
+            content=[{"type": "text", "text": "private sandbox output"}],
+        ),
+        FINISH,
+    ]
+    with pytest.raises(MioraCloudToolBlocked):
+        await collect(acp, api, frames)
+    assert f"denial_ack=False kind={expected_kind}" in caplog.text
+    assert "untrusted_custom_tool" not in caplog.text
+    assert "private sandbox output" not in caplog.text
 
 
 @pytest.mark.parametrize("receipt", [
@@ -267,13 +291,14 @@ async def test_block_logs_identify_cause_without_native_details(acp, api, caplog
 
 @pytest.mark.parametrize("prefix,kind,status,fields,diagnostic", [
     ([], "tool_call", "pending", {"rawOutput": "PRIVATE FIXTURE OUTPUT"},
-     "phase=start status=pending raw_output=present content=absent denial_ack=False"),
+     "phase=start status=pending raw_output=present content=absent denial_ack=False kind=other"),
     ([native(tool_id="PRIVATE FIXTURE ID")], "tool_call_update", "completed",
      {"rawOutput": "PRIVATE FIXTURE OUTPUT"},
-     "phase=update status=completed raw_output=present content=absent denial_ack=False"),
+     "phase=update status=completed raw_output=present content=absent denial_ack=False kind=other"),
     ([], "tool_call_update", "PRIVATE FIXTURE STATUS", {"rawOutput": {}, "content": [
         {"type": "text", "text": "PRIVATE FIXTURE CONTENT"}]},
-     "phase=update status=other raw_output=empty_object content=present denial_ack=False"),
+     "phase=update status=other raw_output=empty_object content=present "
+     "denial_ack=False kind=other"),
 ])
 async def test_native_output_diagnostic_contains_only_fixed_labels(
     acp, api, caplog, prefix, kind, status, fields, diagnostic,

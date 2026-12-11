@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseCredentialInput } from "../credentialImport";
+import { parseBatchCredentialInput, parseCredentialInput } from "../credentialImport";
 
 function mioraToken() {
   const encode = (value: object) => btoa(JSON.stringify(value))
@@ -56,5 +56,47 @@ describe("Miora 认证输入与后端别名契约", () => {
     expect(parseCredentialInput(JSON.stringify({ provider: "miora", credential }), "qoder")).toEqual({
       ok: true, provider: "miora", detected: "miora", credential,
     });
+  });
+
+  it("同时支持旧格式（无refresh_token）与新格式（含refresh_token），并过滤null/undefined占位串", () => {
+    const token = mioraToken();
+    const oldItem = {
+      provider: "miora",
+      nickname: "old@mexta.top",
+      tags: ["SG注册", "2026-12-07"],
+      credential: { access_token: token, uid: "755629636492374", expires_at: 1797971091 },
+    };
+    const newItem = {
+      provider: "miora",
+      nickname: "new@mexta.top",
+      tags: ["2026-12-11"],
+      credential: {
+        access_token: token,
+        refresh_token: "synthetic-refresh-new",
+        uid: "755629636492374",
+        expires_at: 1798274419,
+      },
+    };
+    const placeholderItem = {
+      provider: "miora",
+      nickname: "placeholder@mexta.top",
+      credential: { access_token: token, refresh_token: "null", uid: "755629636492374" },
+    };
+    const cookiePlaceholder = `cookie@mexta.top{authToken=${token}; refreshToken=undefined}`;
+    const parsed = parseBatchCredentialInput(
+      [JSON.stringify(oldItem), JSON.stringify(newItem), JSON.stringify(placeholderItem), cookiePlaceholder].join("\n"),
+      "miora",
+    );
+    expect(parsed.errors).toEqual([]);
+    expect(parsed.entries).toHaveLength(4);
+    expect(parsed.entries[0].credential).not.toHaveProperty("refreshToken");
+    expect(parsed.entries[0].credential).not.toHaveProperty("refresh_token");
+    expect(parsed.entries[1].credential).toMatchObject({
+      authToken: token,
+      refreshToken: "synthetic-refresh-new",
+    });
+    expect(parsed.entries[2].credential).not.toHaveProperty("refreshToken");
+    expect(parsed.entries[2].credential).not.toHaveProperty("refresh_token");
+    expect(parsed.entries[3].credential).not.toHaveProperty("refreshToken");
   });
 });

@@ -75,6 +75,8 @@ CREATE TABLE IF NOT EXISTS credentials (
     -- 只存「有没有」，账号密码本身在 data_enc 里（导出时被剔除），
     -- 故列表页能显示「已保存」而不必解密任何凭据。
     login_secret INTEGER,
+    -- 是否保存了有效 refresh_token：NULL=老库按需推导，0=无，1=有（展示用，不存明文）。
+    has_refresh_token INTEGER,
     routing_weight   INTEGER,                   -- 调度权重：NULL/0=默认；正数越大越先被选中（仅管理员显式偏好）
     quota_probed_at  INTEGER,
     quota_zero_token TEXT,                        -- 本次明确零余额的观测版本；老库/未知为 NULL
