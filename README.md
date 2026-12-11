@@ -74,7 +74,7 @@
 
 ### 方式一：Docker Compose（推荐）
 
-支持 Linux AMD64 / ARM64。对应版本发布后可从 GHCR 拉取（`docker pull ghcr.io/a06342637/2apis:v0.1.53`）。以下命令适用于已发布版本：
+支持 Linux AMD64 / ARM64。对应版本发布后可从 GHCR 拉取（`docker pull ghcr.io/a06342637/2apis:v0.1.54`）。以下命令适用于已发布版本：
 
 ```bash
 cat > .env <<'EOF'

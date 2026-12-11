@@ -605,3 +605,72 @@ async def test_fast_listing_returns_once_each_subscription_and_policy_bucket_is_
     assert set(mixed) == {fast, vip, other}
     assert calls == []
     assert other_calls == ["ca"]
+
+
+async def test_fast_listing_serves_stale_while_revalidating_in_background(scoped, monkeypatch):
+    services, _executor, provider, ids = scoped
+    fast, slow = ids["fast"], ids["slow"]
+    calls = []
+    release = asyncio.Event()
+    refresh_started = asyncio.Event()
+
+    async def list_models(data):
+        calls.append(data["uid"])
+        if len(calls) > 1:
+            refresh_started.set()
+            await release.wait()
+            return [Model("refreshed-model")]
+        return list(TABLE.values())
+
+    provider.list_models = list_models
+    monkeypatch.setattr(account_models, "MIORA_CATALOG_SETTLE_SECONDS", 0)
+    # 首次冷拉填充缓存（不带 model_refreshing/model_refresh_tasks 时也须安全降级）
+    first = await account_models.account_model_tables(
+        services, (fast,), "miora", fast_listing=True,
+    )
+    assert set(first) == {fast}
+    assert calls == ["fast"]
+
+    # 让缓存刚过 300s TTL（仍在 3600s 陈旧窗内）：无后台集合时仍可立即回旧目录不崩。
+    ts, table = services.credential_model_cache[fast]
+    services.credential_model_cache[fast] = (
+        ts - account_models.ACCOUNT_MODEL_TTL_SECONDS - 10,
+        table,
+    )
+    stale_no_bg = await account_models.account_model_tables(
+        services, (fast, slow), "miora", fast_listing=True,
+    )
+    assert set(stale_no_bg) == {fast}
+    assert calls == ["fast"]
+
+    # 装配后台刷新集合：连续两次 /v1/models 都立即回旧表且后台去重只起一次刷新。
+    services.model_refreshing = set()
+    services.model_refresh_tasks = set()
+    stale1 = await account_models.account_model_tables(
+        services, (fast, slow), "miora", fast_listing=True,
+    )
+    await asyncio.wait_for(refresh_started.wait(), timeout=3)
+    stale2 = await account_models.account_model_tables(
+        services, (fast, slow), "miora", fast_listing=True,
+    )
+    assert set(stale1) == set(stale2) == {fast}
+    assert len(services.model_refresh_tasks) == 1
+    assert calls == ["fast", "fast"]
+
+    release.set()
+    await asyncio.gather(*list(services.model_refresh_tasks))
+    assert not services.model_refreshing
+    assert not services.model_refresh_tasks
+    assert "refreshed-model" in services.credential_model_cache[fast][1]
+
+    # 超过 3600s 硬陈旧上限则同步刷新，不再返回过期目录。
+    ts2, table2 = services.credential_model_cache[fast]
+    services.credential_model_cache[fast] = (
+        ts2 - account_models.ACCOUNT_MODEL_STALE_SECONDS - 10,
+        table2,
+    )
+    fresh = await account_models.account_model_tables(
+        services, (fast,), "miora", fast_listing=True,
+    )
+    assert "refreshed-model" in fresh[fast]
+    assert len(calls) == 3
