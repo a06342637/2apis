@@ -546,6 +546,9 @@ def create_router(services: Services) -> APIRouter:
             raise InvalidRequest("items must be a non-empty array")
         if len(items) > BATCH_IMPORT_MAX_ITEMS:
             raise InvalidRequest(f"一次最多导入 {BATCH_IMPORT_MAX_ITEMS} 条")
+        update_existing = payload.get("update_existing", False)
+        if not isinstance(update_existing, bool):
+            raise InvalidRequest("update_existing must be a boolean")
         created: list[dict] = []
         skipped: list[dict] = []
         failed: list[dict] = []
@@ -582,8 +585,13 @@ def create_router(services: Services) -> APIRouter:
                                 "duplicate_type": "batch" if in_batch else "existing"})
                 continue
             try:
+                can_update_existing = (
+                    update_existing
+                    and provider_id in MANUAL_MERGE_PROVIDERS
+                    and bool(identities)
+                )
                 row = await register_import(provider_id, credential_data, tags,
-                    nickname, principal, skip_existing=True,
+                    nickname, principal, skip_existing=not can_update_existing,
                     new_nickname=new_miora_name if provider_id == "miora" else None)
             except DuplicateCredential:
                 skipped.append({"index": index, "reason": "duplicate",

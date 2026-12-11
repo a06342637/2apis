@@ -118,7 +118,8 @@ SCHEMA_NAME = "schema.sql"
 # 46：破坏性清理只认新版渠道解析器给出的零余额证据，旧展示值不回填。
 # 47：log_events 新增 provider / credential_id；老库历史行保留 NULL，读路径按需补齐展示。
 # 48：credentials 新增 checkin_paused；默认 0，升级后已有账号照常签到。
-SCHEMA_VERSION = 48
+# 49：credentials 新增 has_refresh_token；老库补 NULL 按需推导，新写落 0/1。
+SCHEMA_VERSION = 49
 
 # (表, 列定义)：历史库升级时逐条补列
 _MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -151,6 +152,8 @@ _MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
     ("credentials", "routing_weight INTEGER"),
     # 账号密码状态：NULL=未配置，1=已保存（仅小浣熊按需登录用，见 tasks/checkin）
     ("credentials", "login_secret INTEGER"),
+    # refresh_token 存在标记：NULL=老库未回填（列表按需推导），0=无，1=有（仅展示）
+    ("credentials", "has_refresh_token INTEGER"),
     # access token 签发/到期时间：上游显式 expires_at 缺失时回落
     # JWT 的 iat/exp；NULL=老库未回填（列表读到按需派生），0=确实未知
     ("credentials", "token_expires_at INTEGER"),

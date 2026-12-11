@@ -1,5 +1,11 @@
 # Neon2API 设计文档
 
+## Neon2API v0.1.52 Miora 新旧凭证双兼容、批量续签补全与多渠道工具分流
+
+- **Miora 新旧凭证兼容与防呆**：`MioraCredential` 与前端导入解析同时支持仅含 `access_token` 的旧格式（15 天有效期内正常调用、`needs_refresh` 恒为 `False`）及在 `credential` 内附带 `refresh_token` / `refreshToken` 的新格式（支持 `RefreshTask` 自动与手动轮转续签）；同时过滤 `"null"` / `"undefined"` / `"none"` 占位串，避免采集脚本序列化缺失值触发无效 401 续签并误禁用健康账号。同 `uid` 就地合并时保留既有 `project_id`。
+- **批量补全与列表可见性**：`POST /api/credentials/batch-import` 新增默认关闭的可选布尔参数 `update_existing`（`False` 保持既有重复跳过契约；`True` 时对具备稳定 `uid` 的手工合并渠道就地更新不同内容的新凭证并返回 `merged` 标记）。SQLite `SCHEMA_VERSION` 升至 49，`credentials` 幂等补列 `has_refresh_token INTEGER`（老库按需从密文推导、不下发明文），管理台据此在 Miora 行显示「自动续签／仅短期票」并在无续签票时提示先替换含 `refresh_token` 的凭证。
+- **方案 A 多渠道工具分流与 Miora 诊断**：经实测确认 Miora 上游 ACP 没有官方禁用云端内置工具模式（`default` / `plan` 下沙箱仍可能免审执行 `Terminal` / `Read` / `Find`）。未强制绑定 Miora 且携带启用客户端 `tools`（`tool_choice != "none"`）的多渠道请求，在存在健康的非 Miora 原生 `tools` 候选且无显式 `pinned` Miora 账号时，调度优先走原生 `tools` 渠道；显式 `@miora`、绑定 Miora 的 Key/分组及无工具请求保持原策略。Miora 的 `native_output_present` 告警补充固定白名单 `kind`（`read` / `edit` / `execute` / `search` / `other`），不记录任何命令、路径或输出内容。
+
 ## Neon2API v0.1.51 Miora 聊天目录与排队诊断
 
 - 单渠道绑定的 Miora 聊天请求在同一账号的 ACP 目录命中明确请求的原始文本模型、且目录未声明不可用时，跳过图片／视频目录；默认选模、别名映射到其他原始 ID、未精确命中、完整目录、强制刷新及混合渠道保持原路径。聊天专用目录不可充当完整列表；不跨账号或凭证／订阅版本复用，也不调整模型白名单、工具校验、云端工具拦截或重试。

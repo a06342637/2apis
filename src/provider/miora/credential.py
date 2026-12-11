@@ -46,6 +46,15 @@ def token_from_input(value: str) -> str:
     return _cookie_value(text, "authToken")
 
 
+_EMPTY_REFRESH_VALUES = frozenset({"null", "undefined", "none"})
+
+
+def _clean_refresh_token(value: str) -> str:
+    """剔除采集脚本序列化缺失票据时常见的占位串，避免触发无效 401 续签。"""
+    cleaned = value.strip().strip("\"'").strip()
+    return "" if cleaned.lower() in _EMPTY_REFRESH_VALUES else cleaned
+
+
 def _cookie_value(value: str, field: str) -> str:
     text = value.strip().strip("\"'").strip()
     if text.lower().startswith("cookie:"):
@@ -80,8 +89,10 @@ class MioraCredential:
             access_token=token,
             # 单条 Cookie 导入也要保留同一份 Cookie 的刷新票；不从未选中的
             # 其它输入拼账号，避免把另一个账号的 refreshToken 混进来。
-            refresh_token=(text_field(raw, "refresh_token", "refreshToken")
-                           or _cookie_value(source, "refreshToken")),
+            refresh_token=(
+                _clean_refresh_token(text_field(raw, "refresh_token", "refreshToken"))
+                or _clean_refresh_token(_cookie_value(source, "refreshToken"))
+            ),
             uid=jwt_subject(token) or text_field(raw, "uid", "user_id", "userId"),
             expires_at=expiry,
             project_id=text_field(raw, "project_id", "projectId", "workflowId"),

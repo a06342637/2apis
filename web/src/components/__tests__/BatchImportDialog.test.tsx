@@ -332,4 +332,26 @@ describe("BatchImportDialog", () => {
     fireEvent.keyDown(screen.getByTestId("batch-import-dialog"), { key: "Escape" });
     expect(onClose).toHaveBeenCalledOnce();
   });
+
+  it("勾选更新已有账号凭证时传递 updateExisting 并区分展示新增与更新数", async () => {
+    const spy = vi.spyOn(api, "batchImportCredentials").mockResolvedValue({
+      created: [
+        { index: 0, id: "cred_old", tos: { level: "gray", reason: "r", basis: "b" }, merged: true },
+        { index: 1, id: "cred_new", tos: { level: "gray", reason: "r", basis: "b" }, merged: false },
+      ],
+      skipped: [],
+      failed: [],
+    });
+    const { onImported } = renderDialog();
+    const items = [
+      { provider: "miora", nickname: "a@mexta.top", credential: { authToken: "tok-a", refreshToken: "rt-a" } },
+      { provider: "miora", nickname: "b@mexta.top", credential: { authToken: "tok-b", refreshToken: "rt-b" } },
+    ];
+    fireEvent.change(screen.getByTestId("batch-text"), { target: { value: JSON.stringify(items) } });
+    await userEvent.click(screen.getByTestId("batch-update-existing"));
+    await userEvent.click(screen.getByTestId("batch-submit"));
+    await waitFor(() => expect(screen.getByTestId("batch-result")).toHaveTextContent("新增 1 条，更新 1 条"));
+    expect(spy).toHaveBeenCalledWith(expect.any(Array), { updateExisting: true });
+    expect(onImported).toHaveBeenCalledWith("批量导入完成：新增 1 条，更新 1 条");
+  });
 });

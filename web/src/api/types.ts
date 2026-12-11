@@ -101,6 +101,8 @@ export interface Credential {
    * 只表示「有没有」，密码本身不回显也不下发。
    */
   login_secret?: 1 | null;
+  /** 是否保存了有效 refresh_token（用于识别是否支持自动/手动续签，不下发明文）。 */
+  has_refresh_token?: boolean;
   /** 生效中的模型级冷却（模型级限流/负缓存）；无则为空数组 */
   model_cooldowns: ModelCooldown[];
   quota_probed_at: number | null;
@@ -517,7 +519,7 @@ export interface BatchImportEntry {
 
 /** 批量导入结果：下标对应提交数组，前端按行保留失败/跳过项供重试。 */
 export interface BatchImportResult {
-  created: { index: number; id: string; tos: TosRisk }[];
+  created: { index: number; id: string; tos: TosRisk; merged?: boolean }[];
   skipped: { index: number; reason: string; duplicate_type?: "batch" | "existing" }[];
   failed: { index: number; reason: string }[];
 }

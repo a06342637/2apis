@@ -150,3 +150,47 @@ def test_cookie_token_parsing_matches_frontend_case_and_quotes(access_name, refr
     })
     assert credential.access_token == "access"
     assert credential.refresh_token == "renew"
+
+
+@pytest.mark.parametrize("placeholder", ["", " ", "null", "NULL", "undefined", "None", " 'null' "])
+def test_old_and_placeholder_refresh_tokens_normalize_to_non_renewable(placeholder):
+    token = jwt({"sub": "755629636492374", "exp": 1797971091})
+    old_style = MioraCredential.from_import(
+        {"access_token": token, "uid": "755629636492374", "expires_at": 1797971091}
+    )
+    assert old_style.refresh_token == ""
+    assert not old_style.needs_refresh(3600, now=1797971090)
+
+    placeholder_json = MioraCredential.from_import(
+        {"access_token": token, "refresh_token": placeholder, "uid": "755629636492374"}
+    )
+    assert placeholder_json.refresh_token == ""
+    assert "refresh_token" not in placeholder_json.to_dict()
+    assert not placeholder_json.needs_refresh(3600, now=1797971090)
+
+    placeholder_cookie = MioraCredential.from_import(
+        {"cookie": f"authToken={token}; refreshToken={placeholder}"}
+    )
+    assert placeholder_cookie.refresh_token == ""
+
+
+def test_new_format_with_refresh_token_and_placeholder_fallback_to_cookie():
+    token = jwt({"sub": "755629636492374", "exp": 1797971091})
+    new_style = MioraCredential.from_import(
+        {
+            "access_token": token,
+            "refresh_token": "synthetic-refresh-new",
+            "uid": "755629636492374",
+            "expires_at": 1797971091,
+        }
+    )
+    assert new_style.refresh_token == "synthetic-refresh-new"
+    assert new_style.needs_refresh(3600, now=1797970000)
+
+    fallback_cookie = MioraCredential.from_import(
+        {
+            "cookie": f"authToken={token}; refreshToken=synthetic-cookie-refresh",
+            "refresh_token": "null",
+        }
+    )
+    assert fallback_cookie.refresh_token == "synthetic-cookie-refresh"

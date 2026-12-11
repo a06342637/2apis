@@ -78,3 +78,39 @@ it("CodeArts 重新授权将目标账号带入登录与回调请求", async () =
     expect(JSON.parse(String(init?.body))).toMatchObject({ provider: "codearts", credential_id: id });
   }
 });
+
+it("Miora 凭证列表与续签弹窗按 has_refresh_token 区分自动续签与仅短期票", async () => {
+  mockCredentialsFetch({
+    "/api/credentials": () => jsonResponse({
+      is_admin: true,
+      is_operator: true,
+      credentials: [
+        makeCredential({
+          provider: "miora",
+          id: "miora-short",
+          nickname: "old@mexta.top",
+          token_expires_at: Math.floor(Date.now() / 1000) + 10 * 86400,
+          has_refresh_token: false,
+        }),
+        makeCredential({
+          provider: "miora",
+          id: "miora-auto",
+          nickname: "new@mexta.top",
+          token_expires_at: 0,
+          has_refresh_token: true,
+        }),
+      ],
+    }),
+  });
+  renderPage(<CredentialsPage />, { username: "root", is_admin: true });
+  await settle();
+  await expandCredentialGroups();
+  expect(screen.getByTestId("token-refreshable-miora-short")).toHaveTextContent("仅短期票");
+  expect(screen.getByTestId("token-refreshable-miora-auto")).toHaveTextContent("自动续签");
+
+  await userEvent.click(await screen.findByTestId("actions-miora-short"));
+  await userEvent.click(screen.getByRole("menuitem", { name: "重新提取 Key" }));
+  const dialog = within(screen.getByRole("dialog", { name: "重新提取 Key" }));
+  expect(dialog.getByRole("button", { name: "使用已保存的令牌重新提取" })).toBeDisabled();
+  expect(dialog.getByTestId("miora-no-refresh-hint")).toHaveTextContent("不含 refresh_token");
+});

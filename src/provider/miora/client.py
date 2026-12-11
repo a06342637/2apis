@@ -116,6 +116,13 @@ def _native_notice_texts(value: Any) -> list[str] | None:
     return texts
 
 
+_SAFE_TOOL_KINDS = frozenset({"read", "edit", "execute", "search", "other"})
+
+
+def _safe_tool_kind(value: Any) -> str:
+    return value if isinstance(value, str) and value in _SAFE_TOOL_KINDS else "other"
+
+
 def _native_output_shape(value: Any) -> str:
     if value is None:
         return "absent"
@@ -284,6 +291,7 @@ class _ToolHandoff:
     allowed: bool
     declared_names: frozenset[str] = frozenset()
     attempts: dict[str, str] = field(default_factory=dict)
+    kinds: dict[str, str] = field(default_factory=dict)
     early_denials: set[str] = field(default_factory=set)
     noop_commands: set[str] = field(default_factory=set)
     caller_prefixed: set[str] = field(default_factory=set)
@@ -386,12 +394,14 @@ class _ToolHandoff:
             safe_status = (
                 status if status in ("pending", "in_progress", "completed", "failed") else "other"
             )
+            safe_kind = self.kinds.get(tool_id) or _safe_tool_kind(update.get("kind"))
             raise self.blocked(
                 "native_output_present",
                 diagnostic=(
                     f" phase={'update' if is_update else 'start'} status={safe_status}"
                     f" raw_output={_native_output_shape(raw_output)}"
                     f" content={_native_output_shape(content)} denial_ack={state == 'denied'}"
+                    f" kind={safe_kind}"
                 ),
             )
         if is_new or is_repeat_pending_start:
@@ -410,6 +420,7 @@ class _ToolHandoff:
                 self.attempts[tool_id] = "failed"
                 self.caller_prefixed.add(tool_id)
                 return
+            self.kinds[tool_id] = _safe_tool_kind(update.get("kind"))
             self.attempts[tool_id] = "denied" if tool_id in self.early_denials else "pending"
             self.early_denials.discard(tool_id)
             self.pending += 1
@@ -1001,7 +1012,8 @@ class MioraClient(LazyClients):
                     "session/set_model", {"sessionId": session, "modelId": raw_model}
                 )
                 if cloud_tools_auto_approved(loaded) or cloud_tools_auto_approved(model_selection):
-                    # 最后再切到询问模式，避免之后的选模操作覆盖权限设置。
+                    # 切离 bypassPermissions/acceptEdits；实测沙箱在 default/plan 下仍可能免审
+                    # 执行部分内置工具，因此后文的 fail-closed 云端输出拦截仍是最终防线。
                     mode = await connection.call("session/set_mode", {
                         "sessionId": session, "modeId": "default",
                     })

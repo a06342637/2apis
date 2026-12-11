@@ -70,7 +70,7 @@ export function MioraImportHelp({ replacing = false }: { replacing?: boolean }) 
         <a href="https://miora.design/" target="_blank" rel="noopener noreferrer"
           className="underline underline-offset-2">打开 Miora 登录</a>
         ，登录后按 F12 → Console，运行下面命令并粘贴复制出的 JSON。
-        带 refreshToken 可预刷新登录态；只导入 Cookie / token 时到期需重新导入。
+        新旧格式均兼容：含 refresh_token（refreshToken）支持自动续签；仅含 access_token 时 15 天有效期内可正常调用，到期需重导。
       </p>
       <button type="button" data-testid="miora-copy-command" aria-label="复制 Miora 凭证获取命令"
         className="block w-full cursor-copy rounded border border-border p-2 text-left hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"

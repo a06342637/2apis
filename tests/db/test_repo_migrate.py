@@ -874,3 +874,57 @@ def test_migrate_adds_log_attribution_columns_to_legacy_db(tmp_path):
         assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
     finally:
         db.close()
+
+
+def test_migrate_adds_has_refresh_token_and_derives_legacy_rows(memory_repo):
+    from src.db.migrate import SCHEMA_VERSION
+
+    credentials, db = memory_repo
+    old_no_rt = credentials.add(
+        provider="miora",
+        credential_data={"access_token": "t1", "uid": "u1"},
+    )
+    old_placeholder_rt = credentials.add(
+        provider="miora",
+        credential_data={"access_token": "t2", "refresh_token": "null", "uid": "u2"},
+    )
+    old_with_rt = credentials.add(
+        provider="miora",
+        credential_data={"access_token": "t3", "refresh_token": "rt-valid", "uid": "u3"},
+    )
+    broken = credentials.add(
+        provider="miora",
+        credential_data={"access_token": "t4", "uid": "u4"},
+    )
+    conn = db.connect()
+    conn.execute("UPDATE credentials SET data_enc = ? WHERE id = ?", (b"corrupt", broken))
+    conn.execute("ALTER TABLE credentials DROP COLUMN has_refresh_token")
+    conn.execute("PRAGMA user_version = 48")
+    apply_schema(conn)
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+    # 幂等重跑不报错
+    apply_schema(conn)
+
+    # 老库补列后为 NULL，list_all 按需从密文推导且不崩坏行
+    listed = {row["id"]: row for row in credentials.list_all()}
+    assert listed[old_no_rt]["has_refresh_token"] is False
+    assert listed[old_placeholder_rt]["has_refresh_token"] is False
+    assert listed[old_with_rt]["has_refresh_token"] is True
+    assert listed[broken]["has_refresh_token"] is False
+
+    # 写入新凭证 / 刷新 / 合并后会直接写回 0/1 列值
+    credentials.save_credential_data(
+        old_no_rt, {"access_token": "t1-new", "refresh_token": "rt-added", "uid": "u1"}
+    )
+    credentials.merge_login_credential(
+        old_with_rt, {"access_token": "synthetic-third-token", "uid": "u3"}
+    )
+    raw_flags = {
+        row["id"]: row["has_refresh_token"]
+        for row in conn.execute("SELECT id, has_refresh_token FROM credentials").fetchall()
+    }
+    assert raw_flags[old_no_rt] == 1
+    assert raw_flags[old_with_rt] == 0
+    listed_after = {row["id"]: row for row in credentials.list_all()}
+    assert listed_after[old_no_rt]["has_refresh_token"] is True
+    assert listed_after[old_with_rt]["has_refresh_token"] is False

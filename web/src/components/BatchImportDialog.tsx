@@ -46,6 +46,7 @@ export function BatchImportDialog({
   const fileReadInFlight = useRef(false);
   const [text, setText] = useState("");
   const [fallback, setFallback] = useState<Provider>("miora");
+  const [updateExisting, setUpdateExisting] = useState(false);
   const [pending, setPending] = useState(false);
   const [readingFile, setReadingFile] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -98,10 +99,18 @@ export function BatchImportDialog({
     setError(null);
     setResult(null);
     try {
-      const response = await api.batchImportCredentials(parsed.entries);
+      const response = updateExisting
+        ? await api.batchImportCredentials(parsed.entries, { updateExisting: true })
+        : await api.batchImportCredentials(parsed.entries);
       setResult({ ...response, parseFailures: parsed.errors.length });
+      const mergedCount = response.created.filter((item) => item.merged).length;
+      const addedCount = response.created.length - mergedCount;
       if (response.created.length) {
-        onImported(`批量导入完成：成功 ${response.created.length} 条`);
+        onImported(
+          mergedCount > 0
+            ? `批量导入完成：新增 ${addedCount} 条，更新 ${mergedCount} 条`
+            : `批量导入完成：成功 ${response.created.length} 条`,
+        );
       }
       if (response.failed.length || parsed.unparsed.length) {
         // 失败行回填成 JSONL：用户可以改完直接再提交，不用重新粘贴全部
@@ -162,6 +171,16 @@ export function BatchImportDialog({
           <span>JSON/Cookie 的明确渠道优先</span>
         </label>
         {grouping.controls}
+        <label className="flex items-center gap-2 text-xs text-muted-foreground">
+          <input
+            type="checkbox"
+            data-testid="batch-update-existing"
+            checked={updateExisting}
+            disabled={blocked}
+            onChange={(event) => setUpdateExisting(event.target.checked)}
+          />
+          <span>更新已有账号凭证（如为已有 Miora 账号补齐 refresh_token）</span>
+        </label>
 
         <div className="flex items-center gap-2">
           <input
@@ -210,7 +229,13 @@ export function BatchImportDialog({
         {result && (
           <div data-testid="batch-result" className="space-y-1 text-xs">
             <Notice tone={result.failed.length + result.parseFailures ? "warn" : "ok"}>
-              成功 {result.created.length} 条，跳过 {result.skipped.length} 条，失败 {result.failed.length + result.parseFailures} 条
+              {(() => {
+                const mergedCount = result.created.filter((item) => item.merged).length;
+                const addedCount = result.created.length - mergedCount;
+                return mergedCount > 0
+                  ? `新增 ${addedCount} 条，更新 ${mergedCount} 条，跳过 ${result.skipped.length} 条，失败 ${result.failed.length + result.parseFailures} 条`
+                  : `成功 ${result.created.length} 条，跳过 ${result.skipped.length} 条，失败 ${result.failed.length + result.parseFailures} 条`;
+              })()}
               {result.failed.length + result.parseFailures > 0 && "（失败项已回填到输入框）"}
               {[...skipReasons].map(([reason, count]) =>
                 <div key={reason}>跳过原因：{reason}（{count} 条）</div>)}

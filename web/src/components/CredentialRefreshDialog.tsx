@@ -21,6 +21,7 @@ export function CredentialRefreshDialog({ credential, canAuthorize, onClose, onS
 }) {
   const { provider, id, nickname } = credential;
   const apiKeyChannel = ["zen", "generic"].includes(provider);
+  const missingMioraRefresh = provider === "miora" && credential.has_refresh_token === false;
   const [raw, setRaw] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -69,10 +70,17 @@ export function CredentialRefreshDialog({ credential, canAuthorize, onClose, onS
         <h2 id="credential-refresh-title" className="text-sm font-semibold">重新提取 Key</h2>
         <p className="break-all text-xs text-muted-foreground">{providerLabel(provider)} · {nickname || id}</p>
         {(LOGIN_PROVIDERS.includes(provider) || provider === "miora" || provider === "raccoon") && (
-          <Button type="button" size="sm" variant="primary" disabled={busy}
-            onClick={() => void update(() => api.refreshCredential(id))}>
-            <RefreshCw className="size-3.5" /> {busy ? "处理中…" : "使用已保存的令牌重新提取"}
-          </Button>
+          <div className="space-y-1">
+            <Button type="button" size="sm" variant="primary" disabled={busy || missingMioraRefresh}
+              onClick={() => void update(() => api.refreshCredential(id))}>
+              <RefreshCw className="size-3.5" /> {busy ? "处理中…" : "使用已保存的令牌重新提取"}
+            </Button>
+            {missingMioraRefresh && (
+              <p className="text-xs text-muted-foreground" data-testid="miora-no-refresh-hint">
+                当前凭证不含 refresh_token，15 天到期前可正常调用；粘贴含 refresh_token 的新凭证后即可自动续签。
+              </p>
+            )}
+          </div>
         )}
         {canAuthorize && LOGIN_PROVIDERS.includes(provider) && (
           <CredentialLoginLink provider={provider} credentialId={id} cancelRegistry={cancels.current}

@@ -209,6 +209,12 @@ def get_upstream_trace() -> UpstreamTrace | None:
     return _upstream_trace.get()
 
 
+def _has_active_client_tools(request: ChatRequest) -> bool:
+    """请求携带启用的客户端函数工具（tool_choice != 'none'）时为 True。"""
+    tools = request.raw.get("tools")
+    return isinstance(tools, list) and bool(tools) and request.raw.get("tool_choice") != "none"
+
+
 def _note_upstream_attempts(count: int) -> None:
     trace = _upstream_trace.get()
     if trace is not None:
@@ -1461,6 +1467,7 @@ class Executor:
         # 内容拒绝（可识别的上游内容/渠道风控）：不换号、不冷却、不转回退
         # 模型；本项直接收尾。真正记账/冻结命中在 `_record_content_rejection`。
         content_rejected = False
+        prefer_native_tools = _has_active_client_tools(request) and not target.forced
 
         def terminal(message: str, code: str) -> bytes:
             """终帧：本项未出帧时抛信号让外层试下一链项；已出帧则写错误帧收尾。"""
@@ -1481,7 +1488,8 @@ class Executor:
                 provider_id = self._deps.credentials.provider_of(credential_id)
                 state.provider, state.credential_id = provider_id or "-", credential_id
             else:
-                pick = await self._pick(target, tried, state.affinity_id)
+                pick = await self._pick(target, tried, state.affinity_id,
+                                        prefer_native_tools=prefer_native_tools)
                 if pick is None:
                     # 走到这里 emitted 必为 False：已出帧的路径在上面 `if emitted or
                     # not should_rotate` 就 return 了，所以 `terminal()` 在这里**必定**
@@ -2220,6 +2228,7 @@ class Executor:
         # 推理档位降级：与 _stream_loop 同口径（上游拒档 → 原号降一档重试一次）
         effort_cap: str | None = None
         effort_retried = False
+        prefer_native_tools = _has_active_client_tools(request) and not target.forced
 
         while True:
             if pinned is not None:
@@ -2230,7 +2239,8 @@ class Executor:
                 provider_id = self._deps.credentials.provider_of(credential_id)
                 last_provider, last_credential = provider_id or "-", credential_id
             else:
-                pick = await self._pick(target, tried, affinity_id)
+                pick = await self._pick(target, tried, affinity_id,
+                                        prefer_native_tools=prefer_native_tools)
                 if pick is None:
                     if last_kind in REJECT_KINDS:
                         # 所有候选上游都拒绝了该模型：400 而非 503
@@ -2633,7 +2643,8 @@ class Executor:
         self._deps.affinity.remember(request.raw, username, credential_id)
 
     async def _pick(self, target: ModelTarget, tried: set[str],
-                    affinity_id: str | None = None):
+                    affinity_id: str | None = None, *,
+                    prefer_native_tools: bool = False):
         """选一个「仓库里还在」的凭证；被并发删除就换下一个。
 
         循环而不是递归：候选池理论上无上限，`tried` 又只在删一个后加一项，
@@ -2662,7 +2673,8 @@ class Executor:
         """
         waited = False
         while True:
-            credential_id = self._select(target, tried, affinity_id)
+            credential_id = self._select(target, tried, affinity_id,
+                                         prefer_native_tools=prefer_native_tools)
             if credential_id is None:
                 # 没有立即可用候选：短冷却「等待续上」只允许一次（见 docstring）
                 retry_id = None if waited else await self._wait_short_cooldown(target)
@@ -3001,7 +3013,8 @@ class Executor:
         return self._quota_exhausted(credential_id, provider_id)
 
     def _select(self, target: ModelTarget, tried: set[str],
-                affinity_id: str | None = None) -> str | None:
+                affinity_id: str | None = None, *,
+                prefer_native_tools: bool = False) -> str | None:
         """按模型收窄候选 → 过滤该模型上被冷却的凭证 → 粘性/pin/排序选号。
 
         模型冷却按凭证所属上游的原始模型名登记（见 `_model_scope`），
@@ -3028,10 +3041,12 @@ class Executor:
         usable = self._selectable(scope.all_rows(registered), target, now, scope)
         if not usable:
             return None
-        return self._choose(usable, target, tried, affinity_id, now)
+        return self._choose(usable, target, tried, affinity_id, now,
+                            prefer_native_tools=prefer_native_tools)
 
     def _choose(self, usable: list, target: ModelTarget, tried: set[str],
-                affinity_id: str | None, now: int) -> str | None:
+                affinity_id: str | None, now: int, *,
+                prefer_native_tools: bool = False) -> str | None:
         """在可用的候选里选号，并处理冷却到期的**半开探测**。
 
         候选集里「冷却刚过期」的凭证（`cooling_until <= now`，库里那一行还没
@@ -3042,10 +3057,23 @@ class Executor:
         """
         guard = self._deps.half_open
         while usable:
+            pool = usable
+            if prefer_native_tools:
+                native = [
+                    candidate for candidate in usable
+                    if candidate.provider != "miora" and candidate.credential_id not in tried
+                ]
+                miora_pinned = any(
+                    candidate.pinned and candidate.provider == "miora"
+                    and candidate.credential_id not in tried
+                    for candidate in usable
+                )
+                if native and not miora_pinned:
+                    pool = native
             scope = _candidate_scope.get()
-            miora_pool = all(candidate.provider == "miora" for candidate in usable)
+            miora_pool = all(candidate.provider == "miora" for candidate in pool)
             # 保留完整候选池：最短等待账号若被半开探测挡住，下轮仍要尝试较慢的健康号。
-            ready = self._miora_ready(usable, tried, affinity_id) if miora_pool else usable
+            ready = self._miora_ready(pool, tried, affinity_id) if miora_pool else pool
             if miora_pool and any(c.pinned and c.credential_id not in tried for c in ready):
                 credential_id = self._deps.scheduler.select(ready, tried, now)
             elif scope is not None and scope.bound:
