@@ -27,6 +27,7 @@ from .model_merge import _build_aliases, _merge_provider, _model_label, _sort_ke
 
 logger = logging.getLogger(__name__)
 ACCOUNT_MODEL_TTL_SECONDS = 300
+ACCOUNT_MODEL_STALE_SECONDS = 3600
 MAX_ACCOUNT_MODEL_CACHES = 512
 # A cold session/load can exceed 8s. Keep it bounded beneath the HTTP deadline.
 MIORA_ACCOUNT_CATALOG_SECONDS = 20.0
@@ -97,6 +98,30 @@ def _interleave_buckets(
     return ordered
 
 
+def _schedule_scoped_miora_refresh(
+    services: Services, account_ids: tuple[str, ...],
+) -> None:
+    """/v1/models 命中陈旧缓存后后台刷新各分桶代表账号（去重且随 lifespan 回收）。"""
+    refreshing = getattr(services, "model_refreshing", None)
+    tasks = getattr(services, "model_refresh_tasks", None)
+    if refreshing is None or tasks is None:
+        return
+    key = "miora-scoped:" + ",".join(sorted(account_ids))
+    if key in refreshing:
+        return
+    refreshing.add(key)
+
+    async def run() -> None:
+        try:
+            await account_model_tables(services, account_ids, "miora", force=True)
+        finally:
+            refreshing.discard(key)
+
+    task = asyncio.create_task(run())
+    tasks.add(task)
+    task.add_done_callback(tasks.discard)
+
+
 async def account_model_tables(
     services: Services, credential_ids: tuple[str, ...], provider_binding: str = "", *,
     include_unavailable: bool = False, force: bool = False,
@@ -124,10 +149,12 @@ async def account_model_tables(
                   and candidate.enabled and not candidate.disabled
                   and (not provider_binding or candidate.provider == provider_binding)
                   and candidate.provider in services.registry]
-    async def load(candidate: Candidate, *, cached_only: bool = False) -> dict[str, Model] | None:
+    async def load(
+        candidate: Candidate, *, cached_only: bool = False, allow_stale: bool = False,
+    ) -> dict[str, Model] | None:
         account_id = candidate.credential_id
         lock = services.credentials.edit_lock(account_id)
-        if cached_only and lock.locked():
+        if cached_only and not allow_stale and lock.locked():
             return None
         # 缓存路径只做同步校验，不抢已解锁但仍有排队者的编辑锁。
         async with (nullcontext() if cached_only else lock):
@@ -135,7 +162,8 @@ async def account_model_tables(
             previous_version = services.credential_model_versions.get(
                 account_id, versions.get(account_id))
             now = time.monotonic()
-            if cached_only and (previous is None or now - previous[0] >= ACCOUNT_MODEL_TTL_SECONDS):
+            max_age = ACCOUNT_MODEL_STALE_SECONDS if allow_stale else ACCOUNT_MODEL_TTL_SECONDS
+            if cached_only and (previous is None or now - previous[0] >= max_age):
                 return None
             try:
                 data = services.credentials.credential_data(account_id)
@@ -159,9 +187,10 @@ async def account_model_tables(
                 account_id, displays.get(account_id, previous[1] if previous else {}))
             # None marks an ACP-only snapshot. Never present it as a full listing.
             if (not force and previous is not None and same
-                    and now - previous[0] < ACCOUNT_MODEL_TTL_SECONDS
+                    and now - previous[0] < max_age
                     and (previous_display is not None or exact_chat_model in previous[1])):
-                _remember(services, account_id, previous, version, previous_display)
+                if not allow_stale:
+                    _remember(services, account_id, previous, version, previous_display)
                 return previous_display if include_unavailable else previous[1]
             if cached_only:
                 return None
@@ -232,6 +261,7 @@ async def account_model_tables(
     miora_candidates = [candidate for candidate in candidates if candidate.provider == "miora"]
     other_candidates = [candidate for candidate in candidates if candidate.provider != "miora"]
     ready_check = ready_for_chat
+    bucket_reps: tuple[str, ...] = ()
     if (
         fast_listing
         and ready_check is None
@@ -255,6 +285,7 @@ async def account_model_tables(
             ).append(candidate)
         miora_candidates = _interleave_buckets(buckets)
         bucket_ids = [tuple(item.credential_id for item in items) for items in buckets.values()]
+        bucket_reps = tuple(members[0] for members in bucket_ids)
 
         def ready_for_listing(tables: dict[str, dict[str, Model]]) -> bool:
             return all(any(bool(tables.get(cid)) for cid in members) for members in bucket_ids)
@@ -268,6 +299,14 @@ async def account_model_tables(
                 if (table := await load(candidate, cached_only=True)) is not None}
         if warm and ready_check(warm):
             warm_miora = warm
+        elif bucket_reps:
+            stale = {
+                candidate.credential_id: table for candidate in miora_candidates
+                if (table := await load(candidate, cached_only=True, allow_stale=True)) is not None
+            }
+            if stale and ready_check(stale):
+                warm_miora = stale
+                _schedule_scoped_miora_refresh(services, bucket_reps)
     if warm_miora is not None and not other_candidates:
         return warm_miora
 

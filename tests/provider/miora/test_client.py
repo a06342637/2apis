@@ -126,7 +126,7 @@ def acp(monkeypatch):
     monkeypatch.setattr(mod, "AcpConnection", FakeAcp)
 
     async def public(host):
-        assert host.endswith(".sandbox.cloudstudio.club")
+        assert host.endswith((".sandbox.cloudstudio.club", ".agentos-app.space"))
 
     monkeypatch.setattr(mod, "ensure_public_host", public)
     return FakeAcp
@@ -736,6 +736,9 @@ def test_malformed_content_is_invalid_request(messages):
         {"url": "https://x:invalid/acp", "token": "x"},
         {"url": "https://[invalid/acp", "token": "x"},
         {"url": "http://x.sandbox.cloudstudio.club/acp", "token": "x"},
+        {"url": "http://x.ap-johorbahru.agentos-app.space/acp", "token": "x"},
+        {"url": "https://agentos-app.space/acp", "token": "x"},
+        {"url": "https://evil-agentos-app.space/acp", "token": "x"},
         {"url": "https://evil.example/acp", "token": "x"},
         {"url": "https://user:password@x.sandbox.cloudstudio.club/acp", "token": "x"},
         {"url": "https://x.sandbox.cloudstudio.club:443/wrong", "token": "x"},
@@ -752,6 +755,11 @@ async def test_untrusted_runtime_link(link):
 
 async def test_official_runtime_link(acp):
     assert await validate_acp_link(LINK) == (LINK["url"], LINK["token"])
+    agentos = {
+        "url": "https://65225-box.ap-johorbahru.agentos-app.space/acp",
+        "token": "short-token",
+    }
+    assert await validate_acp_link(agentos) == (agentos["url"], agentos["token"])
 
 
 @pytest.mark.parametrize(

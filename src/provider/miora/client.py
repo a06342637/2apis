@@ -572,8 +572,14 @@ def validate_payload(payload: dict) -> None:
         raise InvalidModelName("Miora reasoning_effort 只支持 low / medium / high")
 
 
+_TRUSTED_ACP_HOST_SUFFIXES = (
+    ".sandbox.cloudstudio.club",
+    ".agentos-app.space",
+)
+
+
 async def validate_acp_link(link: Any) -> tuple[str, str]:
-    """仅信任官方响应中的 HTTPS CloudStudio 沙箱地址，拒绝重定向与内网。"""
+    """仅信任官方响应中的 HTTPS 沙箱地址，拒绝重定向与内网。"""
     if not isinstance(link, dict):
         raise UpstreamProtocolViolation("Miora 运行时缺少 ACP 通路")
     url, token = _text(link.get("url")), _text(link.get("token"))
@@ -582,10 +588,14 @@ async def validate_acp_link(link: Any) -> tuple[str, str]:
         port = parts.port
     except ValueError as error:
         raise UpstreamProtocolViolation("Miora 返回了无效 ACP 地址") from error
-    host = parts.hostname or ""
+    host = (parts.hostname or "").lower()
+    trusted_host = any(
+        host.endswith(suffix) and len(host) > len(suffix)
+        for suffix in _TRUSTED_ACP_HOST_SUFFIXES
+    )
     if (parts.scheme != "https" or parts.username or parts.password
             or port not in (None, 443) or parts.path != "/acp"
-            or not host.endswith(".sandbox.cloudstudio.club") or not token
+            or not trusted_host or not token
             or parts.query or parts.fragment):
         raise UpstreamProtocolViolation("Miora 返回了不受信任的 ACP 通路")
     await ensure_public_host(host)

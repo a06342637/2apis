@@ -1,5 +1,10 @@
 # Neon2API 设计文档
 
+## Neon2API v0.1.54 信任 Miora 新沙箱域名 `*.agentos-app.space` 与 `/v1/models` 后台刷新
+
+- **Miora 新官方沙箱集群兼容**：实测 Miora 已将部分新账号运行时分配至 `*.agentos-app.space`（如 `ap-johorbahru.agentos-app.space`）。`validate_acp_link` 将受信任沙箱后缀扩展为 `.sandbox.cloudstudio.club` 与 `.agentos-app.space`（均要求非裸根域名），其余 HTTPS / 443 / `/acp` / 无查询片段 / 非空短票 / `ensure_public_host` 公网 SSRF 防护保持完全不变，消除「Miora 返回了不受信任的 ACP 通路」误拦截。
+- **Miora 绑定 `/v1/models` Stale-While-Revalidate**：在 `fast_listing=True` 路径下，若所有 `(subscription_signature, allowed_models)` 分桶已有版本匹配且未超过 1 小时（`ACCOUNT_MODEL_STALE_SECONDS = 3600`）的完整目录缓存，即使超过 5 分钟 TTL 也毫秒级直接返回旧目录，并在后台去重异步刷新各分桶代表账号（任务托管于 `model_refresh_tasks`，随 lifespan 回收），彻底避免第三方客户端拉取模型列表偶发卡顿或超时。
+
 ## Neon2API v0.1.53 Miora 自动续签热配置、全渠道一键手动续签与 `/v1/models` 快速目录
 
 - **Miora 自动续签独立热配置**：在 `任务与配置 → 网关配置 → Miora 账号` 新增两项热更新配置：`MIORA_AUTO_REFRESH_ENABLED`（默认开启，关闭时仅跳过 Miora 后台预刷新，不影响手动续签与其他渠道）与 `MIORA_REFRESH_SKEW_HOURS`（默认 `0` 沿用全局 `REFRESH_SKEW_HOURS`，可单独设 `1..336` 小时提前轮转 15 天票据），实时传入 `RefreshTask` 生效。
