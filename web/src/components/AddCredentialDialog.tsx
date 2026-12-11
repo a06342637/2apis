@@ -58,19 +58,23 @@ const IMPORT_TEMPLATES: Partial<Record<Provider, string>> = {
     '{\n  "model_app_key": "",\n  "model_app_secret": "",\n  "model_base_url": "https://modelgw-xxxx.officeace.cn-southwest-2.huaweicloud-agentarts.com"\n}',
   raccoon: '{\n  "access_token": ""\n}',
   lingxi: '{\n  "cookie": "wps_sid=…; uid=…"\n}',
-  miora: '{\n  "authToken": "",\n  "refreshToken": ""\n}',
+  miora: '{\n  "access_token": "",\n  "refresh_token": ""\n}',
 };
+
+export const MIORA_EXTRACT_COMMAND =
+  '(()=>{const at=localStorage.getItem("authToken"),rt=localStorage.getItem("refreshToken");if(!at||!rt)return{ok:false,hasAuthToken:!!at,hasRefreshToken:!!rt};const r=at.split(".")[1]||"",b=r.replace(/-/g,"+").replace(/_/g,"/"),p=JSON.parse(atob(b+"=".repeat((4-b.length%4)%4))),out={provider:"miora",nickname:"",tags:[],credential:{access_token:at,refresh_token:rt,uid:p.sub||"",expires_at:Math.floor(p.exp||0)}};copy(JSON.stringify(out));return{ok:true,hasRefreshToken:true,uid:out.credential.uid,expires_at:out.credential.expires_at}})()';
 
 export function MioraImportHelp({ replacing = false }: { replacing?: boolean }) {
   const [copyLabel, setCopyLabel] = useState("点击代码复制");
-  const command = 'copy(JSON.stringify({authToken:localStorage.getItem("authToken"),refreshToken:localStorage.getItem("refreshToken")},null,2))';
+  const command = MIORA_EXTRACT_COMMAND;
   return (
     <div className="space-y-2 text-xs text-muted-foreground" data-testid="miora-import-help">
       <p>
-        <a href="https://miora.design/" target="_blank" rel="noopener noreferrer"
+        建议新开<strong>无痕窗口</strong>前往{" "}
+        <a href="https://miora.design/login" target="_blank" rel="noopener noreferrer"
           className="underline underline-offset-2">打开 Miora 登录</a>
-        ，登录后按 F12 → Console，运行下面命令并粘贴复制出的 JSON。
-        新旧格式均兼容：含 refresh_token（refreshToken）支持自动续签；仅含 access_token 时 15 天有效期内可正常调用，到期需重导。
+        ，正常登录进首页后按 F12 → Console 运行下面命令；看到返回 <code>ok: true</code>{" "}
+        即已自动复制到剪贴板，直接粘贴导入，随后<strong>关闭无痕窗口</strong>（避免网页跨天刷新消费掉一次性 refresh_token）。
       </p>
       <button type="button" data-testid="miora-copy-command" aria-label="复制 Miora 凭证获取命令"
         className="block w-full cursor-copy rounded border border-border p-2 text-left hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
@@ -78,9 +82,14 @@ export function MioraImportHelp({ replacing = false }: { replacing?: boolean }) 
         <code className="block select-text whitespace-pre-wrap break-all">{command}</code>
         <span className="mt-1 block text-[11px] text-primary" role="status">{copyLabel}</span>
       </button>
+      <p>
+        新旧格式均兼容：新格式在 <code>credential</code> 内带 <code>refresh_token</code>（或 <code>refreshToken</code>）支持后台自动续签与手动续签；
+        旧格式仅含 <code>access_token</code> 时 15 天有效期内可正常调用，到期需重导。
+        注意 Miora 不会把 <code>refreshToken</code> 写入 Cookie，仅从 <code>localStorage</code> 或登录接口可取到。
+      </p>
       {!replacing && <p>
-        多账号请分别登录、逐个导入，或使用「批量导入」。同一账号重登会更新已有凭证。
-        模型列表由上游动态加载，可在 Playground 选择或用 <code>模型名@miora</code> 指定渠道。
+        多账号请分别登录逐个导入，或使用「批量导入」（勾选「更新已有账号凭证」可为存量旧票一键补齐 <code>refresh_token</code>）。
+        自动续签开关与提前窗口可在「任务与配置 → 网关配置 → Miora 账号」调整。
       </p>}
     </div>
   );

@@ -270,6 +270,16 @@ HOT_SETTINGS: tuple[HotSetting, ...] = (
                "返回可下载的资源链接。仅使用此 Key 获准的账号与媒体模型；"
                "会消耗上游媒体额度。关闭后仍可调用标准生图和视频接口。",
                group="miora_throttle"),
+    HotSetting("miora_auto_refresh_enabled", bool, "Miora 自动续签",
+               "开启后后台预刷新任务会为含 refresh_token 的 Miora 账号在到期前自动续签；"
+               "关闭后仅跳过 Miora 后台自动续签，不影响其他渠道、手动续签或仅含 "
+               "access_token 的 15 天旧票。",
+               group="miora_throttle"),
+    HotSetting("miora_refresh_skew_hours", int, "Miora 提前续签窗口（小时）",
+               "Miora 单独的提前续签窗口（0 表示沿用全局 REFRESH_SKEW_HOURS，默认 24 小时）。"
+               "Miora JWT 有效期 15 天（360 小时），可设为 48 或 72 提前轮转；"
+               "仅对含 refresh_token 的账号生效。",
+               minimum=0, maximum=336, group="miora_throttle"),
     HotSetting("miora_chat_min_interval", float, "Miora 聊天最小间隔（秒）",
                "同账号请求起点至少相隔此秒数，并向上小幅抖动；默认 5，0 关闭间隔。"
                "多个账号各自排队，不共享等待。配合滚动窗口降低突发频率。",
@@ -1037,6 +1047,14 @@ class RuntimeSettings:
     @property
     def miora_auto_media_enabled(self) -> bool:
         return bool(self.get("miora_auto_media_enabled"))
+
+    @property
+    def miora_auto_refresh_enabled(self) -> bool:
+        return bool(self.get("miora_auto_refresh_enabled"))
+
+    @property
+    def miora_refresh_skew_hours(self) -> int:
+        return int(self.get("miora_refresh_skew_hours"))
 
     @property
     def resource_max_active_requests(self) -> int:

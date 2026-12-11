@@ -677,7 +677,7 @@ async def _scoped_http_entries(services: Services, credential_ids: tuple[str, ..
                                user_allowed_models: str) -> list[dict[str, Any]]:
     if credential_ids:
         tables = account_provider_tables(services, await account_model_tables(
-            services, credential_ids, binding))
+            services, credential_ids, binding, fast_listing=True))
     else:
         connected = await _revalidated_providers(services)
         tables = {provider: table for provider, table in services.model_list_cache.items()

@@ -52,7 +52,12 @@ import {
 import { Badge, Button, Checkbox, TableCell, TableHead, TableRow } from "../../ui";
 import type { Actions } from "./actions";
 import { ModelCooldownList, PackageLadder, TokenExpiry } from "./cells";
-import { supportsActivity, supportsCheckin, supportsGrowth } from "./helpers";
+import {
+  supportsActivity,
+  supportsCheckin,
+  supportsGrowth,
+  supportsRefresh,
+} from "./helpers";
 import { ModelListPopup } from "./ModelListPopup";
 import { MioraPlanBadge } from "./MioraPlanBadge";
 import { CredentialExportOptions } from "./ExportOptions";
@@ -467,6 +472,23 @@ export function Row({
                     <DropdownMenuItem onSelect={() => actions.nickname(credential)}>
                       <Pencil className="size-4" /> 修改昵称
                     </DropdownMenuItem>
+                    {supportsRefresh(credential.provider) && (
+                      <DropdownMenuItem
+                        disabled={
+                          credential.provider === "miora"
+                          && credential.has_refresh_token === false
+                        }
+                        title={
+                          credential.provider === "miora"
+                          && credential.has_refresh_token === false
+                            ? "当前凭证不含 refresh_token，请先通过「重新提取 Key」或批量导入补齐后再续签"
+                            : "使用已保存的刷新令牌立即向该渠道续签新票"
+                        }
+                        onSelect={() => actions.manualRefresh(credential)}
+                      >
+                        <RefreshCw className="size-4" /> 手动续签
+                      </DropdownMenuItem>
+                    )}
                     {credential.provider !== "kilo" && (
                       <DropdownMenuItem onSelect={() => actions.refreshCredential(credential)}>
                         <KeyRound className="size-4" /> 重新提取 Key

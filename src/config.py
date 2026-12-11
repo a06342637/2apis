@@ -117,6 +117,10 @@ class Settings(BaseSettings):
     media_poll_seconds: float = Field(default=2, ge=1, le=60)
     media_io_concurrency: int = Field(default=2, ge=1, le=8)
     miora_auto_media_enabled: bool = True
+    miora_auto_refresh_enabled: bool = True
+    # Miora 独立提前续签窗口（小时）：0 = 沿用全局 REFRESH_SKEW_HOURS（默认 24h）；
+    # Miora JWT 有效期 15 天（360h），可单独设为 48 / 72 等提前续签。
+    miora_refresh_skew_hours: int = Field(default=0, ge=0, le=336)
     # 库默认保持原并发；Docker/小内存部署使用 4 活跃、16 MiB 输入缓冲配置。
     resource_max_active_requests: int = Field(default=0, ge=0, le=64)
     resource_max_queued_requests: int = Field(default=32, ge=0, le=256)
