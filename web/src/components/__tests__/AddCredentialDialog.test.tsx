@@ -124,11 +124,11 @@ describe("AddCredentialDialog", () => {
     const props = renderDialog();
     expect(screen.getByTestId("miora-import-help")).toHaveTextContent("多账号");
     expect(screen.getByRole("link", { name: "打开 Miora 登录" }))
-      .toHaveAttribute("href", "https://miora.design/");
+      .toHaveAttribute("href", "https://miora.design/login");
     await userEvent.click(screen.getByTestId("add-miora-account"));
     expect(screen.getByTestId("import-provider")).toHaveValue("miora");
     expect(screen.getByTestId("import-payload"))
-      .toHaveValue('{\n  "authToken": "",\n  "refreshToken": ""\n}');
+      .toHaveValue('{\n  "access_token": "",\n  "refresh_token": ""\n}');
     expect(screen.getByTestId("miora-import-help")).toHaveTextContent('localStorage.getItem("refreshToken")');
     await userEvent.clear(screen.getByTestId("import-payload"));
     await userEvent.paste('{"authToken":"session-a","refreshToken":"refresh-a"}');

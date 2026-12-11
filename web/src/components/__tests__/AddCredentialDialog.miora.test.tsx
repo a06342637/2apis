@@ -29,7 +29,7 @@ describe("Miora 认证入口", () => {
     await userEvent.click(screen.getByTestId("add-credential-tab-login"));
     await userEvent.click(screen.getByTestId("add-miora-account"));
     expect(screen.getByTestId("import-provider")).toHaveValue("miora");
-    expect(screen.getByTestId("import-payload")).toHaveValue('{\n  "authToken": "",\n  "refreshToken": ""\n}');
+    expect(screen.getByTestId("import-payload")).toHaveValue('{\n  "access_token": "",\n  "refresh_token": ""\n}');
   });
 
   it("添加Miora时保留用户已填写的凭证内容", async () => {
