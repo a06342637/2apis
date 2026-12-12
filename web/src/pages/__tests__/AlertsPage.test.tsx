@@ -37,6 +37,9 @@ describe("AlertsPage", () => {
     await settle();
 
     expect(screen.getByTestId("alerts-table")).toBeInTheDocument();
+    expect(screen.getByTestId("alerts-page")).toHaveTextContent("后台周期评估九类规则");
+    expect(screen.getByTestId("alerts-page")).toHaveTextContent("同一事件仅首次记录并推送");
+    expect(screen.getByTestId("alerts-page")).toHaveTextContent("恢复只更新原记录，不另发通知");
     expect(screen.getByTestId("alert-row-alert_1")).toHaveTextContent("凭证池耗尽");
     expect(screen.getByTestId("alert-row-alert_1")).toHaveTextContent("严重");
     expect(screen.getByTestId("alert-row-alert_1")).toHaveTextContent("已推送");

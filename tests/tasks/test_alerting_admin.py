@@ -139,6 +139,10 @@ def test_alert_repository_record_recent_last_ts_prune(tmp_path):
     assert repo.last_ts("pool_empty", "other") is None
     # limit 收敛到 [1, 200]
     assert len(repo.recent(limit=0)) == 1
+    # 清理保留未恢复事件；恢复后才允许按历史保留期删除。
+    assert repo.prune(keep_days=1, now=100 + 2 * 86400) == 0
+    repo.resolve("pool_empty", "pool", now=300)
+    repo.resolve("task_failed", "growth", now=300)
     assert repo.prune(keep_days=1, now=100 + 2 * 86400) == 2
     assert repo.recent() == []
     db.close()

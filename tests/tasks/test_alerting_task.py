@@ -35,7 +35,7 @@ async def test_alert_task_fires_and_records_without_webhook(tmp_path):
     assert json.loads(row["detail"])["ready"] == 0
     db.close()
 
-async def test_alert_task_silences_repeats_then_refires(tmp_path):
+async def test_alert_task_suppresses_repeats_past_silence(tmp_path):
     task, alerts, db = _task(
         tmp_path, credentials=_StubCredentials(counts={"total": 1, "ready": 0}),
         silence_minutes=lambda: 30, now=lambda: 1000)
@@ -45,19 +45,19 @@ async def test_alert_task_silences_repeats_then_refires(tmp_path):
     assert second == {"evaluated": 1, "fired": 0, "suppressed": 1, "pending": 0,
                       "resolved": 0, "delivered": 0}
     assert len(alerts.recent()) == 1
-    # 窗口过后仍命中 → 再报一次
+    # 窗口过后仍命中也不再报
     task._now = lambda: 1000 + 30 * 60
-    assert (await task.run_once())["fired"] == 1
-    assert len(alerts.recent()) == 2
+    assert (await task.run_once())["suppressed"] == 1
+    assert len(alerts.recent()) == 1
     db.close()
 
-async def test_alert_task_silence_zero_always_fires(tmp_path):
+async def test_alert_task_silence_zero_still_suppresses(tmp_path):
     task, alerts, db = _task(
         tmp_path, credentials=_StubCredentials(counts={"total": 1, "ready": 0}),
         silence_minutes=lambda: 0, now=lambda: 1000)
     await task.run_once()
     await task.run_once()
-    assert len(alerts.recent()) == 2
+    assert len(alerts.recent()) == 1
     db.close()
 
 async def test_alert_task_delivers_to_webhook(tmp_path):
@@ -423,8 +423,8 @@ async def test_alert_task_streak_resets_when_signal_clears(tmp_path):
     db.close()
 
 
-async def test_alert_task_clear_ticks_resolves_and_notifies(tmp_path):
-    """告警中连续 clear_ticks 轮未命中 → 写 resolved_at 并外推恢复通知。"""
+async def test_alert_task_clear_ticks_resolves_without_notifying(tmp_path):
+    """告警中连续 clear_ticks 轮未命中 → 写 resolved_at，不外推恢复通知。"""
     seen: list[dict] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -445,12 +445,11 @@ async def test_alert_task_clear_ticks_resolves_and_notifies(tmp_path):
     assert alerts.recent()[0]["resolved_at"] is None
     # 第 2 轮未命中：确认恢复
     second = await task.run_once()
-    assert second["resolved"] == 1 and second["delivered"] == 1
+    assert second["resolved"] == 1 and second["delivered"] == 0
     assert alerts.recent()[0]["resolved_at"] == 1000
-    # 外推的恢复通知带 status=resolved
-    assert seen[-1]["status"] == "resolved"
-    assert seen[-1]["rule"] == "pool_empty"
-    assert "已恢复" in seen[-1]["message"]
+    # 只发送首次告警，不发送恢复通知
+    assert len(seen) == 1
+    assert seen[0]["status"] == "firing"
     await client.aclose()
     db.close()
 
@@ -465,7 +464,7 @@ async def test_alert_task_clear_streak_resets_on_rehit(tmp_path):
     creds._counts = {"total": 1, "ready": 1}
     assert (await task.run_once())["resolved"] == 0
     creds._counts = {"total": 1, "ready": 0}          # 又命中
-    assert (await task.run_once())["fired"] == 1      # 静默窗 0 → 再报一次
+    assert (await task.run_once())["suppressed"] == 1  # 尚未恢复，不再提醒
     creds._counts = {"total": 1, "ready": 1}
     # 之前的 1 轮恢复连击已清零，需重新攒满 3 轮
     assert (await task.run_once())["resolved"] == 0
@@ -563,8 +562,8 @@ async def test_alert_task_rehydrated_entry_respects_silence_window(tmp_path):
     db.close()
 
 
-async def test_alert_task_rehydrated_resolve_masks_pii(tmp_path):
-    """重建的历史行仍带 PII 片段：恢复通知外发时昵称要打码，不泄露原文。"""
+async def test_alert_task_rehydrated_resolve_never_sends_pii(tmp_path):
+    """重建的历史行恢复只更新数据库，不外发任何 PII。"""
     seen: list[dict] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -582,9 +581,7 @@ async def test_alert_task_rehydrated_resolve_masks_pii(tmp_path):
         webhook_url=lambda: "https://hook.example/a", client=client,
         now=lambda: 1000)
     await task.run_once()
-    assert seen[-1]["status"] == "resolved"
-    assert "a@b.c" not in seen[-1]["message"] and "***" in seen[-1]["message"]
-    assert seen[-1]["detail"]["nickname"] == "***"
+    assert seen == []
     await client.aclose()
     db.close()
 
@@ -1021,11 +1018,12 @@ async def test_checkin_alert_daily_limit_survives_recovery_restart_and_beijing_m
         task._checkins = CheckinEventRepository(db)
         assert (await task.run_once())["suppressed"] == 2
         clock = midnight
-        assert (await task.run_once())["fired"] == 2
+        # c1 曾恢复：新一天允许新事件；c2 持续失败，跨日仍不重报。
+        report = await task.run_once()
+        assert (report["fired"], report["suppressed"]) == (1, 1)
         assert sorted(row["ts"] for row in alerts.recent()) == [
-            midnight - 3600, midnight - 3599, midnight, midnight]
-        assert notifications[:3] == [("c1", "firing"), ("c2", "firing"), ("c1", "resolved")]
-        assert sorted(notifications[3:]) == [("c1", "firing"), ("c2", "firing")]
+            midnight - 3600, midnight - 3599, midnight]
+        assert notifications == [("c1", "firing"), ("c2", "firing"), ("c1", "firing")]
         db.close()
 
 
