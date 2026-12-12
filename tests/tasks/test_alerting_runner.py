@@ -161,12 +161,17 @@ def test_retention_prunes_alerts(repo):
     alerts = AlertRepository(db)
     alerts.record(rule="pool_empty", severity="critical", scope="pool",
                   message="x", now=0)
+    # 仅清理已恢复历史，旧的持续事件必须保留以便重启去重。
+    alerts.resolve("pool_empty", "pool", now=1)
+    alerts.record(rule="task_failed", severity="warning", scope="growth",
+                  message="still active", now=0)
     alerts.record(rule="pool_empty", severity="critical", scope="pool",
                   message="x", now=int(time.time()))
     report = RetentionTask(StatsCollector(db), retention_days=90,
                            alerts=alerts).run_once()
     assert report["purged_alerts"] == 1
-    assert len(alerts.recent()) == 1
+    assert len(alerts.recent()) == 2
+    assert alerts.count_unresolved() == 2
 
 def test_retention_without_alerts_reports_zero(repo):
     _credentials, db = repo
