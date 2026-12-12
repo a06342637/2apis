@@ -342,10 +342,10 @@ class Settings(BaseSettings):
     alert_feishu_webhook_url: str = ""
     alert_slack_webhook_url: str = ""
     alert_interval_minutes: int = 5         # 评估周期（分钟），下限 1
-    alert_silence_minutes: int = 30         # 同一 (规则, 对象) 的静默窗（分钟）
+    alert_silence_minutes: int = 30         # 兼容旧配置；持续事件始终只提醒一次
     # 告警迟滞：连续命中 N 轮才告警、连续 M 轮未命中才确认恢复。
     # for_ticks=1 等价于不做进入迟滞（保持向后兼容的默认）；clear_ticks=2
-    # 避免单轮抖动就把告警撤掉。恢复通知会写 alert_events.resolved_at 并外推。
+    # 避免单轮抖动就把告警撤掉。恢复只写 alert_events.resolved_at，不外推。
     alert_for_ticks: int = 1
     alert_clear_ticks: int = 2
     # 池耗尽：ready 少于该值即告警（0 关闭该规则）
@@ -353,7 +353,7 @@ class Settings(BaseSettings):
     # 任务连续失败：连续失败达到该次数即告警（0 关闭该规则）
     alert_task_failures: int = 3
     # token 临近到期：剩余时间少于该小时数即告警（0 关闭该规则）
-    alert_token_expiry_hours: int = 24
+    alert_token_expiry_hours: int = 1
     # 上游错误率骤升：统计窗内失败占比超过该值、且样本数足够时告警（0 关闭）
     alert_error_rate_threshold: float = 0.5
     alert_error_rate_min_requests: int = 20

@@ -386,16 +386,16 @@ HOT_SETTINGS: tuple[HotSetting, ...] = (
     HotSetting("alert_interval_minutes", int, "运维告警周期（分钟）",
                "后台评估九类规则的一轮间隔；下限 1 分钟。", minimum=1,
                task="alert", section="基础与迟滞", floor=1),
-    HotSetting("alert_silence_minutes", int, "告警静默窗（分钟）",
-               "同一条告警（规则 + 对象）在该窗口内只落库/推送一次，避免持续"
-               "状态每轮刷屏；0 关闭静默（每轮都报）。", minimum=0, task="alert",
+    HotSetting("alert_silence_minutes", int, "告警静默窗（分钟，兼容旧配置）",
+               "保留旧配置兼容；所有运维告警现按同一未恢复事件只提醒一次，"
+               "不再按静默窗重复推送，设为 0 也不会每轮重复提醒。", minimum=0, task="alert",
                section="基础与迟滞"),
     HotSetting("alert_for_ticks", int, "告警进入迟滞（连续命中轮数）",
                "同一条告警连续命中这么多轮才真正告警（滤掉单轮毛刺）；"
                "1 = 不迟滞、首轮即报。", minimum=1, task="alert", section="基础与迟滞", floor=1),
     HotSetting("alert_clear_ticks", int, "告警恢复迟滞（连续未命中轮数）",
-               "告警中的条目连续这么多轮不再命中才确认恢复（写 resolved_at "
-               "并外推恢复通知），避免单轮抖动误撤。", minimum=1,
+               "告警中的条目连续这么多轮不再命中才确认恢复（仅更新 resolved_at，"
+               "不另推恢复通知），避免单轮抖动误撤。", minimum=1,
                task="alert", section="基础与迟滞", floor=1),
     HotSetting("alert_pool_ready_min", int, "池耗尽阈值（可用数）",
                "凭证池可用数少于该值时告警（服务活着但用不了）；0 关闭该规则。",

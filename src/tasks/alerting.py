@@ -1,4 +1,4 @@
-"""运维告警后台任务：四类规则 + webhook 推送 + 站内记录。
+"""运维告警后台任务：规则评估 + webhook 推送 + 站内记录。
 
 语义（与用户确认的范围一致）：
 
@@ -17,20 +17,14 @@
 - **Webhook**：配置 `ALERT_WEBHOOK_URL` 时 POST JSON；留空只留站内记录。
   多个地址用逗号分隔，全部成功才算 delivered。
 
-为什么要静默窗：评估每 N 分钟一轮，而池耗尽 / token 到期这类状态会持续存在。
-没有静默窗就会每轮落一行、每轮推一次，把记录和群聊都刷屏。同一条
-`(rule, scope)` 在静默窗内只落库一次；窗口过后若仍命中，再报一次（提醒还在）。
-签到失败单独按北京时间自然日去重：每条凭证当天只新增一次告警，即使已恢复或重启。
+同一持续事件只提醒一次：以 `(rule, scope)` 的未恢复记录去重，持续命中不再
+落库或外发，跨静默窗、进程重启、查看页面或刷新均不重报。Token 到期时间变化视为新
+事件；签到失败还保留北京时间自然日去重，恢复后当天也不再新增提醒。
 
-为什么要迟滞（`for_ticks` / `clear_ticks`）：单轮采样可能只是毛刺（一次探测
-超时、一轮统计窗口内的偶发 5xx）。**连续 N 轮命中**才认为真的出事、才告警；
-**连续 M 轮不再命中**才认为恢复、才解除并推一条恢复通知。迟滞状态是**进程内**
-的（与签到去重、静默窗同范式）：重启后需要重新累积命中轮数，不编造重启前的
-连续计数。
-
-恢复通知：确认恢复时给该 `(rule, scope)` 最近一条告警写上 `resolved_at`（同一
-行，不新落一行——「告警 + 恢复」是一个事件的两端），并外推一条 webhook
-（body 带 `status: "resolved"`）。未配置 webhook 时只写库。
+迟滞（`for_ticks` / `clear_ticks`）：连续 N 轮命中才首次告警，连续 M 轮未命中
+才确认恢复。计数进程内维护，重启重新累积；未恢复事件从数据库重建。
+恢复只更新原记录的 `resolved_at`，不新增站内记录、不外发恢复提醒；确认恢复后
+后续新事件可以再次首次告警。外发失败留存投递错误，不自动重试持续事件。
 
 签名：webhook 请求带 `X-Coding2API-Signature: sha256=<HMAC-SHA256(APP_SECRET, body)>`，
 **恒开**（不设开关——收端要么校验要么忽略，服务端多一个开关只会多一种「以为
@@ -432,7 +426,7 @@ def evaluate_alerts(
 
 
 class AlertTask:
-    """运维告警一轮：收集信号 → 判规则 → 迟滞确认 → 静默去重 → 落库 + 推送。
+    """运维告警一轮：收集信号 → 判规则 → 迟滞确认 → 事件去重 → 落库 + 推送。
 
     全部依赖可注入（取值器用零参 callable，热更配置每轮现读）。`now` 与
     `client` 供测试注入固定时钟与 httpx.MockTransport。
@@ -459,7 +453,7 @@ class AlertTask:
         slack_url: Callable[[], str] = lambda: "",
         pool_ready_min: Callable[[], int] = lambda: 1,
         task_failures: Callable[[], int] = lambda: 3,
-        token_expiry_hours: Callable[[], int] = lambda: 24,
+        token_expiry_hours: Callable[[], int] = lambda: 1,
         error_rate_threshold: Callable[[], float] = lambda: 0.5,
         error_rate_min_requests: Callable[[], int] = lambda: 20,
         error_rate_window_minutes: Callable[[], int] = lambda: 15,
@@ -517,7 +511,7 @@ class AlertTask:
         self._now = now or (lambda: int(time.time()))
         # 迟滞状态机（进程内）：dedup_key → 连续命中轮数；
         # dedup_key → 连续未命中轮数（仅对「告警中」的 key 累积）；
-        # dedup_key → 当前处于告警中的 Alert（含重建的历史行，供恢复通知取文案）。
+        # dedup_key → 当前处于告警中的 Alert（含重建的历史行，供恢复更新定位）。
         self._streak: dict[str, int] = {}
         self._clear_streak: dict[str, int] = {}
         # 从库重建「告警中」集合：同一 (rule, scope) 取最后一行为准（后写的
@@ -598,16 +592,14 @@ class AlertTask:
         return [{**row, "remaining": int(row["token_expires_at"]) - now} for row in rows]
 
     async def _dispatch(self, alerts: list[Alert], now: int) -> dict[str, Any]:
-        """迟滞确认 → 静默去重 → 逐条落库 + 推送；返回本轮摘要。
+        """迟滞确认 → 事件去重 → 逐条落库 + 推送；返回本轮摘要。
 
         - **进入迟滞**：同一 `(rule, scope)` 连续命中 `for_ticks` 轮才真正告警，
           之前的轮次只累加计数（记 `pending`，不落库不推送）。
-        - **静默窗**：已在告警中的条目在静默窗内不重复落库/推送；签到失败按自然日，
-          不因恢复而清除当天的告警记录。
-        - **恢复迟滞**：告警中的条目连续 `clear_ticks` 轮未再命中才确认恢复，
-          写 `resolved_at` 并外推一条 `status="resolved"` 通知。
+        - **事件去重**：未恢复的同一 `(rule, scope)` 只提醒一次；token 到期
+          时间变化可首次提醒新事件。签到另按自然日去重，不因恢复清除当天记录。
+        - **恢复迟滞**：连续 `clear_ticks` 轮未命中后只写 `resolved_at`，不外发。
         """
-        silence = max(0, self._silence_minutes()) * 60
         today = day_start(now)
         for_ticks = max(1, self._for_ticks())
         clear_ticks = max(1, self._clear_ticks())
@@ -622,16 +614,22 @@ class AlertTask:
             if self._streak[key] < for_ticks:
                 pending += 1
                 continue
+            active = self._active.get(key)
+            if (active is not None
+                    and (alert.rule != "token_expiring"
+                         or active.detail.get("token_expires_at")
+                         == alert.detail.get("token_expires_at"))):
+                suppressed += 1
+                continue
             if alert.rule == "checkin_failing":
                 last = self._alerts.last_ts(alert.rule, alert.scope)
                 if last is not None and last >= today:
                     suppressed += 1
                     continue
-            elif key in self._active:
-                last = self._alerts.last_ts(alert.rule, alert.scope)
-                if last is not None and silence > 0 and now - last < silence:
-                    suppressed += 1
-                    continue
+            if active is not None:
+                # Token 到期时间变化：结束旧事件，再记录新事件，恢复不另行通知。
+                self._alerts.resolve(active.rule, active.scope, now)
+                resolved += 1
             ok, error = await self._deliver(alert, now, status="firing")
             self._alerts.record(
                 rule=alert.rule, severity=alert.severity, scope=alert.scope,
@@ -644,7 +642,7 @@ class AlertTask:
             if ok:
                 delivered += 1
 
-        # 告警中但本轮未命中 → 累积恢复轮数，确认后解除并外推恢复通知
+        # 告警中但本轮未命中 → 累积恢复轮数，确认后只更新原记录，不重复提醒
         for key in list(self._active):
             if key in seen:
                 continue
@@ -655,10 +653,7 @@ class AlertTask:
             alert = self._active.pop(key)
             self._clear_streak.pop(key, None)
             self._alerts.resolve(alert.rule, alert.scope, now)
-            ok, _error = await self._deliver(alert, now, status="resolved")
             resolved += 1
-            if ok:
-                delivered += 1
 
         # 尚未确认告警、本轮又不再命中的 key：连击清零（下次重新累积）
         for key in list(self._streak):

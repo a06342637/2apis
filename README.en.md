@@ -502,10 +502,10 @@ Nine rules feed `alert_events` (`/alerts`, admin only):
 | `channel_dead` | a channel's requests in the window reach the threshold with **zero successes** (catches a whole channel dying, which fallback would dilute) |
 | `checkin_failing` | the last N check-in rounds for one credential all failed (covers "task succeeded, upstream said no") |
 
-- **Silence window**: one DB row / push per `(rule, object)` per window.
-- **Hysteresis**: alert after N consecutive hits, resolve after M consecutive misses; resolving stamps `resolved_at` on all open rows for that `(rule, object)` and emits a `status="resolved"` webhook.
+- **Incident deduplication**: one DB row / first push per unresolved `(rule, object)` incident, across evaluation windows, days and restarts. A changed token expiry starts a new incident; check-in failures also keep the once-per-credential-per-Beijing-day limit. Token expiry alerts default to one hour; existing environment/runtime overrides are not overwritten.
+- **Hysteresis**: alert after N consecutive hits, resolve after M consecutive misses; resolving only stamps `resolved_at` on open rows for that `(rule, object)`, without another notification. A genuinely new incident after recovery may notify again.
 - **Multiple sinks**: generic webhook (full JSON + signature), Feishu bot and Slack incoming webhook may be configured together; one failing does not block the others but marks delivery as failed overall.
-- **Self-healing**: hysteresis counters live in-process, "which alerts are open" is rebuilt from the DB. Manual *Mark resolved* needs admin + CSRF + audit. Retention matches details (90 days).
+- **Self-healing**: hysteresis counters live in-process, "which alerts are open" is rebuilt from the DB. Manual *Mark resolved* needs admin + CSRF + audit and explicitly closes an incident. Retention prunes only resolved history (90 days), preserving open incidents for deduplication. Failed external delivery is recorded but not repeatedly attempted while the incident persists. User-action feedback and live request streams are unchanged.
 
 ### Backup and restore
 
@@ -560,12 +560,12 @@ The authoritative list is `src/config.py`; every item is passed through `docker-
 | `ALERT_FEISHU_WEBHOOK_URL` | empty | Feishu bot (`msg_type=text`), same URL validation |
 | `ALERT_SLACK_WEBHOOK_URL` | empty | Slack incoming webhook (`{text}`), same URL validation |
 | `ALERT_INTERVAL_MINUTES` | `5` | Alert evaluation period |
-| `ALERT_SILENCE_MINUTES` | `30` | Silence window per `(rule, object)`; `0` disables |
+| `ALERT_SILENCE_MINUTES` | `30` | Legacy compatibility setting; unresolved incidents no longer repeat, including when set to `0` |
 | `ALERT_FOR_TICKS` | `1` | Hits before alerting |
 | `ALERT_CLEAR_TICKS` | `2` | Misses before resolving |
 | `ALERT_POOL_READY_MIN` | `1` | Pool-empty threshold; `0` disables |
 | `ALERT_TASK_FAILURES` | `3` | Consecutive task failure threshold; `0` disables |
-| `ALERT_TOKEN_EXPIRY_HOURS` | `24` | Token remaining-hours threshold; `0` disables |
+| `ALERT_TOKEN_EXPIRY_HOURS` | `1` | Token remaining-hours threshold; `0` disables; existing overrides remain effective |
 | `ALERT_ERROR_RATE_THRESHOLD` | `0.5` | Error-rate threshold; `0` disables |
 | `ALERT_ERROR_RATE_MIN_REQUESTS` | `20` | Minimum samples |
 | `ALERT_ERROR_RATE_WINDOW_MINUTES` | `15` | Error-rate window |

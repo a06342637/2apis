@@ -477,7 +477,7 @@ PRAGMA foreign_keys = ON;   -- 库里没有外键，关系全在应用层校验
 | 数据库备份 | 每 `BACKUP_INTERVAL_MINUTES`（1440） | `VACUUM INTO` + `integrity_check`，保留 `BACKUP_KEEP`（7） |
 | 渠道模型列表刷新 | 每 `MODEL_CATALOG_MINUTES`（30） | 兜底重拉（TTL + 逐渠道 publish + 落盘） |
 | 模型目录刷新 | 每 `OPENROUTER_CATALOG_MINUTES`（1440） | 拉 OpenRouter → 三张表 → 落盘 |
-| 运维告警 | 每 `ALERT_INTERVAL_MINUTES`（5） | 九类规则；命中落 `alert_events` + webhook；静默窗去重 |
+| 运维告警 | 每 `ALERT_INTERVAL_MINUTES`（5） | 九类规则；同一未恢复事件仅首次落 `alert_events` + webhook，恢复只更新记录；清理保留未恢复事件 |
 | 上游状态聚合 | 每 `UPSTREAM_STATUS_MINUTES`（5） | 并发抓状态 → 归一 → 原子替换内存快照；整轮永不抛 |
 | 模型主动探活 | 每 `MODEL_PROBE_MINUTES`（0 关闭） | 只探仍被 blocked 的 (渠道, 模型)，`max_tokens=16` |
 

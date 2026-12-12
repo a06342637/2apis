@@ -1963,10 +1963,15 @@ class AlertRepository:
         return cursor.rowcount
 
     def prune(self, *, keep_days: int, now: int | None = None) -> int:
-        """删除超过保留期的告警（与 usage_events / 审计同一保留策略入口）。"""
+        """只删除超过保留期的已恢复告警，返回删除行数。
+
+        未恢复事件也是状态机重启后的去重依据，不能随历史保留期清掉。
+        """
         cutoff = _now(now) - keep_days * 86400
         with self._db.transaction() as conn:
-            cursor = conn.execute("DELETE FROM alert_events WHERE ts < ?", (cutoff,))
+            cursor = conn.execute(
+                "DELETE FROM alert_events WHERE ts < ? AND resolved_at IS NOT NULL",
+                (cutoff,))
         return cursor.rowcount
 
 
