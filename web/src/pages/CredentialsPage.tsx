@@ -5,7 +5,7 @@ import { useSearchParams } from "react-router-dom";
 import { api } from "../api/client";
 import { useCredentialGroups, useCredentials, useQueryClient } from "../api/hooks";
 import { useDisplayModels } from "../api/modelDisplay";
-import type { BatchDeleteAction, Credential, Provider } from "../api/types";
+import type { BatchDeleteAction, BatchResult, Credential, Provider } from "../api/types";
 import { PROVIDER_LABEL, providerLabel, providerRank } from "../api/providers";
 import { groupModelsByProvider } from "../components/ModelPicker";
 import { PageHeader } from "../components/PageHeader";
@@ -44,6 +44,38 @@ import { deliverCredentialExport, type CredentialExportMode } from "./credential
  * 组头、表格行、抽屉、筛选条、批量条与对话框都拆在 `pages/credentials/` 下，
  * 这里保留 hook 的调用顺序与请求时机不变。
  */
+const BATCH_MAX_IDS = 200;
+
+async function runChunkedBatch(
+  action: BatchResult["action"],
+  ids: string[],
+  execute: (chunk: string[]) => Promise<BatchResult>,
+  onChunkDone?: (chunkResult: BatchResult) => void,
+): Promise<BatchResult> {
+  if (ids.length <= BATCH_MAX_IDS) {
+    const single = await execute(ids);
+    onChunkDone?.(single);
+    return single;
+  }
+  const merged: BatchResult = { action, total: 0, succeeded: 0, failed: 0, results: [] };
+  let skipped = 0;
+  let hasSkipped = false;
+  for (let offset = 0; offset < ids.length; offset += BATCH_MAX_IDS) {
+    const part = await execute(ids.slice(offset, offset + BATCH_MAX_IDS));
+    onChunkDone?.(part);
+    merged.total += part.total;
+    merged.succeeded += part.succeeded;
+    merged.failed += part.failed;
+    if (part.skipped !== undefined) {
+      skipped += part.skipped;
+      hasSkipped = true;
+    }
+    merged.results.push(...part.results);
+  }
+  if (hasSkipped) merged.skipped = skipped;
+  return merged;
+}
+
 export function CredentialsPage() {
   const session = useSessionContext();
   // 默认 created_at 升序（与后端一致）；额度 / 健康度等数值列首点降序
@@ -331,7 +363,11 @@ export function CredentialsPage() {
     if (ids.length === 0) return;
     setBusy(true);
     try {
-      const result = await api.batchCredentials(button.action, ids, button.enabled);
+      const result = await runChunkedBatch(
+        button.action,
+        ids,
+        (chunk) => api.batchCredentials(button.action, chunk, button.enabled),
+      );
       const tone = result.failed || result.skipped ? "warn" : "ok";
       push({
         tone,
@@ -389,7 +425,10 @@ export function CredentialsPage() {
         tokens[row.id] = row.quota_zero_token;
       }
     }
-    setConfirmBatchDelete({ action, ids: selectedIds.map((row) => row.id), tokens });
+    const ids = action === "delete_disabled"
+      ? selectedIds.filter((row) => row.disabled).map((row) => row.id)
+      : selectedIds.map((row) => row.id);
+    setConfirmBatchDelete({ action, ids, tokens });
   };
 
   const deleteSelected = async () => {
@@ -400,19 +439,38 @@ export function CredentialsPage() {
     if (!ids.length) return;
     deleteInFlight.current = true;
     setBusy(true);
+    const requested = new Set(ids);
+    const deleted = new Set<string>();
     try {
-      const result = confirmBatchDelete.action === "delete_zero"
-        ? await api.deleteZeroCredentials(ids, confirmBatchDelete.tokens)
-        : await api.batchCredentials("delete", ids);
-      const requested = new Set(ids);
-      const deleted = new Set(result.results.filter((row) => row.ok && requested.has(row.id))
-        .map((row) => row.id));
+      const result = await runChunkedBatch(
+        confirmBatchDelete.action,
+        ids,
+        (chunk) => {
+          if (confirmBatchDelete.action === "delete_zero") {
+            const chunkTokens: Record<string, string> = {};
+            for (const id of chunk) {
+              if (id in confirmBatchDelete.tokens) chunkTokens[id] = confirmBatchDelete.tokens[id];
+            }
+            return api.deleteZeroCredentials(chunk, chunkTokens);
+          }
+          return api.batchCredentials(confirmBatchDelete.action, chunk);
+        },
+        (part) => {
+          for (const row of part.results) {
+            if (row.ok && requested.has(row.id)) deleted.add(row.id);
+          }
+        },
+      );
       setSelected((previous) => new Set([...previous].filter((id) => !deleted.has(id))));
       setConfirmBatchDelete(null);
       push({ tone: result.failed || result.skipped ? "warn" : "ok", testId: "credentials-batch-result",
         content: <BatchToastContent result={result} names={credentialNames} done="已删除" /> });
       void refresh();
     } catch (caught) {
+      if (deleted.size > 0) {
+        setSelected((previous) => new Set([...previous].filter((id) => !deleted.has(id))));
+        void refresh();
+      }
       showError(errorText(caught, "批量删除失败"));
     } finally {
       deleteInFlight.current = false;
@@ -576,7 +634,11 @@ export function CredentialsPage() {
                 onRun={(button) => void runBatch(button)}
                 onExport={(mode) => void exportSelected(mode)}
                 confirmingDelete={confirmBatchDelete?.action ?? null}
-                candidateCount={confirmBatchDelete ? Object.keys(confirmBatchDelete.tokens).length : 0}
+                candidateCount={confirmBatchDelete
+                  ? (confirmBatchDelete.action === "delete_zero"
+                    ? Object.keys(confirmBatchDelete.tokens).length
+                    : confirmBatchDelete.ids.length)
+                  : 0}
                 onDelete={prepareDelete}
                 onConfirmDelete={() => void deleteSelected()}
                 onCancelDelete={() => setConfirmBatchDelete(null)}

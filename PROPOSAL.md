@@ -1,5 +1,11 @@
 # Neon2API 设计文档
 
+## Neon2API v0.1.59 Miora 工具重试漏洞修复、错误归因修正与禁用账号直删
+
+- **修复 `refusal` 重试绕过工具拦截自愈循环**：`MioraClient._stream_session` 将 `retry_refusal` 合并回同一 `while True` 重试循环内（单次请求仍最多触发一次 `refusal` 重试），保留 `buffer_for_retry=can_retry` 与 `MioraCloudToolBlocked` / `MioraToolResponseError` 捕获，避免先遇 `stop_reason=refusal` 后再遇云端原生工具拦截时直接逃逸报错。
+- **修正非限流软错误误标为「额度耗尽」**：`executor._failure_type` 在进入 `ErrKind.SOFT -> rate_limit` 前，将有余额零进展拒单（`_ZeroProgressTurnFailure`）归类为 `upstream_incomplete_response`，将流式超时（`_StreamTimeout`）归类为对应的 `upstream_first_event_timeout` / `upstream_idle_timeout`，并将上游 5xx HTTP 软失败归类为 `upstream_error`；真实 429 限流与零余额 `_CreditExhaustedTurn` 保持 `rate_limit`。
+- **凭证批量「删除禁用账号」与超 200 账号自动分片**：凭证管理页删除菜单在「无额度账号删除」下方新增「删除禁用账号」（`action="delete_disabled"`），不复查上游、原子删除 `disabled=1` 凭证并清模型冷却（保留未禁用账号、operator + CSRF + 审计）；前端批量删除与批量操作在选中超过 `200` 个账号时自动按每批 `200` 条顺序分片提交并汇总结果，解决全选大渠道后报错 `too many credentials (max 200)`。
+
 ## Neon2API v0.1.58 全部告警删除与阅读确认
 
 - **删除全部分页通知**：`POST /api/alerts/delete-all` 在管理员权限、CSRF 与审计保护下，幂等清空所有分页的可见告警。界面提供数量、删除范围和不可撤销确认，删除成功后重置页码并刷新告警列表与未读角标。

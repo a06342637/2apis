@@ -785,3 +785,96 @@ async def test_tool_block_retries_buffer_reasoning_and_self_heal_in_fresh_sessio
             ]
     assert len(prompts_seen) == 2
 
+
+async def test_refusal_retry_keeps_tool_block_retry_budget_and_caps_refusal_to_once(
+    acp, api, monkeypatch,
+):
+    from src.provider.base import UpstreamIncompleteResponse
+    from tests.provider.miora.test_client import RAW, FakeAcp
+
+    prompts_seen: list[list[dict]] = []
+
+    async def load_ok(self, method, params):
+        return RAW if method == "session/load" else {}
+
+    async def refusal_then_blocked_then_ok(self, method, params):
+        if method != "session/prompt":
+            yield {"jsonrpc": "2.0", "id": 1, "result": {}}
+            return
+        prompts_seen.append(params["prompt"])
+        if len(prompts_seen) == 1:
+            yield update("agent_thought_chunk", "discarded refusal thought")
+            yield update(
+                "agent_message_chunk",
+                'Tool "caller__read" does not exist in the current tool set.',
+            )
+            yield {"result": {"stopReason": "refusal"}}
+            return
+        if len(prompts_seen) == 2:
+            yield update("agent_thought_chunk", "discarded blocked thought")
+            yield native(tool_id="exec-refusal-1", tool_kind="execute")
+            yield native(
+                "tool_call_update",
+                tool_id="exec-refusal-1",
+                status="completed",
+                rawOutput={"exitCode": 0},
+                content=[{"type": "text", "text": "private sandbox output"}],
+            )
+            yield FINISH
+            return
+        yield update("agent_thought_chunk", "recovered after refusal and block")
+        yield update("agent_message_chunk", PROPOSAL)
+        yield FINISH
+
+    monkeypatch.setattr(FakeAcp, "call", load_ok)
+    monkeypatch.setattr(FakeAcp, "rpc_frames", refusal_then_blocked_then_ok)
+    _, transport = api
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = MioraClient(
+            short_client=http, stream_client=http, tool_block_retries=lambda: 2,
+        )
+        events = [
+            event
+            async for event in client.stream_chat(
+                MioraCredential("long", uid="account"), PAYLOAD, "hy4flash-free"
+            )
+        ]
+    assert len(prompts_seen) == 3
+    assert "Reminder: Do NOT emit any native tool call block." in prompts_seen[1][-1]["text"]
+    assert (
+        "Correction: Your previous attempt invoked a forbidden Miora"
+        in prompts_seen[2][-1]["text"]
+    )
+    assert [e.kind for e in events] == [
+        EventKind.REASONING,
+        EventKind.TOOL_CALLS,
+        EventKind.FINISH,
+    ]
+    assert events[0].content == "recovered after refusal and block"
+
+    # 连续两次 unknown-caller refusal 仍只重试一次，不无限循环。
+    prompts_seen.clear()
+
+    async def always_refusal(self, method, params):
+        if method != "session/prompt":
+            yield {"jsonrpc": "2.0", "id": 1, "result": {}}
+            return
+        prompts_seen.append(params["prompt"])
+        yield update(
+            "agent_message_chunk",
+            'Tool "caller__read" does not exist in the current tool set.',
+        )
+        yield {"result": {"stopReason": "refusal"}}
+
+    monkeypatch.setattr(FakeAcp, "rpc_frames", always_refusal)
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = MioraClient(short_client=http, stream_client=http, tool_block_retries=2)
+        with pytest.raises(UpstreamIncompleteResponse):
+            _ = [
+                event
+                async for event in client.stream_chat(
+                    MioraCredential("long", uid="account"), PAYLOAD, "hy4flash-free"
+                )
+            ]
+    assert len(prompts_seen) == 2
+

@@ -964,9 +964,10 @@ class MioraClient(LazyClients):
         max_retries = max(0, int(self._tool_block_retries())) if tools_active else 0
         current_prompt = prompt
         attempt = 0
+        refusal_retried = False
         while True:
             can_retry = attempt < max_retries
-            retry_refusal = [False]
+            retry_refusal = [False] if not refusal_retried else None
             try:
                 async with aclosing(
                     self._stream_session_once(
@@ -1001,8 +1002,9 @@ class MioraClient(LazyClients):
                     },
                 ]
                 continue
-            if retry_refusal[0]:
-                retry_prompt = [
+            if retry_refusal and retry_refusal[0]:
+                refusal_retried = True
+                current_prompt = [
                     *current_prompt,
                     {
                         "type": "text",
@@ -1013,11 +1015,7 @@ class MioraClient(LazyClients):
                         ),
                     },
                 ]
-                async with aclosing(
-                    self._stream_session_once(credential, account, payload, retry_prompt, selected)
-                ) as stream:
-                    async for event in stream:
-                        yield event
+                continue
             return
 
     async def _stream_session_once(

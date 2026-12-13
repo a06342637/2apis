@@ -716,7 +716,7 @@ export interface CheckinResult {
 }
 
 /** 批量动作：与后端 `BATCH_ACTIONS` 同口径（只收已有单条端点的动作）。 */
-export type BatchDeleteAction = "delete" | "delete_zero";
+export type BatchDeleteAction = "delete" | "delete_zero" | "delete_disabled";
 export type BatchAction = "probe" | "toggle" | "checkin" | "revive" | BatchDeleteAction;
 
 /**

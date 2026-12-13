@@ -40,6 +40,7 @@ from ..provider.base import (
     Event,
     EventKind,
     Model,
+    UpstreamHTTPError,
     UpstreamIncompleteResponse,
     UpstreamProtocolViolation,
     UpstreamReloginRequired,
@@ -3833,19 +3834,17 @@ def _dead_as_credit(*, quota_exhausted: bool) -> ErrKind:
 
 def _stream_error_type(error: Exception | None, *,
                        quota_exhausted: bool = False) -> str:
-    """流已开始后的失败类型：流式超时单独成类，其余沿用通用映射。
+    """流已开始后的失败类型：与轮换耗尽共用 `_failure_type` 精确分流。
 
     `_StreamTimeout.kind()` 是 SOFT（冷却口径），但统计页要把「上游首字超时」
-    与「上游流中断」分开看（A1 验收），所以这里先按异常类型分流，再落到
-    `_error_type_for`。三个取值都在 collector 的受控白名单里。
+    与「上游流中断」分开看（A1 验收），因此 `_failure_type` 统一先按异常类型
+    分流，再落到 `_error_type_for`。三个取值都在 collector 的受控白名单里。
 
     `quota_exhausted` 与 `_credit_if_exhausted` 同一判据：收尾行（调用方在
     DEAD/CREDIT 未落尝试行时补的失败明细）必须与尝试行的归因一致，否则同一次
     请求会出现「第一次记 credential_unavailable、收尾记 rate_limit」的矛盾
     （见 `_dead_as_credit`）。
     """
-    if isinstance(error, _StreamTimeout):
-        return error.error_code
     kind = _classify(error) if error is not None else None
     return _failure_type(kind, error, quota_exhausted=quota_exhausted)
 
@@ -3859,13 +3858,19 @@ def _failure_type(kind: ErrKind | None, error: Exception | None = None, *,
     归因面板若都记 `upstream_timeout`，运维会去排查上游（实测 2026-11-05
     睡眠唤醒后六渠道同时 ENOTFOUND，面板全显示「上游超时」）。传输异常随后
     在 SOFT 之前兜住：`upstream_timeout` 而不是 `rate_limit`。
+
+    有余额但上游零进展拒单（`_ZeroProgressTurnFailure`）、流式超时（`_StreamTimeout`）
+    与上游 5xx HTTP 软失败（如 ACP 502）虽借 SOFT 做短冷却与换号，但绝不是
+    额度耗尽，必须在进入 `_error_type_for(ErrKind.SOFT)` 前分流到真实类型。
     """
     if isinstance(error, ServicePaused):
         return "service_paused"
     if isinstance(error, InvalidRequest):
         return "invalid_request"
-    if isinstance(error, (UpstreamUploadTimeout, UpstreamUploadTooLarge)):
+    if isinstance(error, (UpstreamUploadTimeout, UpstreamUploadTooLarge, _StreamTimeout)):
         return error.error_code
+    if isinstance(error, _ZeroProgressTurnFailure):
+        return "upstream_incomplete_response"
     if isinstance(error, UpstreamTurnFailure) and error.error_code in (
         "upstream_tool_blocked", "upstream_invalid_tool_response", "upstream_incomplete_response",
         "upstream_empty_response",
@@ -3875,6 +3880,8 @@ def _failure_type(kind: ErrKind | None, error: Exception | None = None, *,
         return "network_error"
     if _is_transport_error(error):
         return "upstream_timeout"
+    if kind is ErrKind.SOFT and isinstance(error, UpstreamHTTPError) and error.status >= 500:
+        return "upstream_error"
     if kind is ErrKind.DEAD:
         kind = _dead_as_credit(quota_exhausted=quota_exhausted)
     return _error_type_for(kind) if kind else "upstream_protocol"

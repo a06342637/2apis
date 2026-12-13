@@ -26,10 +26,11 @@ export function BatchToastContent({
   return (
     <div className="space-y-1">
       <div className="font-medium">
-        {result.action === "delete_zero"
+        {result.action === "delete_zero" || result.action === "delete_disabled"
           ? `已删除 ${result.succeeded} 个，跳过 ${result.skipped ?? 0} 个`
           : `${done}：成功 ${result.succeeded} / ${result.total}`}
-        {result.action !== "delete_zero" && !!result.skipped && `，跳过 ${result.skipped}`}
+        {result.action !== "delete_zero" && result.action !== "delete_disabled"
+          && !!result.skipped && `，跳过 ${result.skipped}`}
         {result.failed > 0 && `，失败 ${result.failed}`}
       </div>
       {failures.length > 0 && (
@@ -41,7 +42,8 @@ export function BatchToastContent({
             </li>
           ))}
           {failures.length > 5 && (
-            <li>另有 {failures.length - 5} 条{result.action === "delete_zero" ? "未删除"
+            <li>另有 {failures.length - 5} 条{result.action === "delete_zero" || result.action === "delete_disabled"
+              ? "未删除"
               : result.skipped ? "未执行成功" : "失败"}</li>
           )}
         </ul>

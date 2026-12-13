@@ -186,11 +186,20 @@ export function BatchActionBar({
                   <span className="text-xs text-destructive" data-testid="batch-delete-question">
                     {confirmingDelete === "delete_zero"
                       ? `已选 ${selectedCount} 个，其中 ${candidateCount} 个曾实测为零。逐个复查，只删除仍为零的账号，其余保留。`
-                      : `确认删除选中的 ${selectedCount} 个凭证？`}
+                      : confirmingDelete === "delete_disabled"
+                        ? (candidateCount > 0
+                          ? `已选 ${selectedCount} 个，其中 ${candidateCount} 个已禁用。直接删除这些已禁用账号（不复查上游），其余保留。`
+                          : `已选 ${selectedCount} 个，其中没有已禁用的账号。`)
+                        : `确认删除选中的 ${selectedCount} 个凭证？`}
                   </span>
-                  <Button size="sm" variant="danger" disabled={busy}
+                  <Button size="sm" variant="danger"
+                    disabled={busy || (confirmingDelete === "delete_disabled" && candidateCount === 0)}
                     data-testid="batch-delete-confirm" onClick={onConfirmDelete}>
-                    {confirmingDelete === "delete_zero" ? "确认复查并删除" : `确认删除 ${selectedCount} 个凭证`}
+                    {confirmingDelete === "delete_zero"
+                      ? "确认复查并删除"
+                      : confirmingDelete === "delete_disabled"
+                        ? `确认删除 ${candidateCount} 个禁用账号`
+                        : `确认删除 ${selectedCount} 个凭证`}
                   </Button>
                   <Button size="sm" variant="ghost" disabled={busy}
                     data-testid="batch-delete-cancel" onClick={onCancelDelete}>
@@ -206,6 +215,7 @@ export function BatchActionBar({
                   <DropdownMenuContent align="start" className="min-w-40">
                     <DropdownMenuItem onSelect={() => onDelete("delete")}>批量删除</DropdownMenuItem>
                     <DropdownMenuItem onSelect={() => onDelete("delete_zero")}>无额度账号删除</DropdownMenuItem>
+                    <DropdownMenuItem onSelect={() => onDelete("delete_disabled")}>删除禁用账号</DropdownMenuItem>
                   </DropdownMenuContent>
                 </DropdownMenu>}
                 <Button

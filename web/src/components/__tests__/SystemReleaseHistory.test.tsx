@@ -31,11 +31,11 @@ describe("SystemReleaseHistory", () => {
   it("包含 v0.1.1 起每次发布，且不重复或留空", () => {
     const versions = RELEASE_NOTES.map(({ version }) => version);
     expect(new Set(versions).size).toBe(versions.length);
-    for (let patch = 1; patch <= 58; patch += 1) {
+    for (let patch = 1; patch <= 59; patch += 1) {
       if (patch !== 47) expect(versions).toContain(`0.1.${patch}`);
     }
     expect(versions).not.toContain("0.1.47");
-    expect(versions).toHaveLength(57);
+    expect(versions).toHaveLength(58);
     expect(RELEASE_NOTES.filter(({ published }) => published === false).map(({ version }) => version))
       .toEqual(["0.1.57"]);
     expect(RELEASE_NOTES.every(({ title, changes, categories }) =>
@@ -63,18 +63,20 @@ describe("SystemReleaseHistory", () => {
     const series = seriesLabel.closest("details")!;
     expect(series).toHaveAttribute("open");
     const subgroups = within(series).getAllByTestId("release-subgroup");
-    expect(subgroups[0]).toHaveTextContent("v0.1.56 – v0.1.58");
+    expect(subgroups[0]).toHaveTextContent("v0.1.56 – v0.1.59");
     expect(subgroups[1]).toHaveTextContent("v0.1.51 – v0.1.55");
     expect(subgroups[2]).toHaveTextContent("v0.1.46 – v0.1.50");
     expect(subgroups.at(-1)).toHaveTextContent("v0.1.1 – v0.1.5");
     expect(within(subgroupLabel.closest("details")!).getByText("含当前版本")).toBeInTheDocument();
 
     const rows = within(series).getAllByTestId("release-item");
-    expect(rows[0]).toHaveTextContent("v0.1.58");
-    expect(rows[0]).toHaveTextContent("告警全部删除、十条分页与阅读确认");
-    expect(rows[1]).toHaveTextContent("v0.1.57");
-    expect(rows[1]).toHaveTextContent("未独立发布，合并至 v0.1.58");
-    expect(rows[2]).toHaveTextContent("v0.1.56");
+    expect(rows[0]).toHaveTextContent("v0.1.59");
+    expect(rows[0]).toHaveTextContent("Miora 重试漏洞修复、错误归因修正与删除禁用账号");
+    expect(rows[1]).toHaveTextContent("v0.1.58");
+    expect(rows[1]).toHaveTextContent("告警全部删除、十条分页与阅读确认");
+    expect(rows[2]).toHaveTextContent("v0.1.57");
+    expect(rows[2]).toHaveTextContent("未独立发布，合并至 v0.1.58");
+    expect(rows[3]).toHaveTextContent("v0.1.56");
     expect(rows.at(-1)).toHaveTextContent("v0.1.1");
 
     await user.click(subgroupLabel);

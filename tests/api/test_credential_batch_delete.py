@@ -98,3 +98,32 @@ def test_batch_delete_rejects_oversized_batch_before_any_mutation(batch_app):
         f"missing-{index}" for index in range(BATCH_MAX_IDS)]})
     assert response.status_code == 400
     assert cid in {row["id"] for row in app.state.credentials.list_all()}
+
+
+def test_batch_delete_disabled_removes_only_disabled_without_probing(batch_app):
+    app, client = batch_app
+    disabled_id, active_id, paused_id = (_add(app) for _ in range(3))
+    conn = app.state.credentials._db.connect()
+    conn.execute("UPDATE credentials SET disabled = 1 WHERE id = ?", (disabled_id,))
+    conn.execute("UPDATE credentials SET enabled = 0 WHERE id = ?", (paused_id,))
+    conn.commit()
+    response = client.post("/api/credentials/batch", json={
+        "action": "delete_disabled", "ids": [disabled_id, active_id, paused_id, "missing"],
+    })
+    assert response.status_code == 200
+    assert response.json() == {
+        "action": "delete_disabled", "total": 4, "succeeded": 1, "failed": 0, "skipped": 3,
+        "results": [
+            {"id": disabled_id, "ok": True},
+            {"id": active_id, "ok": False, "skipped": True, "error": "账号未禁用"},
+            {"id": paused_id, "ok": False, "skipped": True, "error": "账号未禁用"},
+            {"id": "missing", "ok": False, "skipped": True, "error": "凭证不存在"},
+        ],
+    }
+    remaining = {row["id"] for row in app.state.credentials.list_all()}
+    assert disabled_id not in remaining and active_id in remaining and paused_id in remaining
+    events = app.state.audit.query(action="credential.delete")
+    assert {event["target"] for event in events} == {disabled_id, None}
+    assert next(e for e in events if e["target"] == disabled_id)["detail"] == "批量删除禁用账号"
+    provider = app.state.executor._deps.providers["codebuddy"]
+    assert provider.probed == provider.checked_in == []
