@@ -195,12 +195,35 @@ export function useRunTask(username?: string) {
   });
 }
 
-/**
- * 人工标记一条告警已恢复（规则已下线 / 误报时的显式出口）。
- *
- * 成功后失效告警列表与侧栏角标：角标数 `resolved_at IS NULL`，不立刻回读会
- * 让用户看到「点了但角标没变」。
- */
+/** 全量已读成功后刷新所有告警分页及侧栏未读计数。 */
+export function useReadAllAlerts(username?: string) {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: api.readAllAlerts,
+    onSuccess: async () => {
+      await Promise.all([
+        client.invalidateQueries({ queryKey: adminKey(username, "alerts") }),
+        client.invalidateQueries({ queryKey: adminKey(username, "nav-badges") }),
+      ]);
+    },
+  });
+}
+
+/** 删除全部通知后刷新所有分页及侧栏角标。 */
+export function useDeleteAllAlerts(username?: string) {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: api.deleteAllAlerts,
+    onSuccess: async () => {
+      await Promise.all([
+        client.invalidateQueries({ queryKey: adminKey(username, "alerts") }),
+        client.invalidateQueries({ queryKey: adminKey(username, "nav-badges") }),
+      ]);
+    },
+  });
+}
+
+/** 人工标记恢复仅更新事件状态，不将告警标记已读。 */
 export function useResolveAlert(username?: string) {
   const client = useQueryClient();
   return useMutation({

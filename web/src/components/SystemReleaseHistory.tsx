@@ -54,7 +54,7 @@ export function SystemReleaseHistory({ currentVersion }: { currentVersion?: stri
                       </span>
                     </summary>
                     <div className="space-y-1 border-t border-border/60 px-1.5 py-1.5 sm:px-2.5">
-                      {subReleases.map(({ version, title, categories, changes }) => (
+                      {subReleases.map(({ version, published, title, categories, changes }) => (
                         <details
                           key={version}
                           data-testid="release-item"
@@ -81,10 +81,10 @@ export function SystemReleaseHistory({ currentVersion }: { currentVersion?: stri
                             <ul className="list-disc space-y-1.5 pl-4 leading-relaxed text-muted-foreground">
                               {changes.map(change => <li key={change}>{change}</li>)}
                             </ul>
-                            <a className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
+                            {published === false ? <p className="text-xs text-muted-foreground">未独立发布，改动合并至 v0.1.58</p> : <a className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
                               href={`${RELEASES_URL}/v${version}`} target="_blank" rel="noopener noreferrer">
                               查看 GitHub 发布说明 <ArrowUpRight className="size-3.5" aria-hidden="true" />
-                            </a>
+                            </a>}
                           </div>
                         </details>
                       ))}

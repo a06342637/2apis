@@ -517,6 +517,12 @@ export const api = {
   /** 运维告警记录：后台评估命中后落库，倒序回看（分页）。 */
   alerts: (sort?: string, order?: string, limit?: number, offset?: number) =>
     request<AlertsResponse>(`/api/alerts${query({ sort, order, limit, offset })}`),
+  /** 清空所有分页的通知，不解除故障或丢失持续事件去重状态。 */
+  deleteAllAlerts: () =>
+    request<{ ok: boolean; deleted: number }>("/api/alerts/delete-all", { method: "POST" }),
+  /** 将所有分页的历史告警标记已读，不改变恢复状态。 */
+  readAllAlerts: () =>
+    request<{ ok: boolean; updated: number }>("/api/alerts/read-all", { method: "POST" }),
   /** 人工标记一条告警已恢复（规则已下线 / 误报时的显式出口；admin + CSRF + 审计）。 */
   resolveAlert: (id: string) =>
     request<{ ok: boolean }>(`/api/alerts/${encodeURIComponent(id)}/resolve`,

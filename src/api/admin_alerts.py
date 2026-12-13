@@ -6,15 +6,18 @@ admin-only——告警详情含凭证 id / 渠道等运维信息，与任务与�
 **人工处置**是状态机之外的出口。正常路径下 `AlertTask` 会在规则不再命中时
 自己写 `resolved_at`（重启后也能自愈：构造时从库里未恢复的行重建「告警中」
 集合）。但「规则已下线 / 误报 / 告警任务被关掉」这几类情况下，评估根本不会
-再跑，那行就永远挂在未恢复里、侧栏角标永远亮。这里给一条显式出口，并记审计
-——人工覆盖机器判定必须留痕。
+再跑，那行就永远挂在未恢复里。这里给一条显式出口，并记审计
+——人工覆盖机器判定必须留痕。阅读确认只清除未读角标，通知删除只隐藏记录，
+两者都不解除故障；隐藏的持续事件仍用于重启去重，并可自动恢复。
 """
 
 from __future__ import annotations
 
+import json
+
 from fastapi import APIRouter, Depends
 
-from ..audit.actions import ACTION_ALERT_RESOLVE
+from ..audit.actions import ACTION_ALERT_DELETE_ALL, ACTION_ALERT_READ_ALL, ACTION_ALERT_RESOLVE
 from ..auth.rbac import require_admin
 from ..compat.openai.request import InvalidRequest
 from .deps import Services, csrf_protected, principal_from_request
@@ -25,14 +28,34 @@ def create_router(services: Services) -> APIRouter:
     alerts = services.alerts
 
     @router.get("/api/alerts")
-    async def list_alerts(limit: int = 50, offset: int = 0,
+    async def list_alerts(limit: int = 10, offset: int = 0,
                           sort: str | None = None,
                           order: str | None = None,
                           principal=Depends(principal_from_request)):
         """最近告警（默认倒序）。limit 由仓储收敛到 [1, 200]；total 供前端算页数。"""
         require_admin(principal)
         return {"alerts": alerts.recent(limit, sort=sort, order=order, offset=offset),
-                "total": alerts.count_all()}
+                "total": alerts.count_all(), "unread_total": alerts.count_unread()}
+
+    @router.post("/api/alerts/read-all")
+    async def read_all_alerts(_csrf: None = Depends(csrf_protected),
+                              principal=Depends(principal_from_request)):
+        """全量阅读确认（admin + CSRF + 审计），不是人工恢复。"""
+        require_admin(principal)
+        updated = alerts.mark_all_read()
+        services.audit.record(actor=principal.username, action=ACTION_ALERT_READ_ALL,
+                              target="all", detail=json.dumps({"updated": updated}))
+        return {"ok": True, "updated": updated}
+
+    @router.post("/api/alerts/delete-all")
+    async def delete_all_alerts(_csrf: None = Depends(csrf_protected),
+                                principal=Depends(principal_from_request)):
+        """跨全部分页隐藏通知，保留故障状态，admin + CSRF + 审计。"""
+        require_admin(principal)
+        deleted = alerts.delete_all()
+        services.audit.record(actor=principal.username, action=ACTION_ALERT_DELETE_ALL,
+                              target="all", detail=json.dumps({"deleted": deleted}))
+        return {"ok": True, "deleted": deleted}
 
     @router.post("/api/alerts/{alert_id}/resolve")
     async def resolve_alert(alert_id: str,

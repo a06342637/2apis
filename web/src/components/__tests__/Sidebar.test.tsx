@@ -17,9 +17,9 @@ function renderNav(session: Parameters<typeof fullSession>[0], badges?: Paramete
 
 describe("NavBadge", () => {
   it("渲染计数与全语义文案（可见数字 aria-hidden）", () => {
-    render(<NavBadge value={3} tone="warn" label="3 条告警尚未恢复" />);
+    render(<NavBadge value={3} tone="warn" label="3 条告警未读" />);
     expect(screen.getByText("3")).toHaveAttribute("aria-hidden");
-    expect(screen.getByText("3 条告警尚未恢复")).toHaveClass("sr-only");
+    expect(screen.getByText("3 条告警未读")).toHaveClass("sr-only");
   });
 
   it("> 99 收敛成 99+，避免侧栏宽度被撑开", () => {
@@ -46,7 +46,7 @@ describe("SidebarNav 角标接线", () => {
     });
     // 每项的无障碍文案可被读屏定位到，且互不串台
     expect(screen.getByText("2 个凭证需重新登录或额度耗尽")).toBeInTheDocument();
-    expect(screen.getByText("1 条告警尚未恢复")).toBeInTheDocument();
+    expect(screen.getByText("1 条告警未读")).toBeInTheDocument();
     expect(screen.getByText("3 个后台任务上次执行失败")).toBeInTheDocument();
     expect(screen.getByText("4 个账号待激活")).toBeInTheDocument();
   });
@@ -54,7 +54,7 @@ describe("SidebarNav 角标接线", () => {
   it("badges 未加载（undefined）时导航照常渲染、无角标", () => {
     renderNav({ username: "root", is_admin: true });
     expect(screen.getByText("运维告警")).toBeInTheDocument();
-    expect(screen.queryByText(/条告警尚未恢复/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/条告警未读/)).not.toBeInTheDocument();
   });
 
   it("后端裁剪（viewer 只有 api_keys）时其余角标不渲染", () => {

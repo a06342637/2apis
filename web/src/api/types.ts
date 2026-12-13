@@ -997,10 +997,14 @@ export interface AlertEvent {
   delivery_error: string | null;
   /** 恢复时刻（epoch 秒）；null = 仍在告警中。迟滞确认恢复后由后台写入 */
   resolved_at: number | null;
+  /** 阅读时刻；独立于恢复状态，null = 未读。 */
+  read_at: number | null;
 }
 
 export interface AlertsResponse {
   alerts: AlertEvent[];
+  /** 全部历史告警的未读总数（跨分页，包含已恢复记录）。 */
+  unread_total: number;
   /** 告警总数（分页算页数用） */
   total: number;
 }
@@ -1109,13 +1113,13 @@ export type NavBadgeKey =
  * **按角色裁剪**：后端只下发当前角色有权看的键，**缺失 = 无权看**（不是 0）。
  * 所以前端判定必须先判 `undefined`（无权限 / 未加载）再判值，两者都不渲染。
  *
- * 与各页面数据**不是同一份口径**：这里只数「待办」，例如告警只数未恢复的
- * （页面 `total` 含已恢复历史）、任务用「上次失败」而非「连续失败达阈值」。
+ * 与各页面数据**不是同一份口径**：这里只数「待办」，例如告警只数未读的
+ * （包含已恢复历史，独立于恢复状态）、任务用「上次失败」而非「连续失败达阈值」。
  */
 export interface NavBadges {
   /** 需重新登录 / 额度耗尽的凭证数（operator+） */
   credentials?: number;
-  /** 未恢复的告警数（admin） */
+  /** 未读的告警数（admin，包含已恢复历史） */
   alerts?: number;
   /** 上次执行失败且已启用的后台任务数（admin） */
   tasks?: number;

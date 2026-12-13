@@ -92,3 +92,36 @@ async def test_token_new_expiry_closes_old_incident(memory_repo):
     task, repo, _ = make_task(memory_repo)
     assert (await task._dispatch([second], 100000))["suppressed"] == 1
     assert len(repo.recent()) == 2
+
+
+async def test_read_confirmation_does_not_restart_active_incident(memory_repo):
+    task, repo, _ = make_task(memory_repo, clear_ticks=lambda: 1)
+    alert = Alert(rule="pool_empty", severity="critical", scope="pool", message="active")
+    assert (await task._dispatch([alert], 1000))["fired"] == 1
+    assert repo.mark_all_read(now=1001) == 1
+    assert repo.count_unread() == 0
+    assert (await task._dispatch([alert], 2000))["suppressed"] == 1
+    task, repo, _ = make_task(memory_repo, clear_ticks=lambda: 1)
+    assert (await task._dispatch([alert], 3000))["suppressed"] == 1
+    assert repo.count_all() == repo.count_unresolved() == 1
+    assert repo.recent()[0]["resolved_at"] is None
+    assert (await task._dispatch([], 3001))["resolved"] == 1
+    assert (await task._dispatch([alert], 3002))["fired"] == 1
+    assert repo.count_all() == 2
+    assert repo.count_unread() == repo.count_unresolved() == 1
+
+
+async def test_deleted_active_incident_survives_restart_and_true_recovery(memory_repo):
+    task, repo, _ = make_task(memory_repo, clear_ticks=lambda: 1)
+    alert = Alert(rule="pool_empty", severity="critical", scope="pool", message="active")
+    assert (await task._dispatch([alert], 1000))["fired"] == 1
+    assert repo.delete_all(now=1001) == 1
+    assert (await task._dispatch([alert], 100000))["suppressed"] == 1
+    task, repo, _ = make_task(memory_repo, clear_ticks=lambda: 1)
+    assert (await task._dispatch([alert], 200000))["suppressed"] == 1
+    assert repo.recent() == []
+    assert repo.count_unresolved() == 1
+    assert (await task._dispatch([], 200001))["resolved"] == 1
+    assert (await task._dispatch([alert], 200002))["fired"] == 1
+    assert len(repo.recent()) == repo.count_unread() == 1
+    assert repo.recent()[0]["deleted_at"] is None

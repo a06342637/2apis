@@ -1,6 +1,6 @@
 """侧栏「数据提醒」角标聚合：GET /api/nav-badges。
 
-管理台侧栏在每个页面都在，但多数待办态（告警未恢复 / 任务失败 / 凭证需重登）
+管理台侧栏在每个页面都在，但多数待办态（告警未读 / 任务失败 / 凭证需重登）
 **不点进去就发现不了**。这里用一个聚合端点把各页面的「待办计数」一次算完，
 侧栏轮询它即可——比让 Layout 去挂 7 个页面级 hook 划算得多（后者会反复拉
 全量列表）。
@@ -95,7 +95,7 @@ def create_router(services: Services) -> APIRouter:
             principal.username, now + API_KEY_EXPIRY_WINDOW_DAYS * 86400)
 
         if principal.is_admin:
-            payload["alerts"] = services.alerts.count_unresolved()
+            payload["alerts"] = services.alerts.count_unread()
             payload["tasks"] = _task_failure_count(
                 getattr(request.app.state, "task_runner", None))
             payload["users"] = services.user_repo.count_pending_activation()

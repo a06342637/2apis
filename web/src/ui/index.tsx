@@ -180,7 +180,7 @@ export function NavBadge({
   /** 计数或文字形态；数字 > 99 显示 "99+"；0 / 空串 / undefined 不渲染 */
   value?: number | string;
   tone?: Tone;
-  /** 无障碍全语义，如「2 条告警尚未恢复」 */
+  /** 无障碍全语义，如「2 条告警未读」 */
   label: string;
 }) {
   const text = typeof value === "number" ? (value > 99 ? "99+" : String(value)) : value;

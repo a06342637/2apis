@@ -51,7 +51,7 @@ describe("navBadgeView", () => {
 
   it("告警与任务：danger 色调", () => {
     expect(navBadgeView("alerts", { alerts: 2 })).toEqual({
-      value: 2, tone: "danger", label: "2 条告警尚未恢复",
+      value: 2, tone: "danger", label: "2 条告警未读",
     });
     expect(navBadgeView("tasks", { tasks: 1 })).toEqual({
       value: 1, tone: "danger", label: "1 个后台任务上次执行失败",

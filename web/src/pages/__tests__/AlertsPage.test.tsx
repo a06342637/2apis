@@ -1,3 +1,4 @@
+import { QueryClient } from "@tanstack/react-query";
 import { screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AlertsPage } from "../AlertsPage";
@@ -17,12 +18,117 @@ function stubFetch(body: unknown, status = 200) {
 const ALERT = {
   id: "alert_1", ts: 1_700_000_000, rule: "pool_empty", severity: "critical",
   scope: "pool", message: "凭证池可用数为 0", detail: "{}", delivered: 1,
-  delivery_error: null, resolved_at: null,
+  delivery_error: null, resolved_at: null, read_at: null,
 };
 
 describe("AlertsPage", () => {
+  it("默认每页 10 条，翻页发送 offset 并保留底部分页", async () => {
+    const spy = stubFetch({ alerts: [ALERT], total: 21, unread_total: 21 });
+    renderPage(<AlertsPage />, { username: "root", is_admin: true });
+    await settle();
+    expect(screen.getByTestId("alerts-page-size")).toHaveValue("10");
+    expect(spy.mock.calls.some(([url]) => String(url).includes("limit=10&offset=0"))).toBe(true);
+    await userEvent.click(screen.getByTestId("alerts-next"));
+    await settle();
+    expect(screen.getByTestId("alerts-page-info")).toHaveTextContent("第 2 / 3 页");
+    expect(spy.mock.calls.some(([url]) => String(url).includes("limit=10&offset=10"))).toBe(true);
+    await userEvent.selectOptions(screen.getByTestId("alerts-page-size"), "20");
+    await settle();
+    expect(screen.getByTestId("alerts-page-info")).toHaveTextContent("第 1 / 2 页");
+    expect(spy.mock.calls.some(([url]) => String(url).includes("limit=20&offset=0"))).toBe(true);
+  });
+
+  it("全部已读跨分页 POST 并刷新列表和侧栏，已读不等于恢复", async () => {
+    let read = false;
+    const spy = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === "/api/alerts/read-all") {
+        expect(init?.method).toBe("POST");
+        expect(init?.body).toBeUndefined();
+        read = true;
+        return new Response(JSON.stringify({ ok: true, updated: 12 }));
+      }
+      return new Response(JSON.stringify({
+        alerts: [{ ...ALERT, read_at: read ? 1_700_000_500 : null }],
+        total: 12, unread_total: read ? 0 : 12,
+      }));
+    });
+    vi.stubGlobal("fetch", spy);
+    const invalidate = vi.spyOn(QueryClient.prototype, "invalidateQueries");
+    renderPage(<AlertsPage />, { username: "root", is_admin: true });
+    await settle();
+    expect(screen.getByTestId("alert-row-alert_1")).toHaveTextContent("未读");
+    expect(screen.getByTestId("alerts-page")).toHaveTextContent("覆盖所有分页的历史告警");
+    await userEvent.click(screen.getByTestId("alerts-read-all"));
+    await settle();
+    expect(screen.getByTestId("alert-row-alert_1")).toHaveTextContent("已读");
+    expect(screen.getByTestId("alert-row-alert_1")).toHaveTextContent("严重");
+    expect(screen.getByTestId("alert-resolve-alert_1")).toBeInTheDocument();
+    expect(screen.getByTestId("alerts-read-all")).toBeDisabled();
+    expect(invalidate.mock.calls.some(([filter]) => filter?.queryKey?.includes("alerts"))).toBe(true);
+    expect(invalidate.mock.calls.some(([filter]) => filter?.queryKey?.includes("nav-badges"))).toBe(true);
+    expect(spy.mock.calls.filter(([url]) => String(url).startsWith("/api/alerts?")).length).toBeGreaterThan(1);
+  });
+
+  it("当前页全已读但其他页有未读时仍可全部已读", async () => {
+    stubFetch({ alerts: [{ ...ALERT, read_at: 1, resolved_at: null }], total: 20, unread_total: 5 });
+    renderPage(<AlertsPage />, { username: "root", is_admin: true });
+    await settle();
+    expect(screen.getByTestId("alerts-read-all")).toBeEnabled();
+    expect(screen.getByTestId("alert-row-alert_1")).toHaveTextContent("已读");
+  });
+
+  it("全部已读失败展示错误且不改变阅读和恢复状态", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith("/read-all")) {
+        return new Response(JSON.stringify({ error: { message: "read failed" } }), { status: 500 });
+      }
+      return new Response(JSON.stringify({ alerts: [ALERT], total: 1, unread_total: 1 }));
+    }));
+    renderPage(<AlertsPage />, { username: "root", is_admin: true });
+    await settle();
+    await userEvent.click(screen.getByTestId("alerts-read-all"));
+    await waitFor(() => expect(screen.getByTestId("read-all-error")).toHaveTextContent("read failed"));
+    expect(screen.getByTestId("alert-row-alert_1")).toHaveTextContent("未读");
+    expect(screen.getByTestId("alert-resolve-alert_1")).toBeEnabled();
+    expect(screen.getByTestId("alerts-read-all")).toBeEnabled();
+  });
+
+  it("全部已读请求 pending 时禁用按钮", async () => {
+    let finish: (() => void) | undefined;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith("/read-all")) {
+        await new Promise<void>((resolve) => { finish = resolve; });
+        return new Response(JSON.stringify({ ok: true, updated: 1 }));
+      }
+      return new Response(JSON.stringify({ alerts: [ALERT], total: 1, unread_total: 1 }));
+    }));
+    renderPage(<AlertsPage />, { username: "root", is_admin: true });
+    await settle();
+    await userEvent.click(screen.getByTestId("alerts-read-all"));
+    expect(screen.getByTestId("alerts-read-all")).toBeDisabled();
+    expect(screen.getByTestId("alerts-read-all")).toHaveTextContent("标记中");
+    finish?.();
+    await settle();
+  });
+
+  it("告警加载失败时禁用全部已读并显示失败态", async () => {
+    stubFetch({ error: { message: "failed" } }, 500);
+    renderPage(<AlertsPage />, { username: "root", is_admin: true });
+    await settle();
+    expect(screen.getByTestId("alerts-read-all")).toBeDisabled();
+    expect(screen.getByTestId("alerts-error-state")).toBeInTheDocument();
+  });
+
+  it("无未读时禁用全部已读", async () => {
+    stubFetch({ alerts: [ALERT], total: 1, unread_total: 0 });
+    renderPage(<AlertsPage />, { username: "root", is_admin: true });
+    await settle();
+    expect(screen.getByTestId("alerts-read-all")).toBeDisabled();
+  });
+
   beforeEach(() => {
     vi.unstubAllGlobals();
+    vi.restoreAllMocks();
   });
 
   it("渲染告警行：规则标签、级别、推送状态", async () => {
@@ -56,6 +162,7 @@ describe("AlertsPage", () => {
     await settle();
     const row = screen.getByTestId("alert-row-alert_r");
     expect(row).toHaveTextContent("已恢复");
+    expect(row).toHaveTextContent("未读");
     expect(row).not.toHaveTextContent("严重");
   });
 
@@ -71,6 +178,7 @@ describe("AlertsPage", () => {
     renderPage(<AlertsPage />, { username: "root", is_admin: true });
     await settle();
     expect(screen.getByTestId("no-alerts")).toBeInTheDocument();
+    expect(screen.getByTestId("alerts-read-all")).toBeDisabled();
   });
 
   it("未恢复的行有「标记恢复」按钮，已恢复的没有", async () => {
@@ -122,5 +230,77 @@ describe("AlertsPage", () => {
 
     await waitFor(() =>
       expect(screen.getByTestId("resolve-error")).toHaveTextContent("标记恢复失败"));
+  });
+});
+
+
+describe("delete all alert notifications", () => {
+  it("confirms all pages, cancels safely, refreshes badges and resets page", async () => {
+    let deleted = false;
+    const spy = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === "/api/alerts/delete-all") {
+        expect(init?.method).toBe("POST");
+        expect(init?.body).toBeUndefined();
+        deleted = true;
+        return new Response(JSON.stringify({ ok: true, deleted: 21 }));
+      }
+      return new Response(JSON.stringify({ alerts: deleted ? [] : [ALERT], total: deleted ? 0 : 21,
+        unread_total: deleted ? 0 : 21 }));
+    });
+    vi.stubGlobal("fetch", spy);
+    const invalidate = vi.spyOn(QueryClient.prototype, "invalidateQueries");
+    renderPage(<AlertsPage />, { username: "root", is_admin: true });
+    await settle();
+    await userEvent.click(screen.getByTestId("alerts-next"));
+    await settle();
+    await userEvent.click(screen.getByTestId("alerts-delete-all"));
+    expect(screen.getByRole("dialog")).toHaveTextContent("全部 21 条通知");
+    expect(screen.getByRole("dialog")).toHaveTextContent("不解除故障");
+    await userEvent.click(screen.getByTestId("alerts-delete-cancel"));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(deleted).toBe(false);
+    await userEvent.click(screen.getByTestId("alerts-delete-all"));
+    await userEvent.click(screen.getByTestId("alerts-delete-confirm"));
+    await settle();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.getByTestId("no-alerts")).toBeInTheDocument();
+    expect(screen.getByTestId("alerts-delete-all")).toBeDisabled();
+    expect(spy.mock.calls.at(-1)?.[0]).toContain("offset=0");
+    expect(invalidate.mock.calls.some(([filter]) => filter?.queryKey?.includes("alerts"))).toBe(true);
+    expect(invalidate.mock.calls.some(([filter]) => filter?.queryKey?.includes("nav-badges"))).toBe(true);
+  });
+
+  it("keeps confirmation pending then shows failure without deleting rows", async () => {
+    let finish!: (response: Response) => void;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === "/api/alerts/delete-all") {
+        return new Promise<Response>((resolve) => { finish = resolve; });
+      }
+      return new Response(JSON.stringify({ alerts: [ALERT], total: 1, unread_total: 1 }));
+    }));
+    renderPage(<AlertsPage />, { username: "root", is_admin: true });
+    await settle();
+    await userEvent.click(screen.getByTestId("alerts-delete-all"));
+    await userEvent.click(screen.getByTestId("alerts-delete-confirm"));
+    expect(screen.getByTestId("alerts-delete-confirm")).toBeDisabled();
+    expect(screen.getByTestId("alerts-delete-cancel")).toBeDisabled();
+    expect(screen.getByTestId("alerts-delete-all")).toBeDisabled();
+    finish(new Response(JSON.stringify({ error: { message: "delete failed" } }), { status: 500 }));
+    await waitFor(() => expect(screen.getByTestId("delete-all-error")).toHaveTextContent("delete failed"));
+    expect(screen.getByTestId("alert-row-alert_1")).toBeInTheDocument();
+    expect(screen.getByTestId("alerts-delete-confirm")).toBeEnabled();
+  });
+
+  it("disables delete when loading, empty or failed", async () => {
+    stubFetch({ alerts: [], total: 0, unread_total: 0 });
+    const view = renderPage(<AlertsPage />, { username: "root", is_admin: true });
+    expect(screen.getByTestId("alerts-delete-all")).toBeDisabled();
+    await settle();
+    expect(screen.getByTestId("alerts-delete-all")).toBeDisabled();
+    view.unmount();
+    stubFetch({ error: { message: "unavailable" } }, 500);
+    renderPage(<AlertsPage />, { username: "root", is_admin: true });
+    await settle();
+    expect(screen.getByTestId("alerts-delete-all")).toBeDisabled();
   });
 });

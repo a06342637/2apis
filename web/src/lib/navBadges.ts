@@ -52,7 +52,7 @@ export function navBadgeView(
     }
     case "alerts": {
       const n = count(badges.alerts);
-      return n === null ? null : { value: n, tone: "danger", label: `${n} 条告警尚未恢复` };
+      return n === null ? null : { value: n, tone: "danger", label: `${n} 条告警未读` };
     }
     case "tasks": {
       const n = count(badges.tasks);

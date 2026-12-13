@@ -107,8 +107,8 @@ def test_credentials_counts_disabled_and_exhausted_only(admin_client):
     assert body["credentials"] == 2     # dead + exhausted
 
 
-def test_alerts_counts_only_unresolved(admin_client):
-    """告警角标只数未恢复：恢复过的历史行不算（与 count_all 不同）。"""
+def test_alerts_counts_only_unread(admin_client):
+    """告警角标数未读，包括已恢复历史；阅读确认不影响恢复状态。"""
     app, client = admin_client
     alerts = app.state.services.alerts
     alerts.record(rule="pool_empty", severity="critical", scope="pool", message="m")
@@ -118,7 +118,10 @@ def test_alerts_counts_only_unresolved(admin_client):
 
     body = client.get(PATH).json()
 
-    assert body["alerts"] == 2
+    assert body["alerts"] == 3
+    assert alerts.mark_all_read() == 3
+    assert client.get(PATH).json()["alerts"] == 0
+    assert alerts.count_unresolved() == 2
 
 
 def _finish_catalog_warmup(app, client):
