@@ -739,9 +739,11 @@ class UpstreamIncompleteResponse(UpstreamTurnFailure):
     error_code = "upstream_incomplete_response"
 
     def __init__(self, message: str, *, public: str | None = None,
-                 may_be_credit_exhausted: bool = False) -> None:
+                 may_be_credit_exhausted: bool = False,
+                 retryable_before_output: bool = False) -> None:
         super().__init__(message, public=public)
         self.may_be_credit_exhausted = may_be_credit_exhausted
+        self.retryable_before_output = retryable_before_output
 
 
 class UpstreamUploadTimeout(UpstreamTurnFailure):

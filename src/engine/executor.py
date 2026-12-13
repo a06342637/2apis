@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import json
 import logging
 import re
@@ -57,6 +58,7 @@ from ..provider.model_policy import MIORA_RETIRED_MESSAGE, model_retired
 from ..provider.naming import normalize_model_key
 from ..request_context import (
     credential_scope,
+    first_event_reset_scope,
     get_api_key_id,
     log_provider_scope,
     set_credential_id,
@@ -1546,12 +1548,15 @@ class Executor:
             # 在途登记放在创建迭代器之后、`try` 之前：选号到此全同步，不会与
             # 并发请求交错超额；释放统一走下面的 finally，覆盖成功/轮换/断开。
             self._lease(credential_id)
-            reader = _TimedReader(iterator)
             state.deadline = None
             # 终态标记按尝试重置：上一次尝试的 FINISH 不能替这一次背书
             state.saw_finish = False
             broken = False
             queued_wait: float | None = None
+            with first_event_reset_scope(
+                functools.partial(self._reset_first_event, state)
+            ):
+                reader = _TimedReader(iterator)
             try:
                 while True:
                     event = await self._next_event(reader, state, emitted)
@@ -1855,6 +1860,14 @@ class Executor:
                                "no_healthy_credential")
                 return
 
+    def _reset_first_event(self, state: _StreamState) -> None:
+        """渠道开启内部新会话重试时，刷新未出帧阶段的首事件等待截止时刻。"""
+        if not state.in_first_event:
+            return
+        first = float(live(self._deps.first_event_timeout_seconds)() or 0)
+        if first > 0 and state.deadline is not None:
+            state.deadline = self._clock() + first
+
     async def _next_event(self, reader: _TimedReader, state: _StreamState,
                           emitted: bool) -> Event | None:
         """取下一个上游事件，按出帧状态施加首事件/空闲超时（A1）。
@@ -1868,34 +1881,41 @@ class Executor:
         - **只有数据事件重置计时**：注释帧在更外层（`with_keepalive`）且不经过
           这里，空事件（无内容/无工具调用/无 usage/finish）直接 continue 重取，
           都不刷新 deadline——否则一个只会发心跳或空 delta 的上游永远不超时。
+        - 渠道在未出帧缓冲期间主动新开会话重试时，可通过 `first_event_reset_scope`
+          刷新当前尝试的首事件 deadline，避免前序尝试耗时与重试轮累加触发误杀。
         - ≤0 关闭对应计时（行为与历史版本一致）。
 
         截止时刻存进 `state`：跨尝试保留（换号后重新计时的语义是「新尝试
         重新计首事件」，故每次进入新凭证时由 `_stream_loop` 重置）。
         """
+        state.in_first_event = not emitted
         first = float(live(self._deps.first_event_timeout_seconds)() or 0)
         idle = float(live(self._deps.stream_idle_timeout_seconds)() or 0)
         timeout = idle if emitted else first
         phase = "idle" if emitted else "first_event"
-        remaining = None
-        if timeout > 0:
-            deadline = state.deadline
-            now = self._clock()
-            if deadline is None:
-                deadline = now + timeout
-                state.deadline = deadline
-            # 可能为负（时钟跳过窗口，如进程被挂起）：负超时让等待立刻返回
-            # 「未完成」，等价于「窗口已耗尽」，不必单独判一次
-            remaining = deadline - now
-        try:
-            event = await reader.next(remaining)
-        except StopAsyncIteration:
-            return None
-        except TimeoutError:
-            raise _StreamTimeout(timeout, phase) from None
-        if _is_data_event(event):
-            state.deadline = None
-        return event
+        while True:
+            remaining = None
+            if timeout > 0:
+                deadline = state.deadline
+                now = self._clock()
+                if deadline is None:
+                    deadline = now + timeout
+                    state.deadline = deadline
+                # 可能为负（时钟跳过窗口，如进程被挂起）：负超时让等待立刻返回
+                # 「未完成」，等价于「窗口已耗尽」，不必单独判一次
+                remaining = deadline - now
+            try:
+                event = await reader.next(remaining)
+            except StopAsyncIteration:
+                return None
+            except TimeoutError:
+                if (not emitted and state.deadline is not None
+                        and self._clock() < state.deadline):
+                    continue
+                raise _StreamTimeout(timeout, phase) from None
+            if _is_data_event(event):
+                state.deadline = None
+            return event
 
     def _compress_payload(self, request: ChatRequest, provider_id: str | None,
                           model: str) -> dict[str, Any]:
@@ -2287,11 +2307,14 @@ class Executor:
                 credential_id).__aiter__()
             # 与 _stream_loop 同理：在途登记 + finally 释放（含超时/断开）
             self._lease(credential_id)
-            reader = _TimedReader(iterator)
             read_state = _StreamState(translator=StreamTranslator(target.model),
                                       started=started, username=username)
             progressed = False
             queued_wait: float | None = None
+            with first_event_reset_scope(
+                functools.partial(self._reset_first_event, read_state)
+            ):
+                reader = _TimedReader(iterator)
             try:
                 # 非流式没有 SSE 的断开信号：进聚合前先探一次，避免客户端
                 # 已经走了还白打上游并占着凭证。
@@ -2948,20 +2971,22 @@ class Executor:
         self, error: UpstreamTurnFailure, credential_id: str, provider_id: str,
         *, allow_rotate: bool,
     ) -> _CreditExhaustedTurn | _ZeroProgressTurnFailure | None:
-        """零进展前置拒单：未交付正文时现场复探额度——空号按 CREDIT 暂停，有余额按 SOFT 换号。"""
-        if (not allow_rotate
-                or not isinstance(error, UpstreamIncompleteResponse)
-                or not error.may_be_credit_exhausted):
+        """零输出前置拒单：可疑零余额先复探再判 CREDIT/SOFT；明确可换号拒单直接 SOFT 换号。"""
+        if not allow_rotate or not isinstance(error, UpstreamIncompleteResponse):
             return None
-        exhausted = (
-            self._quota_exhausted(credential_id, provider_id)
-            or await self._probe_quota_now(credential_id, provider_id)
-        )
-        return (
-            _CreditExhaustedTurn(provider_id)
-            if exhausted
-            else _ZeroProgressTurnFailure(provider_id)
-        )
+        if error.may_be_credit_exhausted:
+            exhausted = (
+                self._quota_exhausted(credential_id, provider_id)
+                or await self._probe_quota_now(credential_id, provider_id)
+            )
+            return (
+                _CreditExhaustedTurn(provider_id)
+                if exhausted
+                else _ZeroProgressTurnFailure(provider_id)
+            )
+        if error.retryable_before_output:
+            return _ZeroProgressTurnFailure(provider_id)
+        return None
 
     async def _probe_quota_now(self, credential_id: str,
                                provider_id: str) -> bool:
@@ -3471,6 +3496,8 @@ class _StreamState:
     # 流式超时的截止时刻（monotonic）：None = 下一次取事件时重新计时。
     # 只被数据事件重置（见 `_is_data_event`），跨尝试由 _stream_loop 显式清空
     deadline: float | None = None
+    # 当前是否仍处于未出帧首事件等待阶段（仅该阶段允许渠道内部重试刷新 deadline）
+    in_first_event: bool = True
     # 本次尝试输出的正文字符数：成功时与上游上报的 output_tokens 对账，
     # 比例离谱说明上游静默换了模型/截断（见 `_check_usage_consistency`）
     content_chars: int = 0

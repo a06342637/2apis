@@ -24,6 +24,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from ...media.auto import NAMES as GATEWAY_MEDIA_TOOLS
+from ...request_context import reset_first_event_deadline
 from ..base import (
     ErrKind,
     Event,
@@ -469,6 +470,12 @@ class MioraEmptyResponse(UpstreamTurnFailure):
     """A success terminal without an answer is an upstream failure, not a credential issue."""
 
     error_code = "upstream_empty_response"
+
+    def __init__(
+        self, message: str, *, public: str | None = None, retryable: bool = False
+    ) -> None:
+        super().__init__(message, public=public)
+        self.retryable = retryable
 
 
 class MioraHTTPError(UpstreamHTTPError):
@@ -965,6 +972,7 @@ class MioraClient(LazyClients):
         current_prompt = prompt
         attempt = 0
         refusal_retried = False
+        empty_retried = False
         while True:
             can_retry = attempt < max_retries
             retry_refusal = [False] if not refusal_retried else None
@@ -987,6 +995,7 @@ class MioraClient(LazyClients):
                     attempt,
                     max_retries,
                 )
+                reset_first_event_deadline()
                 current_prompt = [
                     *prompt,
                     {
@@ -1002,14 +1011,25 @@ class MioraClient(LazyClients):
                     },
                 ]
                 continue
+            except MioraEmptyResponse as error:
+                if empty_retried or not error.retryable:
+                    raise
+                empty_retried = True
+                logger.info(
+                    "Miora ACP turn returned empty response; retrying once in a fresh session"
+                )
+                reset_first_event_deadline()
+                continue
             if retry_refusal and retry_refusal[0]:
                 refusal_retried = True
+                reset_first_event_deadline()
                 current_prompt = [
                     *current_prompt,
                     {
                         "type": "text",
                         "text": (
-                            "\nReminder: Do NOT emit any native tool call block. "
+                            "\nReminder: Do NOT emit any native tool call block or invoke "
+                            "caller__* through Miora's native tool channel. "
                             "If a caller function is needed or required, put only its JSON "
                             "proposal in the final assistant text as described above."
                         ),
@@ -1164,6 +1184,10 @@ class MioraClient(LazyClients):
                     account.runtime_id = ""
                 if not paid or progressed:
                     error.may_be_credit_exhausted = False
+                if not yielded_visible and (
+                    not handoff.attempts or handoff.only_unknown_caller_attempts()
+                ):
+                    error.retryable_before_output = True
                 raise
             finally:
                 if finish is None:
@@ -1172,23 +1196,27 @@ class MioraClient(LazyClients):
             raise handoff.blocked("pending_without_failure")
         if finish is None:
             raise UpstreamIncompleteResponse("Miora 对话缺少终态")
+        pending_events: list[Event] = []
         if tools:
             response = "".join(text)
             events = parse_response(response, payload) if response.strip() else []
             if handoff.attempts:
                 handoff.validate_recovery(events)
                 logger.info("Miora ACP native denial followed by a validated caller proposal")
-            for event in buffered_events:
-                yield event
             for event in events:
                 if event.kind == EventKind.TOOL_CALLS:
                     finish = Event(kind=EventKind.FINISH, finish_reason="tool_calls")
                     has_reply = True
                 elif (event.content or "").strip():
                     has_reply = True
-                yield event
+            pending_events = [*buffered_events, *events]
         if not has_reply:
-            raise MioraEmptyResponse("Miora returned no answer content or client tool calls")
+            raise MioraEmptyResponse(
+                "Miora returned no answer content or client tool calls",
+                retryable=not yielded_visible and not handoff.attempts,
+            )
+        for event in pending_events:
+            yield event
         yield finish
 
 

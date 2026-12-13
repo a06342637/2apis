@@ -9,6 +9,15 @@ export type ReleaseNote = {
 // Add one entry for every Neon2API release. Grouping and ordering are derived from the version.
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: "0.1.60", title: "Miora 未出帧拒单换号、重试首字超时重置与空终态自愈",
+    categories: ["Miora", "稳定性"],
+    changes: [
+      "未向调用端输出任何可见内容且未触碰真实云端原生工具的 Miora 拒单，同号重试仍失败时自动受控换号，不再粘死单号。",
+      "内部新会话重试时刷新未出帧首事件超时窗口，避免多轮缓冲耗时叠加触发 120 秒首字超时误杀，同时保持已出帧空闲超时不变。",
+      "上游正常结束但未返回正文或工具调用（空终态）时，在未出帧且零云端工具接触前提下自动新开会话自愈 1 次，且不泄漏缓冲思考帧。",
+    ],
+  },
+  {
     version: "0.1.59", title: "Miora 重试漏洞修复、错误归因修正与删除禁用账号",
     categories: ["Miora", "凭证管理", "稳定性"],
     changes: [
