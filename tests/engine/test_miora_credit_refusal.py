@@ -370,3 +370,135 @@ def test_failure_type_distinguishes_soft_timeout_refusal_and_5xx_from_rate_limit
     assert _failure_type(ErrKind.SOFT, AcpHTTPError(502, b"bad gateway")) == "upstream_error"
     assert _failure_type(ErrKind.SOFT, MioraHTTPError(429, b"rate limit")) == "rate_limit"
 
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_retryable_before_output_rotates_without_quota_probe_and_plain_incomplete_does_not(
+    memory_repo, stream,
+):
+    executor, credentials, _db, provider, ids, uids, tables = _setup_engine(memory_repo)
+    provider.failures[uids[0]] = UpstreamIncompleteResponse(
+        "Miora 对话未成功结束",
+        may_be_credit_exhausted=False,
+        retryable_before_output=True,
+    )
+    req = _chat_request(f"retryable-before-output-{stream}")
+    scope = {"username": "alice", "credential_ids": tuple(ids), "credential_models": tables}
+    result = await _execute(executor, stream, req, **scope)
+    if stream:
+        assert f"reply from {uids[1]}".encode() in result
+    else:
+        assert result["choices"][0]["message"]["content"] == f"reply from {uids[1]}"
+    assert provider.calls == [uids[0], uids[1]]
+    assert provider.probes == []
+
+    # 既非可疑零余额也非未出帧可换号：绝不换号。
+    provider.calls.clear()
+    provider.failures.clear()
+    provider.failures[uids[1]] = UpstreamIncompleteResponse(
+        "Miora 对话未成功结束",
+        may_be_credit_exhausted=False,
+        retryable_before_output=False,
+    )
+    req2 = _chat_request(f"non-retryable-incomplete-{stream}")
+    executor._deps.affinity.remember(req2.raw, "alice", ids[1])
+    if stream:
+        payload = await _execute(executor, True, req2, **scope)
+        assert b"upstream_incomplete_response" in payload
+    else:
+        with pytest.raises(UpstreamIncompleteResponse):
+            await _execute(executor, False, req2, **scope)
+    assert provider.calls == [uids[1]]
+    assert provider.probes == []
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_first_event_reset_extends_initial_wait_but_never_bypasses_idle_timeout(
+    memory_repo, stream,
+):
+    import asyncio
+
+    from src.request_context import reset_first_event_deadline
+
+    credentials, db = memory_repo
+    cid = credentials.add(provider="miora", credential_data={"uid": "u1"}, nickname="acc-0")
+
+    class _ResetProvider:
+        def __init__(self, mode: str) -> None:
+            self.mode = mode
+
+        async def stream_chat(self, _data: dict, _payload: dict, _model: str):
+            if self.mode == "reset_before_first":
+                await asyncio.sleep(0.08)
+                reset_first_event_deadline()
+                await asyncio.sleep(0.08)
+                yield Event(kind=EventKind.CONTENT, content="recovered after reset")
+                yield Event(kind=EventKind.FINISH, finish_reason="stop")
+                return
+            if self.mode == "reset_after_emit":
+                yield Event(kind=EventKind.CONTENT, content="first chunk")
+                await asyncio.sleep(0.02)
+                reset_first_event_deadline()
+                await asyncio.sleep(0.12)
+                yield Event(kind=EventKind.FINISH, finish_reason="stop")
+                return
+            # timeout 关闭时调用 reset 为安全空操作
+            reset_first_event_deadline()
+            yield Event(kind=EventKind.CONTENT, content="no timeout")
+            yield Event(kind=EventKind.FINISH, finish_reason="stop")
+
+    tables = {cid: {"kimi-k3.1-pro": Model(id="kimi-k3.1-pro", credit_rate=0.0)}}
+    req = _chat_request(f"reset-timeout-{stream}")
+    scope = {"username": "alice", "credential_ids": (cid,), "credential_models": tables}
+
+    # 1. 首事件前重置：总耗时 0.16s > first_event=0.13s，但单轮仅 0.08s → 正常成功
+    exec_reset = Executor(ExecutorDeps(
+        credentials=credentials,
+        providers={"miora": _ResetProvider("reset_before_first")},
+        scheduler=Scheduler(),
+        default_model="kimi-k3.1-pro",
+        inflight=InflightGuard(lambda: 0),
+        stats=StatsCollector(db),
+        first_event_timeout_seconds=0.13,
+        stream_idle_timeout_seconds=0.3,
+    ))
+    result = await _execute(exec_reset, stream, req, **scope)
+    if stream:
+        assert b"recovered after reset" in result
+    else:
+        assert result["choices"][0]["message"]["content"] == "recovered after reset"
+
+    # 2. 已出帧后调用 reset：不得绕过 idle 超时
+    exec_idle = Executor(ExecutorDeps(
+        credentials=credentials,
+        providers={"miora": _ResetProvider("reset_after_emit")},
+        scheduler=Scheduler(),
+        default_model="kimi-k3.1-pro",
+        inflight=InflightGuard(lambda: 0),
+        stats=StatsCollector(db),
+        first_event_timeout_seconds=0.3,
+        stream_idle_timeout_seconds=0.06,
+    ))
+    if stream:
+        body = await _execute(exec_idle, True, req, **scope)
+        assert b"upstream_idle_timeout" in body
+    else:
+        with pytest.raises(NoHealthyCredential, match="upstream idle timeout"):
+            await _execute(exec_idle, False, req, **scope)
+
+    # 3. 关闭首事件超时时调用 reset 不报错
+    credentials.revive(cid, force=True)
+    exec_off = Executor(ExecutorDeps(
+        credentials=credentials,
+        providers={"miora": _ResetProvider("off")},
+        scheduler=Scheduler(),
+        default_model="kimi-k3.1-pro",
+        inflight=InflightGuard(lambda: 0),
+        stats=StatsCollector(db),
+        first_event_timeout_seconds=0,
+    ))
+    off_result = await _execute(exec_off, stream, req, **scope)
+    if stream:
+        assert b"no timeout" in off_result
+    else:
+        assert off_result["choices"][0]["message"]["content"] == "no timeout"
+

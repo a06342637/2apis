@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import re
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 
@@ -211,4 +211,26 @@ def set_session_id(value: str | None) -> None:
 def get_session_id() -> str | None:
     """读当前上下文的会话标识；无请求上下文返回 None。"""
     return _session_id.get()
+
+
+_first_event_reset: ContextVar[Callable[[], None] | None] = ContextVar(
+    "first_event_reset", default=None,
+)
+
+
+@contextmanager
+def first_event_reset_scope(callback: Callable[[], None]) -> Iterator[None]:
+    """在当前上游尝试内注册未出帧首事件超时重置回调，退出时还原。"""
+    token = _first_event_reset.set(callback)
+    try:
+        yield
+    finally:
+        _first_event_reset.reset(token)
+
+
+def reset_first_event_deadline() -> None:
+    """渠道开启内部新会话重试时调用：刷新未出帧阶段的首事件等待窗口。"""
+    callback = _first_event_reset.get()
+    if callback is not None:
+        callback()
 

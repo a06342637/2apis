@@ -840,7 +840,7 @@ async def test_refusal_retry_keeps_tool_block_retry_budget_and_caps_refusal_to_o
             )
         ]
     assert len(prompts_seen) == 3
-    assert "Reminder: Do NOT emit any native tool call block." in prompts_seen[1][-1]["text"]
+    assert "Reminder: Do NOT emit any native tool call block" in prompts_seen[1][-1]["text"]
     assert (
         "Correction: Your previous attempt invoked a forbidden Miora"
         in prompts_seen[2][-1]["text"]
@@ -869,7 +869,7 @@ async def test_refusal_retry_keeps_tool_block_retry_budget_and_caps_refusal_to_o
     monkeypatch.setattr(FakeAcp, "rpc_frames", always_refusal)
     async with httpx.AsyncClient(transport=transport) as http:
         client = MioraClient(short_client=http, stream_client=http, tool_block_retries=2)
-        with pytest.raises(UpstreamIncompleteResponse):
+        with pytest.raises(UpstreamIncompleteResponse) as caught:
             _ = [
                 event
                 async for event in client.stream_chat(
@@ -877,4 +877,126 @@ async def test_refusal_retry_keeps_tool_block_retry_budget_and_caps_refusal_to_o
                 )
             ]
     assert len(prompts_seen) == 2
+    assert caught.value.retryable_before_output is True
+
+
+async def test_empty_response_retries_once_without_leaking_buffered_thoughts(
+    acp, api, monkeypatch,
+):
+    from src.provider.miora.client import MioraEmptyResponse
+    from tests.provider.miora.test_client import RAW, FakeAcp
+
+    prompts_seen: list[list[dict]] = []
+
+    async def load_ok(self, method, params):
+        return RAW if method == "session/load" else {}
+
+    async def empty_then_ok(self, method, params):
+        if method != "session/prompt":
+            yield {"jsonrpc": "2.0", "id": 1, "result": {}}
+            return
+        prompts_seen.append(params["prompt"])
+        if len(prompts_seen) == 1:
+            yield update("agent_thought_chunk", "discarded empty thought")
+            yield FINISH
+            return
+        yield update("agent_thought_chunk", "fresh thought")
+        yield update("agent_message_chunk", PROPOSAL)
+        yield FINISH
+
+    monkeypatch.setattr(FakeAcp, "call", load_ok)
+    monkeypatch.setattr(FakeAcp, "rpc_frames", empty_then_ok)
+    _, transport = api
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = MioraClient(short_client=http, stream_client=http, tool_block_retries=2)
+        events = [
+            event
+            async for event in client.stream_chat(
+                MioraCredential("long", uid="account"), PAYLOAD, "hy4flash-free"
+            )
+        ]
+    assert len(prompts_seen) == 2
+    assert [e.kind for e in events] == [
+        EventKind.REASONING,
+        EventKind.TOOL_CALLS,
+        EventKind.FINISH,
+    ]
+    assert events[0].content == "fresh thought"
+
+    # 连续两次空终态只重试一次，不无限循环。
+    prompts_seen.clear()
+
+    async def always_empty(self, method, params):
+        if method != "session/prompt":
+            yield {"jsonrpc": "2.0", "id": 1, "result": {}}
+            return
+        prompts_seen.append(params["prompt"])
+        yield FINISH
+
+    monkeypatch.setattr(FakeAcp, "rpc_frames", always_empty)
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = MioraClient(short_client=http, stream_client=http, tool_block_retries=2)
+        with pytest.raises(MioraEmptyResponse):
+            _ = [
+                event
+                async for event in client.stream_chat(
+                    MioraCredential("long", uid="account"), PAYLOAD, "hy4flash-free"
+                )
+            ]
+    assert len(prompts_seen) == 2
+
+
+async def test_refusal_retryable_before_output_flags_buffered_vs_native_attempt(
+    acp, api, monkeypatch,
+):
+    from src.provider.base import UpstreamIncompleteResponse
+    from src.provider.miora.acp import AcpPermissionDenied
+    from tests.provider.miora.test_client import RAW, FakeAcp
+
+    async def load_ok(self, method, params):
+        return RAW if method == "session/load" else {}
+
+    async def buffered_thought_then_refusal(self, method, params):
+        if method != "session/prompt":
+            yield {"jsonrpc": "2.0", "id": 1, "result": {}}
+            return
+        yield update("agent_thought_chunk", "buffered thought")
+        yield {"result": {"stopReason": "refusal"}}
+
+    monkeypatch.setattr(FakeAcp, "call", load_ok)
+    monkeypatch.setattr(FakeAcp, "rpc_frames", buffered_thought_then_refusal)
+    _, transport = api
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = MioraClient(short_client=http, stream_client=http, tool_block_retries=2)
+        with pytest.raises(UpstreamIncompleteResponse) as caught:
+            _ = [
+                event
+                async for event in client.stream_chat(
+                    MioraCredential("long", uid="account"), PAYLOAD, "hy4flash-free"
+                )
+            ]
+    assert caught.value.may_be_credit_exhausted is False
+    assert caught.value.retryable_before_output is True
+
+    # 若本轮已触碰真实云端原生工具（非 unknown caller），拒单不可再标记为可安全换号。
+    async def real_native_then_refusal(self, method, params):
+        if method != "session/prompt":
+            yield {"jsonrpc": "2.0", "id": 1, "result": {}}
+            return
+        yield native(tool_id="real-exec", tool_kind="execute")
+        yield AcpPermissionDenied(tool_call_id="real-exec")
+        yield native("tool_call_update", tool_id="real-exec", status="failed", rawOutput={})
+        yield {"result": {"stopReason": "refusal"}}
+
+    monkeypatch.setattr(FakeAcp, "rpc_frames", real_native_then_refusal)
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = MioraClient(short_client=http, stream_client=http, tool_block_retries=2)
+        with pytest.raises(UpstreamIncompleteResponse) as native_caught:
+            _ = [
+                event
+                async for event in client.stream_chat(
+                    MioraCredential("long", uid="account"), PAYLOAD, "hy4flash-free"
+                )
+            ]
+    assert native_caught.value.retryable_before_output is False
 

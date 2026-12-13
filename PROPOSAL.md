@@ -1,5 +1,11 @@
 # Neon2API 设计文档
 
+## Neon2API v0.1.60 Miora 未出帧拒单换号、重试首字超时重置与空终态自愈
+
+- **未出帧 `stop_reason=refusal` 受控换号**：`UpstreamIncompleteResponse` 新增 `retryable_before_output` 标志。当 Miora 仅缓冲本地思考帧或未知客户端工具名、尚未向调用端输出任何可见帧（`yielded_visible=False`）且未触碰真实云端原生工具时，同号重试仍遇 `refusal` 会标记 `retryable_before_output=True`，交由 `Executor._credit_turn_failure` 直接短冷却并受控换号（不重复触发额度探测，已出帧或触碰真实云端原生工具绝不换号）。
+- **内部新会话重试重置未出帧首事件超时**：经 `request_context.first_event_reset_scope` / `reset_first_event_deadline` 通知执行器在未出帧阶段刷新 `first_event` deadline，避免工具缓冲与内部新会话重试累计耗满 `STREAM_FIRST_EVENT_TIMEOUT_SECONDS`（120s）而误杀正在生成的重试轮；已出帧阶段严格不重置空闲超时，整轮仍受 `complete_timeout_seconds` 总上限约束。
+- **空终态无感自愈**：`MioraEmptyResponse` 延迟释放缓冲帧至校验有有效正文或工具调用后，且在 `yielded_visible=False` 与零原生工具接触时支持最多 1 次新会话重试，不泄漏丢弃的思考帧。
+
 ## Neon2API v0.1.59 Miora 工具重试漏洞修复、错误归因修正与禁用账号直删
 
 - **修复 `refusal` 重试绕过工具拦截自愈循环**：`MioraClient._stream_session` 将 `retry_refusal` 合并回同一 `while True` 重试循环内（单次请求仍最多触发一次 `refusal` 重试），保留 `buffer_for_retry=can_retry` 与 `MioraCloudToolBlocked` / `MioraToolResponseError` 捕获，避免先遇 `stop_reason=refusal` 后再遇云端原生工具拦截时直接逃逸报错。
