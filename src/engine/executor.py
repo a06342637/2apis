@@ -1895,8 +1895,8 @@ class Executor:
         phase = "idle" if emitted else "first_event"
         while True:
             remaining = None
+            deadline = state.deadline
             if timeout > 0:
-                deadline = state.deadline
                 now = self._clock()
                 if deadline is None:
                     deadline = now + timeout
@@ -1910,6 +1910,7 @@ class Executor:
                 return None
             except TimeoutError:
                 if (not emitted and state.deadline is not None
+                        and state.deadline != deadline
                         and self._clock() < state.deadline):
                     continue
                 raise _StreamTimeout(timeout, phase) from None

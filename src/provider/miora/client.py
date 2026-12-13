@@ -1146,13 +1146,22 @@ class MioraClient(LazyClients):
                                 continue
                             if event.kind == EventKind.ERROR:
                                 # One terminal failure, with no partial tool proposals or replay.
+                                is_refusal = (
+                                    not getattr(connection, "prompt_callback_seen", False)
+                                    and _credit_error_frame(frame)
+                                )
                                 raise UpstreamIncompleteResponse(
                                     "Miora 对话未成功结束",
                                     may_be_credit_exhausted=(
-                                        paid
-                                        and not progressed
-                                        and not getattr(connection, "prompt_callback_seen", False)
-                                        and _credit_error_frame(frame)
+                                        paid and not progressed and is_refusal
+                                    ),
+                                    retryable_before_output=(
+                                        is_refusal
+                                        and not yielded_visible
+                                        and (
+                                            not handoff.attempts
+                                            or handoff.only_unknown_caller_attempts()
+                                        )
                                     ),
                                 )
                             progressed = progressed or _event_progressed(event)
@@ -1184,10 +1193,6 @@ class MioraClient(LazyClients):
                     account.runtime_id = ""
                 if not paid or progressed:
                     error.may_be_credit_exhausted = False
-                if not yielded_visible and (
-                    not handoff.attempts or handoff.only_unknown_caller_attempts()
-                ):
-                    error.retryable_before_output = True
                 raise
             finally:
                 if finish is None:

@@ -428,9 +428,9 @@ async def test_first_event_reset_extends_initial_wait_but_never_bypasses_idle_ti
 
         async def stream_chat(self, _data: dict, _payload: dict, _model: str):
             if self.mode == "reset_before_first":
-                await asyncio.sleep(0.03)
+                await asyncio.sleep(0.08)
                 reset_first_event_deadline()
-                await asyncio.sleep(0.03)
+                await asyncio.sleep(0.08)
                 yield Event(kind=EventKind.CONTENT, content="recovered after reset")
                 yield Event(kind=EventKind.FINISH, finish_reason="stop")
                 return
@@ -438,7 +438,7 @@ async def test_first_event_reset_extends_initial_wait_but_never_bypasses_idle_ti
                 yield Event(kind=EventKind.CONTENT, content="first chunk")
                 await asyncio.sleep(0.02)
                 reset_first_event_deadline()
-                await asyncio.sleep(0.08)
+                await asyncio.sleep(0.12)
                 yield Event(kind=EventKind.FINISH, finish_reason="stop")
                 return
             # timeout 关闭时调用 reset 为安全空操作
@@ -450,7 +450,7 @@ async def test_first_event_reset_extends_initial_wait_but_never_bypasses_idle_ti
     req = _chat_request(f"reset-timeout-{stream}")
     scope = {"username": "alice", "credential_ids": (cid,), "credential_models": tables}
 
-    # 1. 首事件前重置：总耗时 0.06s > first_event=0.045s，但单轮仅 0.03s → 正常成功
+    # 1. 首事件前重置：总耗时 0.16s > first_event=0.13s，但单轮仅 0.08s → 正常成功
     exec_reset = Executor(ExecutorDeps(
         credentials=credentials,
         providers={"miora": _ResetProvider("reset_before_first")},
@@ -458,8 +458,8 @@ async def test_first_event_reset_extends_initial_wait_but_never_bypasses_idle_ti
         default_model="kimi-k3.1-pro",
         inflight=InflightGuard(lambda: 0),
         stats=StatsCollector(db),
-        first_event_timeout_seconds=0.045,
-        stream_idle_timeout_seconds=0.2,
+        first_event_timeout_seconds=0.13,
+        stream_idle_timeout_seconds=0.3,
     ))
     result = await _execute(exec_reset, stream, req, **scope)
     if stream:
@@ -475,8 +475,8 @@ async def test_first_event_reset_extends_initial_wait_but_never_bypasses_idle_ti
         default_model="kimi-k3.1-pro",
         inflight=InflightGuard(lambda: 0),
         stats=StatsCollector(db),
-        first_event_timeout_seconds=0.2,
-        stream_idle_timeout_seconds=0.04,
+        first_event_timeout_seconds=0.3,
+        stream_idle_timeout_seconds=0.06,
     ))
     if stream:
         body = await _execute(exec_idle, True, req, **scope)
