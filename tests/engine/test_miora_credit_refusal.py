@@ -333,3 +333,40 @@ async def test_miora_489_rate_limit_probes_quota_to_pause_empty_or_soft_cool_fun
         assert row0["enabled"] == 1
         assert row0["cooling_kind"] == "soft"
 
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_all_funded_zero_progress_refusals_record_incomplete_not_rate_limit(
+    memory_repo, stream,
+):
+    executor, _credentials, db, provider, ids, uids, tables = _setup_engine(memory_repo)
+    for uid in uids:
+        provider.balances[uid] = 180.0
+        provider.failures[uid] = UpstreamIncompleteResponse(
+            "Miora ACP 对话未成功结束", may_be_credit_exhausted=True,
+        )
+    req = _chat_request("all-funded-refusal")
+    scope = {"username": "alice", "credential_ids": tuple(ids), "credential_models": tables}
+    if stream:
+        body = await _execute(executor, True, req, **scope)
+        assert b"Miora turn refused before any output" in body
+    else:
+        with pytest.raises(NoHealthyCredential, match="Miora turn refused before any output"):
+            await _execute(executor, False, req, **scope)
+    row = db.connect().execute("SELECT ok, error_type FROM usage_events").fetchone()
+    assert row["ok"] == 0 and row["error_type"] == "upstream_incomplete_response"
+
+
+def test_failure_type_distinguishes_soft_timeout_refusal_and_5xx_from_rate_limit():
+    from src.engine.executor import _failure_type, _StreamTimeout
+    from src.provider.miora.acp import AcpHTTPError
+    from src.provider.miora.client import MioraHTTPError
+
+    assert _failure_type(ErrKind.SOFT, _ZeroProgressTurnFailure("miora")) == (
+        "upstream_incomplete_response"
+    )
+    assert _failure_type(ErrKind.SOFT, _StreamTimeout(120, "first_event")) == (
+        "upstream_first_event_timeout"
+    )
+    assert _failure_type(ErrKind.SOFT, AcpHTTPError(502, b"bad gateway")) == "upstream_error"
+    assert _failure_type(ErrKind.SOFT, MioraHTTPError(429, b"rate limit")) == "rate_limit"
+

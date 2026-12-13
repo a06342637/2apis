@@ -75,7 +75,9 @@ ACCOUNT_SORT_KEYS = {
 # 批量端点支持的动作。刻意只收「已有单条端点」的动作：
 # - 刷新令牌是一次性的，因此主动续签只支持逐账号操作；
 # - `delete` 由前端独立二次确认；后端沿用 operator/CSRF 和逐条结果边界。
-BATCH_ACTIONS = frozenset({"probe", "toggle", "checkin", "revive", "delete", "delete_zero"})
+BATCH_ACTIONS = frozenset({
+    "probe", "toggle", "checkin", "revive", "delete", "delete_zero", "delete_disabled",
+})
 
 # 只纳入能提供明确余额证据的适配器，新渠道默认不允许破坏性清理。
 ZERO_PROBE_PROVIDERS = frozenset({"miora", "codebuddy", "codebuddy_intl", "trae", "qoder",
@@ -140,6 +142,7 @@ BATCH_AUDIT_ACTIONS = {
     "revive": ACTION_CREDENTIAL_REVIVE,
     "delete": ACTION_CREDENTIAL_DELETE,
     "delete_zero": ACTION_CREDENTIAL_DELETE,
+    "delete_disabled": ACTION_CREDENTIAL_DELETE,
 }
 
 
@@ -1081,19 +1084,27 @@ def create_router(services: Services) -> APIRouter:
 
         async def run_one(credential_id: str) -> dict:
             try:
-                if action in ("delete", "delete_zero"):
+                if action in ("delete", "delete_zero", "delete_disabled"):
                     if action == "delete_zero":
                         reason = await recheck_zero(credential_id)
                         if reason:
                             return {"id": credential_id, "ok": False, "skipped": True,
                                     "error": reason}
+                    elif action == "delete_disabled":
+                        reason = credentials.delete_disabled(credential_id)
+                        if reason:
+                            return {"id": credential_id, "ok": False, "skipped": True,
+                                    "error": reason}
                     elif not credentials.delete(credential_id):
                         return {"id": credential_id, "ok": False, "error": "credential not found"}
+                    detail = {
+                        "delete_zero": "复查零余额删除",
+                        "delete_disabled": "批量删除禁用账号",
+                    }.get(action, "批量删除")
                     try:
                         services.audit.record(actor=principal.username,
                                               action=ACTION_CREDENTIAL_DELETE,
-                                              target=credential_id, detail=("复查零余额删除"
-                                              if action == "delete_zero" else "批量删除"))
+                                              target=credential_id, detail=detail)
                     except Exception as error:  # noqa: BLE001 - 删除已生效，留痕失败不改结果
                         logger.warning("批量删除凭证 %s 审计写入失败: %s", credential_id, error)
                     return {"id": credential_id, "ok": True}
@@ -1188,7 +1199,8 @@ def create_router(services: Services) -> APIRouter:
         skipped = sum(bool(row.get("skipped")) for row in results)
         return {"action": action, "total": len(results), "succeeded": succeeded,
                 "failed": len(results) - succeeded - skipped, "results": results,
-                **({"skipped": skipped} if action == "delete_zero" or skipped else {})}
+                **({"skipped": skipped} if action in ("delete_zero", "delete_disabled")
+                   or skipped else {})}
 
     @router.get("/api/credentials/{credential_id}/checkin")
     async def checkin_status(credential_id: str,

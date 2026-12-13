@@ -9,6 +9,16 @@ export type ReleaseNote = {
 // Add one entry for every Neon2API release. Grouping and ordering are derived from the version.
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: "0.1.59", title: "Miora 重试漏洞修复、错误归因修正与删除禁用账号",
+    categories: ["Miora", "凭证管理", "稳定性"],
+    changes: [
+      "修复 Miora 先遇 refusal 重试后再遇云端工具拦截时绕过新会话自愈循环的漏洞。",
+      "修正有余额零进展拒单、流式超时与上游 5xx 软错误在轮换耗尽后被误记为「额度耗尽」的问题。",
+      "凭证批量删除菜单在「无额度账号删除」下方新增「删除禁用账号」，无需上游复查直接删除已禁用账号。",
+      "前端批量删除与批量运维选中超过 200 个账号时自动按每批 200 条分片提交并汇总，解决大渠道全选删除报错。",
+    ],
+  },
+  {
     version: "0.1.58", title: "告警全部删除、十条分页与阅读确认",
     categories: ["告警", "界面", "版本历史"],
     changes: [

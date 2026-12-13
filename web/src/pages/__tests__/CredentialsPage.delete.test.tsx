@@ -182,4 +182,74 @@ describe("凭证批量删除确认", () => {
     await screen.findByTestId("credentials-batch-result");
     expect(screen.queryByTestId("credentials-batch-bar")).not.toBeInTheDocument();
   });
+  it("删除禁用账号位于无额度账号删除下方，仅直接删除已禁用项，无禁用项时禁点确认", async () => {
+    const accounts = [
+      makeCredential({ id: "mi-dead", provider: "miora", disabled: true }),
+      makeCredential({ id: "mi-ok", provider: "miora", disabled: false }),
+      makeCredential({ id: "mi-paused", provider: "miora", enabled: false, disabled: false }),
+    ];
+    const spy = setup(() => jsonResponse({
+      action: "delete_disabled", total: 1, succeeded: 1, skipped: 0, failed: 0,
+      results: [{ id: "mi-dead", ok: true }],
+    }), { accounts });
+    await settle();
+    await userEvent.click(screen.getByTestId("group-toggle-miora"));
+    await userEvent.click(screen.getByTestId("select-mi-ok"));
+    await userEvent.click(screen.getByRole("button", { name: "删除" }));
+    const items = (await screen.findAllByRole("menuitem")).map((el) => el.textContent);
+    expect(items).toEqual(["批量删除", "无额度账号删除", "删除禁用账号"]);
+    await userEvent.click(screen.getByRole("menuitem", { name: "删除禁用账号" }));
+    expect(screen.getByTestId("batch-delete-question")).toHaveTextContent("其中没有已禁用的账号");
+    expect(screen.getByTestId("batch-delete-confirm")).toBeDisabled();
+    await userEvent.click(screen.getByTestId("batch-delete-cancel"));
+
+    await userEvent.click(screen.getByTestId("group-select-miora"));
+    await chooseDelete("删除禁用账号");
+    expect(screen.getByTestId("batch-delete-question")).toHaveTextContent("已选 3 个，其中 1 个已禁用");
+    expect(screen.getByTestId("batch-delete-confirm")).toHaveTextContent("确认删除 1 个禁用账号");
+    await userEvent.click(screen.getByTestId("batch-delete-confirm"));
+    expect(await screen.findByTestId("credentials-batch-result")).toHaveTextContent("已删除 1 个，跳过 0 个");
+    expect(requests(spy)).toEqual([{ action: "delete_disabled", ids: ["mi-dead"] }]);
+    expect(screen.getByTestId("batch-selected-count")).toHaveTextContent("已选 2 个");
+  });
+  it("选中超过 200 个账号时，无额度删除自动按每批 200 条分片提交并汇总结果", async () => {
+    const accounts = Array.from({ length: 205 }, (_, index) =>
+      makeCredential({
+        id: `mi-${index}`,
+        provider: "miora",
+        quota_remaining: index === 5 || index === 202 ? 0 : 100,
+        quota_zero_token: index === 5 || index === 202 ? `tok-${index}` : null,
+      }),
+    );
+    let calls = 0;
+    const spy = setup(() => {
+      calls += 1;
+      const chunkIds = calls === 1
+        ? accounts.slice(0, 200).map((row) => row.id)
+        : accounts.slice(200).map((row) => row.id);
+      const zeroId = calls === 1 ? "mi-5" : "mi-202";
+      const results = chunkIds.map((id) => (
+        id === zeroId
+          ? { id, ok: true }
+          : { id, ok: false, skipped: true, error: "没有已确认的零余额记录" }
+      ));
+      return jsonResponse({
+        action: "delete_zero", total: results.length, succeeded: 1,
+        skipped: results.length - 1, failed: 0, results,
+      });
+    }, { accounts });
+    await settle();
+    await userEvent.click(screen.getByTestId("group-select-miora"));
+    await chooseDelete("无额度账号删除");
+    expect(screen.getByTestId("batch-delete-question")).toHaveTextContent("已选 205 个，其中 2 个曾实测为零");
+    await userEvent.click(screen.getByRole("button", { name: "确认复查并删除" }));
+    expect(await screen.findByTestId("credentials-batch-result")).toHaveTextContent("已删除 2 个，跳过 203 个");
+    const sent = requests(spy);
+    expect(sent).toHaveLength(2);
+    expect(sent[0].ids).toHaveLength(200);
+    expect(sent[0].zero_tokens).toEqual({ "mi-5": "tok-5" });
+    expect(sent[1].ids).toHaveLength(5);
+    expect(sent[1].zero_tokens).toEqual({ "mi-202": "tok-202" });
+    expect(screen.getByTestId("batch-selected-count")).toHaveTextContent("已选 203 个");
+  });
 });

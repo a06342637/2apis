@@ -447,6 +447,20 @@ class CredentialRepository:
             _clear_model_cooldowns(conn, credential_id)
         return cursor.rowcount > 0
 
+    def delete_disabled(self, credential_id: str) -> str | None:
+        """原子删除已禁用凭证（不复查上游）；返回跳过原因，None 表示已删除。"""
+        with self._db.transaction() as conn:
+            row = conn.execute(
+                "SELECT disabled FROM credentials WHERE id = ?", (credential_id,),
+            ).fetchone()
+            if row is None:
+                return "凭证不存在"
+            if not row["disabled"]:
+                return "账号未禁用"
+            conn.execute("DELETE FROM credentials WHERE id = ?", (credential_id,))
+            _clear_model_cooldowns(conn, credential_id)
+        return None
+
     def set_enabled(self, credential_id: str, enabled: bool,
                     *, now: int | None = None) -> bool:
         with self._db.transaction() as conn:
