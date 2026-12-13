@@ -31,9 +31,23 @@ describe("SystemReleaseHistory", () => {
   it("包含 v0.1.1 起每次发布，且不重复或留空", () => {
     const versions = RELEASE_NOTES.map(({ version }) => version);
     expect(new Set(versions).size).toBe(versions.length);
-    for (let patch = 1; patch <= 42; patch += 1) expect(versions).toContain(`0.1.${patch}`);
+    for (let patch = 1; patch <= 58; patch += 1) {
+      if (patch !== 47) expect(versions).toContain(`0.1.${patch}`);
+    }
+    expect(versions).not.toContain("0.1.47");
+    expect(versions).toHaveLength(57);
+    expect(RELEASE_NOTES.filter(({ published }) => published === false).map(({ version }) => version))
+      .toEqual(["0.1.57"]);
     expect(RELEASE_NOTES.every(({ title, changes, categories }) =>
       title.trim() && changes.length && categories.length)).toBe(true);
+  });
+
+  it("未独立发布的改动显示合并版本，不显示不存在的 GitHub 发布链接", () => {
+    render(<SystemReleaseHistory currentVersion="0.1.57" />);
+    const release = screen.getByText("v0.1.57").closest("details")!;
+    expect(within(release).getByText("未独立发布，改动合并至 v0.1.58")).toBeInTheDocument();
+    expect(within(release).queryByRole("link", { hidden: true })).not.toBeInTheDocument();
+    expect(within(release).getByText("当前版本")).toBeInTheDocument();
   });
 
   it("系列、5 版本分段和详情默认折叠，逐级展开后查看分类、说明和已安装标记", async () => {
@@ -49,16 +63,18 @@ describe("SystemReleaseHistory", () => {
     const series = seriesLabel.closest("details")!;
     expect(series).toHaveAttribute("open");
     const subgroups = within(series).getAllByTestId("release-subgroup");
-    expect(subgroups[0]).toHaveTextContent("v0.1.41 – v0.1.42");
-    expect(subgroups[1]).toHaveTextContent("v0.1.36 – v0.1.40");
-    expect(subgroups[2]).toHaveTextContent("v0.1.31 – v0.1.35");
+    expect(subgroups[0]).toHaveTextContent("v0.1.56 – v0.1.58");
+    expect(subgroups[1]).toHaveTextContent("v0.1.51 – v0.1.55");
+    expect(subgroups[2]).toHaveTextContent("v0.1.46 – v0.1.50");
     expect(subgroups.at(-1)).toHaveTextContent("v0.1.1 – v0.1.5");
     expect(within(subgroupLabel.closest("details")!).getByText("含当前版本")).toBeInTheDocument();
 
     const rows = within(series).getAllByTestId("release-item");
-    expect(rows[0]).toHaveTextContent("v0.1.42");
-    expect(rows[0]).toHaveTextContent("修复连接池 PoolTimeout 泄漏、Miora 工具收口与全新 Neon2API README");
-    expect(rows[1]).toHaveTextContent("v0.1.41");
+    expect(rows[0]).toHaveTextContent("v0.1.58");
+    expect(rows[0]).toHaveTextContent("告警全部删除、十条分页与阅读确认");
+    expect(rows[1]).toHaveTextContent("v0.1.57");
+    expect(rows[1]).toHaveTextContent("未独立发布，合并至 v0.1.58");
+    expect(rows[2]).toHaveTextContent("v0.1.56");
     expect(rows.at(-1)).toHaveTextContent("v0.1.1");
 
     await user.click(subgroupLabel);

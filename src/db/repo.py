@@ -1886,21 +1886,45 @@ class AlertRepository:
         clause = sql_order(sort, order, ALERT_SORT_COLUMNS,
                            default_key="ts", default_desc=True, tiebreak="id")
         rows = self._db.connect().execute(
-            f"SELECT * FROM alert_events ORDER BY {clause} LIMIT ? OFFSET ?",
+            f"SELECT * FROM alert_events WHERE deleted_at IS NULL "
+            f"ORDER BY {clause} LIMIT ? OFFSET ?",
             (max(1, min(200, limit)), max(0, offset))).fetchall()
         return [dict(row) for row in rows]
 
     def count_all(self) -> int:
         """告警总数（分页端点算页数用）。"""
         row = self._db.connect().execute(
-            "SELECT COUNT(*) AS n FROM alert_events").fetchone()
+            "SELECT COUNT(*) AS n FROM alert_events WHERE deleted_at IS NULL").fetchone()
         return int(row["n"])
 
-    def count_unresolved(self) -> int:
-        """**仍在告警中**的条数（`resolved_at IS NULL`）——侧栏角标用。
+    def count_unread(self) -> int:
+        """全部未读告警数（包括已恢复历史），与事件是否恢复独立。"""
+        row = self._db.connect().execute(
+            "SELECT COUNT(*) AS n FROM alert_events "
+            "WHERE read_at IS NULL AND deleted_at IS NULL").fetchone()
+        return int(row["n"])
 
-        与 `count_all()` 不是一回事：那个含已恢复的历史行，是分页总数。
-        角标只该数「现在还没好」的，否则恢复后角标永远不灭。
+    def mark_all_read(self, now: int | None = None) -> int:
+        """跨分页确认全部未读记录；幂等且不触碰持续事件的恢复/去重状态。"""
+        with self._db.transaction() as conn:
+            cursor = conn.execute(
+                "UPDATE alert_events SET read_at = ? "
+                "WHERE read_at IS NULL AND deleted_at IS NULL", (_now(now),))
+        return cursor.rowcount
+
+    def delete_all(self, now: int | None = None) -> int:
+        """隐藏所有分页通知，保留持续事件状态供重启去重；删除不是恢复。"""
+        with self._db.transaction() as conn:
+            cursor = conn.execute(
+                "UPDATE alert_events SET deleted_at = ? WHERE deleted_at IS NULL",
+                (_now(now),))
+        return cursor.rowcount
+
+    def count_unresolved(self) -> int:
+        """**仍在告警中**的条数（`resolved_at IS NULL`），供状态统计使用。
+
+        与分页总数 `count_all()`、阅读角标 `count_unread()` 各自独立。
+        阅读确认不会改变这里的计数或持续事件去重状态。
         """
         row = self._db.connect().execute(
             "SELECT COUNT(*) AS n FROM alert_events WHERE resolved_at IS NULL").fetchone()
@@ -1941,7 +1965,8 @@ class AlertRepository:
         with self._db.transaction() as conn:
             cursor = conn.execute(
                 "UPDATE alert_events SET resolved_at = ? "
-                "WHERE id = ? AND resolved_at IS NULL", (resolved_at, alert_id))
+                "WHERE id = ? AND resolved_at IS NULL AND deleted_at IS NULL",
+                (resolved_at, alert_id))
         return cursor.rowcount
 
     def resolve(self, rule: str, scope: str, now: int | None = None) -> int:

@@ -119,7 +119,9 @@ SCHEMA_NAME = "schema.sql"
 # 47：log_events 新增 provider / credential_id；老库历史行保留 NULL，读路径按需补齐展示。
 # 48：credentials 新增 checkin_paused；默认 0，升级后已有账号照常签到。
 # 49：credentials 新增 has_refresh_token；老库补 NULL 按需推导，新写落 0/1。
-SCHEMA_VERSION = 49
+# 50：alert_events 新增 read_at；阅读确认不改变恢复状态，老库 NULL=未读。
+# 51：alert_events 新增 deleted_at；隐藏通知并保留持续事件状态。
+SCHEMA_VERSION = 51
 
 # (表, 列定义)：历史库升级时逐条补列
 _MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -180,6 +182,8 @@ _MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
     # 告警恢复时刻（迟滞状态机确认恢复后写入）：老库补列后历史行为 NULL
     # （全部视为「仍在告警中」/未恢复，不影响既有记录展示）。
     ("alert_events", "resolved_at INTEGER"),
+    ("alert_events", "read_at INTEGER"),
+    ("alert_events", "deleted_at INTEGER"),
     # 运维标签（仅列表展示与筛选，不参与调度）：老库补 '' 后全部凭证无标签，
     # 筛选界面默认「全部标签」下行为与补列前一致。
     ("credentials", "tags TEXT NOT NULL DEFAULT ''"),
@@ -227,8 +231,10 @@ _MIGRATION_COLUMN_DROPS: tuple[tuple[str, str], ...] = (
 # 此时还没补上新列，会直接 `no such column` 报错（见 idx_alert_unresolved 的
 # resolved_at——它本身是第 21 版迁移补的列）。放这里 = 先补列再建索引。
 _MIGRATION_INDEXES: tuple[tuple[str, str, str], ...] = (
-    # 侧栏角标只数「仍在告警中」（resolved_at IS NULL）：避免每次轮询全表扫。
+    # 事件恢复状态查询（resolved_at IS NULL），独立于阅读确认。
     ("idx_alert_unresolved", "alert_events", "resolved_at"),
+    # 未读角标轮询使用，必须在老库补 read_at 之后建立。
+    ("idx_alert_unread", "alert_events", "read_at"),
     # 按 Key 计量 / 自助用量只查「某把 Key + 时间窗」，必须走索引不能全表扫；
     # api_key_id 是第 26 版才补的列，索引只能在这里建。
     ("idx_usage_key", "usage_events", "api_key_id, ts"),

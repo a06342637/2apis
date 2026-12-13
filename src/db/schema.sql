@@ -394,8 +394,12 @@ CREATE TABLE IF NOT EXISTS alert_events (
     delivery_error TEXT,
     -- 恢复通知：该 (规则, 对象) 的告警在此时刻被观测到恢复（NULL=仍在告警中）。
     -- 迟滞状态机在内存里维护「连续命中/连续恢复」计数，只有确认恢复才写这里，
-    -- 并外推一条 resolved 通知（见 src/tasks/alerting.py）。
-    resolved_at    INTEGER
+    -- 恢复仅更新记录，不外推恢复通知（见 src/tasks/alerting.py）。
+    resolved_at    INTEGER,
+    -- 阅读确认独立于恢复状态；NULL=未读，不参与持续事件去重。
+    read_at        INTEGER,
+    -- 通知删除不解除故障：隐藏记录仍参与持续事件重启去重。
+    deleted_at     INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS idx_alert_ts ON alert_events(ts);

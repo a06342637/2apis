@@ -928,3 +928,31 @@ def test_migrate_adds_has_refresh_token_and_derives_legacy_rows(memory_repo):
     listed_after = {row["id"]: row for row in credentials.list_all()}
     assert listed_after[old_no_rt]["has_refresh_token"] is True
     assert listed_after[old_with_rt]["has_refresh_token"] is False
+
+
+def test_alert_read_at_migrates_legacy_rows_without_resolving(memory_repo):
+    """Version 49 rows remain unread; repeat migration preserves acknowledgement."""
+    from src.db.migrate import SCHEMA_VERSION
+
+    _, db = memory_repo
+    conn = db.connect()
+    conn.execute("DROP INDEX idx_alert_unread")
+    conn.execute("ALTER TABLE alert_events DROP COLUMN read_at")
+    conn.execute("PRAGMA user_version = 49")
+    conn.execute(
+        "INSERT INTO alert_events(id, ts, rule, severity, scope, message, resolved_at) "
+        "VALUES ('active', 100, 'pool_empty', 'critical', 'pool', 'active', NULL), "
+        "('recovered', 101, 'task_failed', 'warning', 'task', 'recovered', 150)"
+    )
+    apply_schema(conn)
+    rows = conn.execute(
+        "SELECT id, ts, resolved_at, read_at FROM alert_events ORDER BY id"
+    ).fetchall()
+    assert [tuple(row) for row in rows] == [
+        ("active", 100, None, None), ("recovered", 101, 150, None)]
+    conn.execute("UPDATE alert_events SET read_at = 200 WHERE id = 'active'")
+    apply_schema(conn)
+    assert conn.execute("SELECT read_at FROM alert_events WHERE id='active'").fetchone()[0] == 200
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 51
+    assert "idx_alert_unread" in {
+        row[1] for row in conn.execute("PRAGMA index_list(alert_events)").fetchall()}

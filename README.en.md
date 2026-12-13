@@ -488,7 +488,7 @@ Twelve tasks run through `TaskRunner`, failures isolated: quota probe, token pre
 
 ### Operations alerts
 
-Nine rules feed `alert_events` (`/alerts`, admin only):
+Nine rules feed `alert_events` (`/alerts`, admin only). The list defaults to 10 rows per page. *Mark all read* acknowledges unread alerts across every page, including resolved history; `read_at` is independent of `resolved_at`, so reading never resolves an incident or resets deduplication. The sidebar badge counts unread alerts. *Delete all alerts* requires confirmation and clears visible notifications across all pages without resolving faults; internal open-incident deduplication survives deletion and restarts, so persistent issues do not notify again:
 
 | Rule | Condition |
 |---|---|

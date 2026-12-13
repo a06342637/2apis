@@ -36,3 +36,26 @@ def test_prune_only_expired_resolved_alerts(memory_repo):
     assert restarted.prune(keep_days=2, now=now) == 1
     assert restarted.count_all() == 4
     assert restarted.count_unresolved() == 0
+
+
+def test_read_all_preserves_incident_state_and_timestamp(memory_repo):
+    _, db = memory_repo
+    alerts = AlertRepository(db)
+    assert alerts.count_unread() == 0
+    assert alerts.mark_all_read(now=50) == 0
+    active = alerts.record(rule="pool_empty", severity="critical", scope="pool",
+                           message="active", now=100)
+    recovered = alerts.record(rule="task_failed", severity="warning", scope="task",
+                              message="recovered", now=101)
+    alerts.resolve_by_id(recovered, now=150)
+    assert alerts.count_unread() == 2
+    assert alerts.mark_all_read(now=200) == 2
+    assert alerts.mark_all_read(now=300) == 0
+    rows = {row["id"]: row for row in alerts.recent()}
+    assert rows[active]["read_at"] == rows[recovered]["read_at"] == 200
+    assert rows[active]["resolved_at"] is None
+    assert rows[recovered]["resolved_at"] == 150
+    assert alerts.count_unresolved() == 1
+    assert alerts.last_ts("pool_empty", "pool") == 100
+    assert AlertRepository(db).count_unread() == 0
+    assert len(AlertRepository(db).unresolved()) == 1

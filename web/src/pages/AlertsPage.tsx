@@ -1,14 +1,14 @@
 import { BellRing, CheckCheck } from "lucide-react";
 import { useState } from "react";
 import { ALERT_RULE_LABEL, formatTime } from "../api/display";
-import { useAlerts, useResolveAlert } from "../api/hooks";
+import { useAlerts, useDeleteAllAlerts, useReadAllAlerts, useResolveAlert } from "../api/hooks";
 import { useSessionContext } from "../Layout";
+import { useDialogFocus } from "../hooks/useDialogFocus";
 import { useSort } from "../hooks/useSort";
 import { PageHeader } from "../components/PageHeader";
 import { PageSkeleton } from "../components/PageSkeleton";
 import { Pagination } from "../components/Pagination";
 import { SortableHead } from "../components/SortableHead";
-import { DEFAULT_PAGE_SIZE } from "../lib/constants";
 import {
   Badge,
   Button,
@@ -34,14 +34,21 @@ export function AlertsPage() {
   const session = useSessionContext();
   const { sort, order, toggle } = useSort("ts", "desc", { ts: "desc" });
   const [page, setPage] = useState(0);
-  const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE);
+  const [pageSize, setPageSize] = useState(10);
   // 30 秒轮询：告警是「刚刚发生了什么」，用户停留时自动刷新。
   const { data, isLoading, isFetching, isError } = useAlerts(
     session.username, 30_000, sort, order, pageSize, page * pageSize);
   const resolve = useResolveAlert(session.username);
+  const readAll = useReadAllAlerts(session.username);
+  const deleteAll = useDeleteAllAlerts(session.username);
+  const [confirmDelete, setConfirmDelete] = useState(false);
 
   const alerts = data?.alerts ?? [];
   const total = data?.total ?? 0;
+  // 后端总数跨分页；旧响应缺字段时不把当前页已读误当成全表已读。
+  const hasUnread = data?.unread_total !== undefined
+    ? data.unread_total > 0
+    : alerts.some((alert) => alert.read_at == null) || total > alerts.length;
   // 正在处置的那条：只禁用它自己的按钮，别把整张表锁住
   const resolvingId = resolve.isPending ? resolve.variables : undefined;
 
@@ -63,6 +70,47 @@ export function AlertsPage() {
         description="后台周期评估九类规则：凭证池耗尽、任务连续失败、token 临近到期、上游错误率、单 Key 用量、非工作时段请求、成本预算、渠道零成功、签到连续失败。同一事件仅首次记录并推送，持续期间不重复提醒，重启后仍去重；恢复只更新原记录，不另发通知。恢复后再发生可重新提醒；签到失败每天每账号最多一次，token 新到期时间视为新事件。规则已下线或误报时可手动标记恢复。"
         icon={<BellRing className="size-5" />}
       />
+
+      <div className="flex flex-wrap items-center gap-3">
+        <Button
+          size="sm"
+          data-testid="alerts-read-all"
+          disabled={isLoading || isError || isFetching || readAll.isPending || deleteAll.isPending || !hasUnread}
+          onClick={() => readAll.mutate()}
+        >
+          <CheckCheck className="mr-1 size-3" />
+          {readAll.isPending ? "标记中…" : "全部标记已读"}
+        </Button>
+        <span className="text-xs text-muted-foreground">
+          覆盖所有分页的历史告警（含已恢复记录），不改变告警恢复状态。
+        </span>
+      </div>
+      <Button variant="danger" size="sm" data-testid="alerts-delete-all"
+              disabled={isLoading || isError || isFetching || readAll.isPending || deleteAll.isPending || total === 0}
+              onClick={() => { deleteAll.reset(); setConfirmDelete(true); }}>
+        删除全部通知
+      </Button>
+      {confirmDelete && (
+        <DeleteAlertsDialog total={total} busy={deleteAll.isPending}
+          onCancel={() => setConfirmDelete(false)}
+          onConfirm={() => deleteAll.mutate(undefined, { onSuccess: () => {
+            setPage(0); setConfirmDelete(false);
+          } })} />
+      )}
+      {deleteAll.isError && (
+        <div data-testid="delete-all-error" role="alert">
+          <Notice tone="danger" className="text-sm">
+            删除全部通知失败：{deleteAll.error instanceof Error ? deleteAll.error.message : "未知错误"}
+          </Notice>
+        </div>
+      )}
+      {readAll.isError && (
+        <div data-testid="read-all-error" role="alert">
+          <Notice tone="danger" className="text-sm">
+            全部标记已读失败：{readAll.error instanceof Error ? readAll.error.message : "未知错误"}
+          </Notice>
+        </div>
+      )}
 
       {resolve.isError && (
         <div data-testid="resolve-error" role="alert">
@@ -91,7 +139,7 @@ export function AlertsPage() {
           <EmptyState
             icon={<BellRing className="size-5" />}
             title="暂无告警记录"
-            description="后台评估命中风险后在此落库；一切正常时保持空白。"
+            description="后台评估命中风险后在此通知；清空列表不代表故障已恢复。"
             data-testid="no-alerts"
           />
         ) : (
@@ -110,6 +158,7 @@ export function AlertsPage() {
                   <TableHead>说明</TableHead>
                   <SortableHead label="推送" columnKey="delivered" active={sort === "delivered"}
                                 direction={order} onToggle={toggleSort} testId="sort-delivered" />
+                  <TableHead>阅读</TableHead>
                   <TableHead>操作</TableHead>
                 </TableRow>
               </TableHeader>
@@ -147,6 +196,11 @@ export function AlertsPage() {
                           {alert.delivery_error ? "推送失败" : "站内"}
                         </Badge>
                       )}
+                    </TableCell>
+                    <TableCell label="阅读">
+                      <Badge tone={alert.read_at == null ? "warn" : "muted"}>
+                        {alert.read_at == null ? "未读" : "已读"}
+                      </Badge>
                     </TableCell>
                     <TableCell label="操作">
                       {alert.resolved_at === null ? (
@@ -186,6 +240,30 @@ export function AlertsPage() {
         webhook 地址与各规则阈值见「任务与配置」页的「运维告警」卡片。
         「标记恢复」用于规则已下线或误报等后台无法自动判定的情况，操作会记入审计。
       </Notice>
+    </div>
+  );
+}
+
+function DeleteAlertsDialog({ total, busy, onCancel, onConfirm }: {
+  total: number; busy: boolean; onCancel: () => void; onConfirm: () => void;
+}) {
+  const ref = useDialogFocus<HTMLDivElement>(busy ? undefined : onCancel);
+  return (
+    <div className="fixed inset-0 z-50 grid place-items-center bg-black/50 p-4 backdrop-blur-sm">
+      <div ref={ref} role="dialog" aria-modal="true" aria-label="删除全部告警通知"
+           className="w-full max-w-md space-y-3 rounded-xl border border-border bg-card p-5 shadow-xl">
+        <h2 className="text-sm font-semibold">删除全部告警通知</h2>
+        <p className="text-sm text-muted-foreground">
+          将删除所有分页的全部 {total} 条通知（含已读、未读和已恢复记录），不可撤销。
+          此操作仅清空通知列表，不解除故障，持续事件不重报；故障恢复后再次发生仍会通知。
+        </p>
+        <div className="flex justify-end gap-2">
+          <Button variant="ghost" data-testid="alerts-delete-cancel" disabled={busy} onClick={onCancel}>取消</Button>
+          <Button variant="danger" data-testid="alerts-delete-confirm" disabled={busy} onClick={onConfirm}>
+            {busy ? "删除中…" : "确认删除全部"}
+          </Button>
+        </div>
+      </div>
     </div>
   );
 }
