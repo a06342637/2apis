@@ -202,7 +202,16 @@ HOT_SETTINGS: tuple[HotSetting, ...] = (
                "后台 token 预刷新任务的一轮间隔；下限 5 分钟。短寿命渠道"
                "（CodeArts STS 2h）会把预刷新窗口封顶，此时该周期必须窄于窗口，"
                "否则窗口整轮漏过、凭证拖到到期才刷（上游 401 + 管理台标红）。",
-               minimum=5, task="refresh", floor=5),
+               minimum=5, task="refresh", section="预刷新周期", floor=5),
+    HotSetting("alert_token_expiry_hours", int, "token 到期预警窗口（小时）",
+               "全部渠道凭证的 token 剩余时间少于该小时数时产生临近到期提醒；"
+               "0 = 关闭全部渠道的 token 临近到期通知（默认 1 小时）。",
+               minimum=0, task="refresh", section="token 到期提醒"),
+    HotSetting("alert_token_expiry_cooldown_hours", int, "单账号到期通知最小间隔（小时）",
+               "全部渠道生效：同一账号在该小时数内最多发送一次「token 临近到期」通知"
+               "（默认 24 小时，即单账号每天最多提醒一次），避免 CodeArts 2h STS 等"
+               "短寿命 token 频繁续签轮转反复刷屏；设为 0 则每次新到期时间都提醒。",
+               minimum=0, maximum=720, task="refresh", section="token 到期提醒"),
     HotSetting("maintenance_concurrency", int, "全局并发",
                "所有渠道共享的维护任务在途上限。调低时不打断已开始的任务。",
                minimum=1, maximum=16, group="maintenance_queue"),
@@ -402,9 +411,6 @@ HOT_SETTINGS: tuple[HotSetting, ...] = (
                minimum=0, task="alert", section="规则阈值"),
     HotSetting("alert_task_failures", int, "任务连续失败阈值",
                "某后台任务连续失败达到该次数时告警（成功一轮清零）；0 关闭该规则。",
-               minimum=0, task="alert", section="规则阈值"),
-    HotSetting("alert_token_expiry_hours", int, "token 到期预警窗口（小时）",
-               "凭证 token 剩余时间少于该小时数时告警；0 关闭该规则。",
                minimum=0, task="alert", section="规则阈值"),
     HotSetting("alert_error_rate_threshold", float, "上游错误率阈值",
                "统计窗内失败占比达到该值时告警；0 关闭该规则。", minimum=0.0,
@@ -1206,6 +1212,10 @@ class RuntimeSettings:
     @property
     def alert_token_expiry_hours(self) -> int:
         return int(self.get("alert_token_expiry_hours"))
+
+    @property
+    def alert_token_expiry_cooldown_hours(self) -> int:
+        return int(self.get("alert_token_expiry_cooldown_hours"))
 
     @property
     def alert_error_rate_threshold(self) -> float:

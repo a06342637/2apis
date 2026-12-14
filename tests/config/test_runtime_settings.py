@@ -97,8 +97,10 @@ def test_sections_only_inside_task_cards():
             assert item.section.strip(), item.key
     alert_sections = [item.section for item in HOT_SETTINGS if item.task == "alert"]
     assert alert_sections == [
-        "基础与迟滞"] * 8 + ["规则阈值"] * 6 + ["单 Key 与时段"] * 5 + \
+        "基础与迟滞"] * 8 + ["规则阈值"] * 5 + ["单 Key 与时段"] * 5 + \
         ["月度预算"] * 2 + ["渠道与签到"] * 4
+    refresh_sections = [item.section for item in HOT_SETTINGS if item.task == "refresh"]
+    assert refresh_sections == ["预刷新周期", "token 到期提醒", "token 到期提醒"]
 
 
 # ------------------------------------------------------------ 值解析与校验
@@ -560,6 +562,8 @@ def test_every_hot_setting_is_read_lazily_not_baked_at_startup(admin_app):
         "pacer_max_seconds": 8,
         "quota_probe_minutes": 33,
         "refresh_interval_minutes": 21,
+        "alert_token_expiry_hours": 2,
+        "alert_token_expiry_cooldown_hours": 48,
         "miora_auto_refresh_enabled": False,
         "miora_refresh_skew_hours": 48,
         "miora_tool_block_retries": 3,
@@ -598,6 +602,8 @@ def test_every_hot_setting_is_read_lazily_not_baked_at_startup(admin_app):
     # 后台任务周期与开关
     assert runner._quota_interval == 33 * 60        # noqa: SLF001
     assert runner._refresh_interval == 21 * 60      # noqa: SLF001
+    assert runner._alert._token_expiry_hours() == 2          # noqa: SLF001
+    assert runner._alert._token_expiry_cooldown_hours() == 48  # noqa: SLF001
     assert runner._refresh._miora_auto_refresh_enabled() is False  # noqa: SLF001
     assert runner._refresh._miora_skew_seconds() == 48 * 3600      # noqa: SLF001
     assert app.state.services.registry["miora"].client._tool_block_retries() == 3  # noqa: SLF001

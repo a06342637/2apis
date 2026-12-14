@@ -120,7 +120,9 @@ services:
       # 任务连续失败达到该次数即告警；0 关闭该规则
       ALERT_TASK_FAILURES: ${ALERT_TASK_FAILURES:-3}
       # token 剩余少于该小时数即告警；0 关闭该规则
-      ALERT_TOKEN_EXPIRY_HOURS: ${ALERT_TOKEN_EXPIRY_HOURS:-24}
+      ALERT_TOKEN_EXPIRY_HOURS: ${ALERT_TOKEN_EXPIRY_HOURS:-1}
+      # 单账号 token 到期提醒最小间隔（小时）；默认 24（单账号每天最多一次），0 = 每次新到期时间都报
+      ALERT_TOKEN_EXPIRY_COOLDOWN_HOURS: ${ALERT_TOKEN_EXPIRY_COOLDOWN_HOURS:-24}
       # 上游错误率：窗内失败占比达到阈值且样本数足够时告警；阈值 0 关闭该规则
       ALERT_ERROR_RATE_THRESHOLD: ${ALERT_ERROR_RATE_THRESHOLD:-0.5}
       ALERT_ERROR_RATE_MIN_REQUESTS: ${ALERT_ERROR_RATE_MIN_REQUESTS:-20}

@@ -11,6 +11,7 @@ import json
 import logging
 from asyncio import ensure_future as _ensure_future
 from asyncio import shield as _shield
+from asyncio import wait as _wait
 from collections.abc import AsyncIterator
 from contextlib import aclosing, suppress
 from dataclasses import dataclass
@@ -38,6 +39,7 @@ _FAILED_STOP_REASONS = ("error", "failed", "cancelled", "canceled", "refusal")
 # 但空闲、噪声心跳及异常上游不能无限占用同一个账号。
 PROMPT_MAX_SECONDS = 1200.0
 PERMISSION_REPLY_TIMEOUT_SECONDS = 5.0
+POST_CLOSE_GRACE_SECONDS = 0.25
 _AFTER_DENIAL_INCOMPLETE = (
     "Miora turn ended without confirmation after denying cloud-tool permission"
 )
@@ -111,6 +113,24 @@ async def _finish_shielded(awaitable: Any) -> None:
                 cancelled = True
     if cancelled:
         raise asyncio.CancelledError
+
+
+async def _run_cancel_once(awaitable: Any) -> None:
+    """Isolate httpx/httpcore cleanup from repeated asyncio.Task.cancel() calls.
+
+    httpcore's AsyncShieldCancellation relies on anyio.CancelScope(shield=True),
+    which does not shield raw asyncio.Task.cancel(). Running the HTTP stream in
+    a dedicated child task ensures it receives at most one cancellation so
+    AsyncHTTP11Connection._response_closed() cannot be aborted mid-cleanup.
+    """
+    inner = _ensure_future(awaitable)
+    try:
+        await _shield(inner)
+    except asyncio.CancelledError:
+        inner.cancel()
+        with suppress(asyncio.CancelledError):
+            await _finish_shielded(inner)
+        raise
 
 
 class AcpConnection:
@@ -202,6 +222,9 @@ class AcpConnection:
             await self._queue.put(frame)
 
     async def _post(self, request: dict) -> None:
+        await _run_cancel_once(self._post_once(request))
+
+    async def _post_once(self, request: dict) -> None:
         expects_result = "id" in request and "method" in request
         is_callback_reply = "id" in request and not expects_result
         client = self.post_client if expects_result else self.control_client
@@ -225,15 +248,16 @@ class AcpConnection:
             if "text/event-stream" in content_type:
                 received_result = False
                 try:
-                    async for frame in jsonrpc_frames(response):
-                        _check_callback_ack(frame, is_callback_reply)
-                        if (
-                            frame.get("id") == request.get("id")
-                            and ("result" in frame or "error" in frame)
-                        ):
-                            received_result = True
-                        if expects_result:
-                            await self._publish(frame)
+                    async with aclosing(jsonrpc_frames(response)) as stream_frames:
+                        async for frame in stream_frames:
+                            _check_callback_ack(frame, is_callback_reply)
+                            if (
+                                frame.get("id") == request.get("id")
+                                and ("result" in frame or "error" in frame)
+                            ):
+                                received_result = True
+                            if expects_result:
+                                await self._publish(frame)
                 except (httpx.ReadError, httpx.RemoteProtocolError, httpx.ReadTimeout):
                     # 200 SSE 的 POST 读取中断与缺少终态的 EOF 同义；GET 决定能否恢复。
                     # 已派发的 RPC error 不会消失；非 prompt 控制请求仍上抛原异常。
@@ -383,11 +407,13 @@ class AcpConnection:
                                     # POST 的成功 result 将本轮部分回答收成成功。
                                     label = reason if reason in _FAILED_STOP_REASONS else "unknown"
                                     logger.warning("Miora ACP turn failed: stop_reason=%s", label)
+                                    is_refusal = (
+                                        not self.prompt_callback_seen and reason == "refusal"
+                                    )
                                     raise UpstreamIncompleteResponse(
                                         "Miora ACP 对话未成功结束",
-                                        may_be_credit_exhausted=(
-                                            not self.prompt_callback_seen and reason == "refusal"
-                                        ),
+                                        may_be_credit_exhausted=is_refusal,
+                                        retryable_before_output=is_refusal,
                                     )
                         yield frame
                 # GET endTurn 是内容已全部送达的栅栏；POST result 先到也不丢尾帧。
@@ -417,7 +443,14 @@ class AcpConnection:
             raise UpstreamProtocolViolation("Miora ACP 请求超时") from error
         finally:
             self._active_method = ""
-            task.cancel()
+            if (not is_prompt and result is not None
+                    and "error" not in result and not task.done()):
+                # 控制 RPC 的结果常先于 POST 202 抵达 GET 流：给短暂宽限让 202
+                # 自然落完归还空闲连接，避免在 send/aclose 边界硬取消导致连接池耗尽。
+                with CancelScope(shield=True), suppress(asyncio.CancelledError):
+                    await _wait({task}, timeout=POST_CLOSE_GRACE_SECONDS)
+            if not task.done():
+                task.cancel()
             with suppress(asyncio.CancelledError):
                 await _finish_shielded(task)
 

@@ -354,6 +354,9 @@ class Settings(BaseSettings):
     alert_task_failures: int = 3
     # token 临近到期：剩余时间少于该小时数即告警（0 关闭该规则）
     alert_token_expiry_hours: int = 1
+    # 单账号 token 到期提醒最小间隔（小时）：默认 24（单账号每天最多通知一次）；
+    # 0 表示每次新到期时间都提醒。防止 CodeArts 2h STS 等短寿命 token 轮转刷屏。
+    alert_token_expiry_cooldown_hours: int = 24
     # 上游错误率骤升：统计窗内失败占比超过该值、且样本数足够时告警（0 关闭）
     alert_error_rate_threshold: float = 0.5
     alert_error_rate_min_requests: int = 20
