@@ -83,6 +83,13 @@ class MioraQueueTimeout(UpstreamProtocolViolation):
         return ErrKind.UPSTREAM_PROTOCOL
 
 
+class MioraModelUnavailable(InvalidModelName):
+    """单账号目录缺失该模型：按模型级 BLOCKED 跳过当前账号并继续换号。"""
+
+    def kind(self) -> ErrKind:
+        return ErrKind.BLOCKED
+
+
 class MioraCloudToolBlocked(UpstreamTurnFailure):
     """Reject native/cloud execution; it is not a caller function result."""
 
@@ -934,7 +941,7 @@ class MioraClient(LazyClients):
                 await self.fetch_models(credential)
             selected = account.selections.get(model)
             if selected is None:
-                raise InvalidModelName("Miora 不提供指定模型")
+                raise MioraModelUnavailable("Miora 不提供指定模型")
             # tier/effort 属于运行时全局设置，整轮按账号串行；不同账号仍并行。
             async with self._account_turn(account):
                 if self.before_inference is not None:
@@ -945,7 +952,7 @@ class MioraClient(LazyClients):
                 # 等锁期间后台目录可能更新映射或移除模型，不能沿用旧 model/tier。
                 selected = account.selections.get(model)
                 if selected is None:
-                    raise InvalidModelName("Miora 模型目录已更新，不再提供指定模型")
+                    raise MioraModelUnavailable("Miora 模型目录已更新，不再提供指定模型")
                 if any(item.get("type") == "image" for item in prompt):
                     supports_img = next(
                         (item.supports_images for item in account.models if item.id == model),
@@ -1062,9 +1069,17 @@ class MioraClient(LazyClients):
                 f"{API}/cloud-agent/runtimes/{account.runtime_id}/update-subagent-models",
                 body={"tierKey": tier})
         # runtime effort 是账号共享状态，每轮明确写入，不能继承上一调用的档位。
-        await self._request(credential, "POST",
-            f"{API}/cloud-agent/runtimes/{account.runtime_id}/update-effort",
-            body={"effort": payload.get("reasoning_effort") or "medium"})
+        try:
+            await self._request(credential, "POST",
+                f"{API}/cloud-agent/runtimes/{account.runtime_id}/update-effort",
+                body={"effort": payload.get("reasoning_effort") or "medium"})
+        except MioraHTTPError as error:
+            if error.status == 400 and b"set effort failed" in error.body.lower():
+                # 沙箱运行时状态异常导致写档位失败：清掉本地缓存引用并按软错换号，
+                # 绝不能归为模型不支持而跳过整个 Miora 渠道。
+                account.runtime_id = ""
+                raise MioraHTTPError(502, error.body) from error
+            raise
         tools = bool(payload.get("tools"))
         handoff = _ToolHandoff(
             tools and payload.get("tool_choice") != "none",
@@ -1193,6 +1208,14 @@ class MioraClient(LazyClients):
                     account.runtime_id = ""
                 if not paid or progressed:
                     error.may_be_credit_exhausted = False
+                if error.retryable_before_output and (
+                    yielded_visible
+                    or (
+                        bool(handoff.attempts)
+                        and not handoff.only_unknown_caller_attempts()
+                    )
+                ):
+                    error.retryable_before_output = False
                 raise
             finally:
                 if finish is None:

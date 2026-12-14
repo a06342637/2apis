@@ -1000,3 +1000,198 @@ async def test_refusal_retryable_before_output_flags_buffered_vs_native_attempt(
             ]
     assert native_caught.value.retryable_before_output is False
 
+
+async def test_get_end_turn_refusal_preserves_or_clears_retryable_before_output(
+    acp, api, monkeypatch,
+):
+    from src.provider.base import UpstreamIncompleteResponse
+    from tests.provider.miora.test_client import RAW, FakeAcp
+
+    async def load_ok(self, method, params):
+        return RAW if method == "session/load" else {}
+
+    monkeypatch.setattr(FakeAcp, "call", load_ok)
+    _, transport = api
+
+    # 1. GET session/endTurn refusal after buffered thought (yielded_visible=False) keeps retryable.
+    async def get_refusal_after_buffered_thought(self, method, params):
+        if method != "session/prompt":  # pragma: no cover - call() 已桩住控制请求
+            yield {"jsonrpc": "2.0", "id": 1, "result": {}}
+            return
+        yield update("agent_thought_chunk", "buffered thought before GET endTurn refusal")
+        raise UpstreamIncompleteResponse(
+            "Miora ACP 对话未成功结束",
+            may_be_credit_exhausted=True,
+            retryable_before_output=True,
+        )
+
+    monkeypatch.setattr(FakeAcp, "rpc_frames", get_refusal_after_buffered_thought)
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = MioraClient(short_client=http, stream_client=http, tool_block_retries=2)
+        with pytest.raises(UpstreamIncompleteResponse) as caught:
+            _ = [
+                event
+                async for event in client.stream_chat(
+                    MioraCredential("long", uid="account"), PAYLOAD, "hy4flash-free"
+                )
+            ]
+    assert caught.value.may_be_credit_exhausted is False
+    assert caught.value.retryable_before_output is True
+
+    # 2. GET session/endTurn refusal after 2x unknown caller__* notices keeps retryable.
+    prompts_seen = 0
+
+    async def get_double_unknown_caller_refusal(self, method, params):
+        nonlocal prompts_seen
+        if method != "session/prompt":  # pragma: no cover - call() 已桩住控制请求
+            yield {"jsonrpc": "2.0", "id": 1, "result": {}}
+            return
+        prompts_seen += 1
+        yield update(
+            "agent_message_chunk",
+            'Tool "caller__read" does not exist in the current tool set.',
+        )
+        raise UpstreamIncompleteResponse(
+            "Miora ACP 对话未成功结束",
+            may_be_credit_exhausted=True,
+            retryable_before_output=True,
+        )
+
+    monkeypatch.setattr(FakeAcp, "rpc_frames", get_double_unknown_caller_refusal)
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = MioraClient(short_client=http, stream_client=http, tool_block_retries=2)
+        with pytest.raises(UpstreamIncompleteResponse) as double_caught:
+            _ = [
+                event
+                async for event in client.stream_chat(
+                    MioraCredential("long", uid="account"), PAYLOAD, "hy4flash-free"
+                )
+            ]
+    assert prompts_seen == 2
+    assert double_caught.value.may_be_credit_exhausted is False
+    assert double_caught.value.retryable_before_output is True
+
+    # 3. GET session/endTurn refusal AFTER visible output clears retryable_before_output.
+    monkeypatch.setattr(FakeAcp, "rpc_frames", get_refusal_after_buffered_thought)
+    async with httpx.AsyncClient(transport=transport) as http:
+        # tool_block_retries=0 disables buffering, so agent_thought_chunk sets yielded_visible=True.
+        client = MioraClient(short_client=http, stream_client=http, tool_block_retries=0)
+        with pytest.raises(UpstreamIncompleteResponse) as visible_caught:
+            _ = [
+                event
+                async for event in client.stream_chat(
+                    MioraCredential("long", uid="account"), PAYLOAD, "hy4flash-free"
+                )
+            ]
+    assert visible_caught.value.retryable_before_output is False
+
+    # 4. GET session/endTurn refusal AFTER real native tool attempt clears retryable_before_output.
+    from src.provider.miora.acp import AcpPermissionDenied
+
+    async def get_refusal_after_real_native(self, method, params):
+        if method != "session/prompt":  # pragma: no cover - call() 已桩住控制请求
+            yield {"jsonrpc": "2.0", "id": 1, "result": {}}
+            return
+        yield native(tool_id="real-exec-get", tool_kind="execute")
+        yield AcpPermissionDenied(tool_call_id="real-exec-get")
+        yield native("tool_call_update", tool_id="real-exec-get", status="failed", rawOutput={})
+        raise UpstreamIncompleteResponse(
+            "Miora ACP 对话未成功结束",
+            may_be_credit_exhausted=True,
+            retryable_before_output=True,
+        )
+
+    monkeypatch.setattr(FakeAcp, "rpc_frames", get_refusal_after_real_native)
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = MioraClient(short_client=http, stream_client=http, tool_block_retries=2)
+        with pytest.raises(UpstreamIncompleteResponse) as native_get_caught:
+            _ = [
+                event
+                async for event in client.stream_chat(
+                    MioraCredential("long", uid="account"), PAYLOAD, "hy4flash-free"
+                )
+            ]
+    assert native_get_caught.value.retryable_before_output is False
+
+
+@pytest.mark.parametrize(
+    ("message", "expected_status", "expected_kind", "runtime_cleared"),
+    [
+        ("set effort failed", 502, "soft", True),
+        ("other bad request", 400, "invalid", False),
+    ],
+)
+async def test_update_effort_set_effort_failed_resets_runtime_and_becomes_soft(
+    acp, api, monkeypatch, message, expected_status, expected_kind, runtime_cleared,
+):
+    from src.provider.miora.client import MioraHTTPError
+    from tests.provider.miora.test_client import RAW, FakeAcp
+
+    async def load_ok(self, method, params):
+        return RAW if method == "session/load" else {}
+
+    monkeypatch.setattr(FakeAcp, "call", load_ok)
+    _, base_transport = api
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/update-effort"):
+            return httpx.Response(
+                200,
+                json={"code": 10005, "failed": True, "httpStatus": 400, "message": message},
+            )
+        return await base_transport.handle_async_request(request)
+
+    cred = MioraCredential("long", uid="account")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+        client = MioraClient(short_client=http, stream_client=http)
+        with pytest.raises(MioraHTTPError) as caught:
+            _ = [event async for event in client.stream_chat(cred, PAYLOAD, "hy4flash-free")]
+        account = client._account(cred)
+    assert caught.value.status == expected_status
+    assert caught.value.kind().value == expected_kind
+    assert (account.runtime_id == "") is runtime_cleared
+
+
+async def test_single_account_missing_model_classifies_as_blocked_for_failover(
+    acp, api, monkeypatch,
+):
+    import asyncio
+
+    from src.engine.executor import _classify
+    from src.provider.base import ErrKind, InvalidModelName, Model
+    from src.provider.miora.client import MioraModelUnavailable
+    from tests.provider.miora.test_client import RAW, FakeAcp
+
+    async def load_ok(self, method, params):
+        return RAW if method == "session/load" else {}
+
+    monkeypatch.setattr(FakeAcp, "call", load_ok)
+    _, transport = api
+    cred = MioraCredential("long", uid="account")
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = MioraClient(short_client=http, stream_client=http)
+        # 1. Initial lookup missing model -> MioraModelUnavailable (InvalidModelName + BLOCKED).
+        with pytest.raises(MioraModelUnavailable) as caught:
+            _ = [event async for event in client.stream_chat(cred, {}, "missing-model")]
+        assert isinstance(caught.value, InvalidModelName)
+        assert caught.value.kind() is ErrKind.BLOCKED
+        assert _classify(caught.value) is ErrKind.BLOCKED
+
+        # 2. Post-lock catalog removal -> also MioraModelUnavailable (BLOCKED).
+        account = client._account(cred)
+        account.models = [Model("text")]
+        account.selections = {"text": ("old", "free")}
+        await account.lock.acquire()
+
+        async def collect():
+            return [event async for event in client.stream_chat(cred, {}, "text")]
+
+        pending = asyncio.create_task(collect())
+        await asyncio.sleep(0)
+        account.selections = {}
+        account.lock.release()
+        with pytest.raises(MioraModelUnavailable) as post_lock:
+            await pending
+        assert post_lock.value.kind() is ErrKind.BLOCKED
+        assert _classify(post_lock.value) is ErrKind.BLOCKED
+

@@ -79,7 +79,7 @@ async def test_external_targets_receive_only_first_attempt_and_new_incident(memo
 
 
 async def test_token_new_expiry_closes_old_incident(memory_repo):
-    task, repo, _ = make_task(memory_repo)
+    task, repo, _ = make_task(memory_repo, token_expiry_cooldown_hours=lambda: 0)
     first = Alert(rule="token_expiring", severity="warning", scope="account-a",
                   message="first", detail={"token_expires_at": 5000})
     second = Alert(rule="token_expiring", severity="warning", scope="account-a",
@@ -89,9 +89,32 @@ async def test_token_new_expiry_closes_old_incident(memory_repo):
     assert (report["fired"], report["resolved"]) == (1, 1)
     assert repo.count_unresolved() == 1
     assert [row["resolved_at"] for row in repo.recent() if row["ts"] == 1000] == [1001]
-    task, repo, _ = make_task(memory_repo)
+    task, repo, _ = make_task(memory_repo, token_expiry_cooldown_hours=lambda: 0)
     assert (await task._dispatch([second], 100000))["suppressed"] == 1
     assert len(repo.recent()) == 2
+
+
+async def test_token_expiry_per_account_cooldown_suppresses_rotations_until_elapsed(memory_repo):
+    task, repo, _ = make_task(memory_repo, clear_ticks=lambda: 1)
+    first = Alert(rule="token_expiring", severity="warning", scope="account-a",
+                  message="first", detail={"token_expires_at": 4000})
+    rotated = Alert(rule="token_expiring", severity="warning", scope="account-a",
+                    message="rotated", detail={"token_expires_at": 8000})
+    other = Alert(rule="token_expiring", severity="warning", scope="account-b",
+                  message="other", detail={"token_expires_at": 8000})
+    assert (await task._dispatch([first], 1000))["fired"] == 1
+    # Within default 24h cooldown: rotated expiry while active is suppressed.
+    assert (await task._dispatch([rotated], 1000 + 3600))["suppressed"] == 1
+    # Resolve + soft delete + restart still respects 24h cooldown for account-a.
+    assert (await task._dispatch([], 1000 + 3601))["resolved"] == 1
+    assert repo.delete_all(now=1000 + 3602) == 1
+    task, repo, _ = make_task(memory_repo, clear_ticks=lambda: 1)
+    report = await task._dispatch([rotated, other], 1000 + 23 * 3600)
+    assert (report["fired"], report["suppressed"]) == (1, 1)
+    # After 24h cooldown elapses, account-a fires again.
+    after = Alert(rule="token_expiring", severity="warning", scope="account-a",
+                  message="next-day", detail={"token_expires_at": 90000})
+    assert (await task._dispatch([after], 1000 + 24 * 3600))["fired"] == 1
 
 
 async def test_read_confirmation_does_not_restart_active_incident(memory_repo):

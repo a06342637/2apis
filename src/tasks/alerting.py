@@ -454,6 +454,7 @@ class AlertTask:
         pool_ready_min: Callable[[], int] = lambda: 1,
         task_failures: Callable[[], int] = lambda: 3,
         token_expiry_hours: Callable[[], int] = lambda: 1,
+        token_expiry_cooldown_hours: Callable[[], int] = lambda: 24,
         error_rate_threshold: Callable[[], float] = lambda: 0.5,
         error_rate_min_requests: Callable[[], int] = lambda: 20,
         error_rate_window_minutes: Callable[[], int] = lambda: 15,
@@ -487,6 +488,7 @@ class AlertTask:
         self._pool_ready_min = pool_ready_min
         self._task_failures = task_failures
         self._token_expiry_hours = token_expiry_hours
+        self._token_expiry_cooldown_hours = token_expiry_cooldown_hours
         self._error_rate_threshold = error_rate_threshold
         self._error_rate_min_requests = error_rate_min_requests
         self._error_rate_window_minutes = error_rate_window_minutes
@@ -621,6 +623,13 @@ class AlertTask:
                          == alert.detail.get("token_expires_at"))):
                 suppressed += 1
                 continue
+            if alert.rule == "token_expiring":
+                cooldown_seconds = max(0, self._token_expiry_cooldown_hours()) * 3600
+                if cooldown_seconds > 0:
+                    last = self._alerts.last_ts(alert.rule, alert.scope)
+                    if last is not None and now - last < cooldown_seconds:
+                        suppressed += 1
+                        continue
             if alert.rule == "checkin_failing":
                 last = self._alerts.last_ts(alert.rule, alert.scope)
                 if last is not None and last >= today:

@@ -9,6 +9,17 @@ export type ReleaseNote = {
 // Add one entry for every Neon2API release. Grouping and ordering are derived from the version.
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: "0.1.61", title: "Miora GET 拒单换号补齐、连接池宽限回收与账号维护 Token 到期频控",
+    categories: ["Miora", "告警", "稳定性"],
+    changes: [
+      "修复 Miora GET session/endTurn 路径返回 stop_reason=refusal 时遗漏 retryable_before_output 标记导致未出帧拒单不换号的漏洞。",
+      "修复 Miora update-effort 偶发 HTTP 400「set effort failed」被误判为模型不支持并跳过整条渠道的问题，改为清理 runtime 引用并按软错换号。",
+      "控制类 ACP RPC 在 GET 先收到结果时为 POST 202 增加短暂宽限与流关闭护栏，并将 POST 流收尾隔离在单次取消子任务内，彻底消除二次取消导致 miora-rpc 连接池堆积的问题。",
+      "修复换号时单个 Miora 账号目录缺失目标模型误报 400 invalid_request 中断请求的问题，改为按模型级 BLOCKED 跳过该账号并继续轮换池内其他健康账号。",
+      "在「设置 → 后台任务 → 账号维护 → token 预刷新」集中提供全渠道「token 到期预警窗口（小时）」与「单账号到期通知最小间隔（小时）」（默认 24 小时，单账号每天最多通知一次；0 表示每次新到期时间都提醒），消除短寿命 token 轮转刷屏。",
+    ],
+  },
+  {
     version: "0.1.60", title: "Miora 未出帧拒单换号、重试首字超时重置与空终态自愈",
     categories: ["Miora", "稳定性"],
     changes: [

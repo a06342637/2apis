@@ -819,6 +819,98 @@ async def test_refusal_before_callbacks_marks_credit_exhaustion_candidate(
             _ = [frame async for frame in connection.rpc_frames(
                 "session/prompt", {"sessionId": "s"})]
     assert caught.value.may_be_credit_exhausted is expected
+    assert caught.value.retryable_before_output is expected
+
+
+async def test_control_rpc_grace_allows_fast_post_202_and_cancels_slow_post(monkeypatch):
+    import src.provider.miora.acp as acp
+
+    monkeypatch.setattr(acp, "POST_CLOSE_GRACE_SECONDS", 0.05)
+
+    # 1. Fast POST finishes naturally within grace -> not cancelled.
+    async with httpx.AsyncClient() as client:
+        connection = AcpConnection(client, URL, "synthetic")
+        cancelled_fast = False
+        completed_fast = False
+
+        async def fast_post(request):
+            nonlocal cancelled_fast, completed_fast
+            connection._queue.put_nowait({"id": request["id"], "result": {"ok": True}})
+            try:
+                await asyncio.sleep(0.01)
+                completed_fast = True
+            except asyncio.CancelledError:  # pragma: no cover - 本用例在宽限内自然完成
+                cancelled_fast = True
+                raise
+
+        monkeypatch.setattr(connection, "_post", fast_post)
+        assert await connection.call("initialize", {}) == {"ok": True}
+        assert completed_fast is True
+        assert cancelled_fast is False
+
+    # 2. Slow POST exceeds grace -> cleanly cancelled after grace expires.
+    async with httpx.AsyncClient() as client:
+        connection = AcpConnection(client, URL, "synthetic")
+        cancelled_slow = False
+
+        async def slow_post(request):
+            nonlocal cancelled_slow
+            connection._queue.put_nowait({"id": request["id"], "result": {"ok": True}})
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                cancelled_slow = True
+                raise
+
+        monkeypatch.setattr(connection, "_post", slow_post)
+        assert await connection.call("session/load", {}) == {"ok": True}
+        assert cancelled_slow is True
+
+
+async def test_post_double_cancellation_does_not_leak_httpcore_connection():
+    from src.provider.lazy_clients import _pool_stats
+
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            await reader.read(4096)
+            writer.write(
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: text/event-stream\r\n"
+                b"Transfer-Encoding: chunked\r\n\r\n"
+            )
+            await writer.drain()
+            msg = b'data: {"jsonrpc":"2.0","id":1,"result":{"ok":true}}\n\n'
+            writer.write(f"{len(msg):x}\r\n".encode() + msg + b"\r\n")
+            await writer.drain()
+            await asyncio.sleep(5)
+        except Exception:  # pragma: no cover - 客户端关闭后的传输断开
+            pass
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    url = f"http://127.0.0.1:{port}/acp"
+    async with httpx.AsyncClient(
+        limits=httpx.Limits(max_connections=16),
+        timeout=httpx.Timeout(10.0, read=None),
+    ) as rpc_client:
+        connection = AcpConnection(rpc_client, url, "tok", post_client=rpc_client)
+        post_task = asyncio.create_task(
+            connection._post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        )
+        await connection._queue.get()
+        post_task.cancel()
+        await asyncio.sleep(0)
+        post_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await post_task
+        stats = _pool_stats(rpc_client)
+        assert stats is not None
+        _total, active, _idle, _closed, queued = stats
+        assert active == 0
+        assert queued == 0
+    server.close()
 
 
 async def test_finish_shielded_and_aenter_aexit_complete_cleanup_under_asyncio_cancel():
