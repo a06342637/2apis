@@ -34,7 +34,7 @@ MIORA_ACCOUNT_CATALOG_SECONDS = 20.0
 # 整段预算含账号编辑锁、共享槽位与上游拉取，须短于聊天入口的 35s 整体预检。
 MIORA_ACCOUNT_CATALOG_BUDGET_SECONDS = 25.0
 MIORA_CATALOG_TIMEOUT_RETRY_SECONDS = 15.0
-MIORA_CATALOG_SETTLE_SECONDS = 0.25
+MIORA_CATALOG_SETTLE_SECONDS = 0.5
 
 
 async def _ready_miora_tables(
@@ -114,6 +114,32 @@ def _schedule_scoped_miora_refresh(
     async def run() -> None:
         try:
             await account_model_tables(services, account_ids, "miora", force=True)
+        finally:
+            refreshing.discard(key)
+
+    task = asyncio.create_task(run())
+    tasks.add(task)
+    task.add_done_callback(tasks.discard)
+
+
+def _schedule_miora_chat_warmup(
+    services: Services, account_ids: tuple[str, ...], *, exact_chat_model: str | None = None,
+) -> None:
+    """聊天冷启动提前返回后，后台异步预热其余未缓存的 Miora 账号目录（防并发全挤 1 个号）。"""
+    refreshing = getattr(services, "model_refreshing", None)
+    tasks = getattr(services, "model_refresh_tasks", None)
+    if refreshing is None or tasks is None or not account_ids:
+        return
+    key = "miora-warmup:" + ",".join(sorted(account_ids))
+    if key in refreshing:
+        return
+    refreshing.add(key)
+
+    async def run() -> None:
+        try:
+            await account_model_tables(
+                services, account_ids, "miora", exact_chat_model=exact_chat_model,
+            )
         finally:
             refreshing.discard(key)
 
@@ -308,6 +334,12 @@ async def account_model_tables(
                 warm_miora = stale
                 _schedule_scoped_miora_refresh(services, bucket_reps)
     if warm_miora is not None and not other_candidates:
+        if ready_for_chat is not None:
+            missing = tuple(
+                candidate.credential_id for candidate in miora_candidates
+                if candidate.credential_id not in warm_miora
+            )
+            _schedule_miora_chat_warmup(services, missing, exact_chat_model=exact_chat_model)
         return warm_miora
 
     # 账号锁仍去重；不同 Miora 账号不再串行等待前一个运行时。
@@ -332,6 +364,12 @@ async def account_model_tables(
         if partial is not None
         else {account_id: task.result() for account_id, task in miora_tasks.items()}
     )
+    if ready_for_chat is not None and miora_candidates:
+        missing = tuple(
+            candidate.credential_id for candidate in miora_candidates
+            if candidate.credential_id not in miora_values
+        )
+        _schedule_miora_chat_warmup(services, missing, exact_chat_model=exact_chat_model)
     values = {**other, **miora_values}
     return {row.credential_id: table for row in candidates
             if (table := values.get(row.credential_id)) is not None}

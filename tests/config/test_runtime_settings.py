@@ -108,6 +108,14 @@ def test_sections_only_inside_task_cards():
 def test_parse_value_parses_each_supported_kind():
     assert parse_value("quota_probe_minutes", "15") == 15
     assert parse_value("pacer_min_seconds", "2.5") == 2.5
+    assert parse_value("credential_routing_mode", "balanced") == "balanced"
+    with pytest.raises(InvalidSetting, match="expiry_first / balanced"):
+        parse_value("credential_routing_mode", "invalid_mode")
+    snap = {item["key"]: item for item in RuntimeSettings(_base(), MemoryStore()).snapshot()}
+    assert [o["value"] for o in snap["credential_routing_mode"]["options"]] == [
+        "expiry_first", "balanced",
+    ]
+    assert "options" not in snap["quota_probe_minutes"]
 
 
 def test_floor_clamps_env_value_and_stale_override_is_dropped():
@@ -571,6 +579,8 @@ def test_every_hot_setting_is_read_lazily_not_baked_at_startup(admin_app):
         "activity_report_enabled": True,
         "activity_report_hour": 5,
         "conversation_sticky_seconds": 99,
+        "credential_routing_mode": "balanced",
+        "token_expiry_priority_hours": 48,
         "model_blocklist": "foo*",
         "privacy_rules": "email,cn_mobile",
     }})
@@ -580,6 +590,8 @@ def test_every_hot_setting_is_read_lazily_not_baked_at_startup(admin_app):
     assert deps.default_model() == "kimi-k3"
     # 调度器与粘性 TTL
     assert deps.affinity.ttl_seconds == 99
+    assert deps.scheduler.routing_mode == "balanced"
+    assert deps.scheduler.token_expiry_priority_seconds == 48 * 3600
     # 聊天节流器：CB/TRAE 共享同一个 Pacer 实例，但按凭证分桶、桶内允许并发
     assert app.state.services.registry["codebuddy"].pacer.min_seconds == 12.5
     assert app.state.services.registry["codebuddy"].pacer.max_seconds == 12.5

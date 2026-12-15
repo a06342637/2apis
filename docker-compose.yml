@@ -152,10 +152,14 @@ services:
       UPSTREAM_STATUS_ENABLED: ${UPSTREAM_STATUS_ENABLED:-true}
       UPSTREAM_STATUS_MINUTES: ${UPSTREAM_STATUS_MINUTES:-5}
       UPSTREAM_STATUS_TIMEOUT_SECONDS: ${UPSTREAM_STATUS_TIMEOUT_SECONDS:-10.0}
+      # 全渠道账号调度策略：expiry_first=到期优先（快到期积分 / 不可续签快到期 Token 优先）；balanced=均衡调度
+      CREDENTIAL_ROUTING_MODE: ${CREDENTIAL_ROUTING_MODE:-expiry_first}
       # 到期排序窗口（秒）：把距到期 ≤ 该值的积分加总，多的账号先用；≤0 关闭
       QUOTA_EXPIRY_WINDOW_SECONDS: ${QUOTA_EXPIRY_WINDOW_SECONDS:-129600}
       # 次到期排序窗口（秒）：主窗口打平（含都为 0）时才比较；≤0 关闭该级
       QUOTA_EXPIRY_SECONDARY_WINDOW_SECONDS: ${QUOTA_EXPIRY_SECONDARY_WINDOW_SECONDS:-604800}
+      # 不可续签 Token 到期优先窗口（小时）：如 Miora 15 天旧票；0 关闭
+      TOKEN_EXPIRY_PRIORITY_HOURS: ${TOKEN_EXPIRY_PRIORITY_HOURS:-72}
       # 会话粘性 TTL（秒）：同一对话多轮请求固定用同一凭证；≤0 关闭
       CONVERSATION_STICKY_SECONDS: ${CONVERSATION_STICKY_SECONDS:-3600}
       # token 到期预警阈值（秒）：剩余时间低于该值时管理台标红；≤0 关闭预警

@@ -56,6 +56,8 @@ class HotSetting:
     # 写入），读路径直接钳到 floor 自愈——否则 UI 回显写入值、实际跑钳制值，
     # 两者静默分叉。floor ≥ minimum 恒成立。
     floor: float | None = None
+    # 枚举候选项（(值, 界面标签)）；非空时写入强制校验并由前端渲染下拉选择。
+    options: tuple[tuple[str, str], ...] = ()
 
     @property
     def env_name(self) -> str:
@@ -67,6 +69,7 @@ class HotSetting:
 # 列表，后端加项/改归属不用动前端。留空的分组不渲染。
 GATEWAY_GROUPS: tuple[tuple[str, str], ...] = (
     ("model_routing", "模型与回退"),
+    ("credential_scheduling", "调度与到期优先"),
     ("compress", "上下文压缩"),
     ("stream_thinking", "流式与思考"),
     ("gateway_control", "网关与计费"),
@@ -174,15 +177,30 @@ HOT_SETTINGS: tuple[HotSetting, ...] = (
                "再补 JSON 正文——空白是合法 JSON 前导（RFC 8259），解析器照常"
                "工作。0 = 关闭（本部署 nginx 3600s + frp TCP 无此问题）；"
                "只在 CDN 后面需要，推荐 15。", minimum=0.0, group="stream_thinking"),
+    HotSetting("credential_routing_mode", str, "全渠道账号调度策略",
+               "所有渠道统一生效（含 Miora 与绑定分组）：「到期优先」优先消耗窗口内"
+               "快到期积分及快到期且不可续签 Token 的账号，减少过期浪费；「均衡调度」"
+               "按在途最少与轮询把请求均匀分摊到各健康账号。",
+               group="credential_scheduling",
+               options=(
+                   ("expiry_first", "到期优先（快到期积分 / 不可续签 Token 优先）"),
+                   ("balanced", "均衡调度（在途最少 + 轮询均衡）"),
+               )),
     HotSetting("quota_expiry_window_seconds", int, "到期积分主窗口（秒）",
-               "把「距到期 ≤ 该秒数」的积分加总作为选号第一排序指标；"
-               "≤0 关闭整套到期排序（次窗口一并失效）。", minimum=0,
-               group="affinity"),
+               "把「距到期 ≤ 该秒数」的积分（分包阶梯或周期余量）加总作为第一到期排序指标；"
+               "默认 129600（36 小时），≤0 关闭积分到期排序（次窗口一并失效）。",
+               minimum=0, group="credential_scheduling"),
     # 次窗口是主窗口的配对项：选号按 (主, 次) 字典序比较，只热更主窗口而
     # 次窗口留在 env，会让管理台展示与调度器用两套数字。一并对齐。
     HotSetting("quota_expiry_secondary_window_seconds", int, "到期积分次窗口（秒）",
-               "主窗口打平（含都为 0）时才参与比较；主窗口 ≤0 时本项自动失效。",
-               minimum=0, group="affinity"),
+               "主窗口打平（含都为 0）时才参与比较，默认 604800（7 天）；"
+               "主窗口 ≤0 时本项自动失效。",
+               minimum=0, group="credential_scheduling"),
+    HotSetting("token_expiry_priority_hours", int, "不可续签 Token 到期优先窗口（小时）",
+               "全渠道自动识别「带到期时间且无刷新令牌」的账号（如 Miora 15 天旧票、"
+               "手动 bearer 账号），在「到期优先」模式下优先调用剩余寿命落入该窗口的账号"
+               "（越快到期越优先），避免额度随票作废；默认 72（3 天），0 = 关闭。",
+               minimum=0, maximum=720, group="credential_scheduling"),
     HotSetting("conversation_sticky_seconds", int, "会话粘性 TTL（秒）",
                "同一对话的多轮请求固定用同一凭证；≤0 关闭粘性。",
                group="affinity"),
@@ -604,6 +622,11 @@ def _coerce(spec: HotSetting, raw: Any) -> Any:
         raise InvalidSetting(f"{spec.key} 不能小于 {spec.minimum}")
     if spec.maximum is not None and value > spec.maximum:
         raise InvalidSetting(f"{spec.key} 不能大于 {spec.maximum}")
+    if spec.options:
+        allowed = {choice for choice, _ in spec.options}
+        if value not in allowed:
+            choices = " / ".join(choice for choice, _ in spec.options)
+            raise InvalidSetting(f"{spec.key} 只允许 {choices}，收到 {raw!r}")
     if spec.key in ("alert_webhook_url", "alert_feishu_webhook_url",
                     "alert_slack_webhook_url"):
         _validate_webhook_urls(value)
@@ -861,6 +884,11 @@ class RuntimeSettings:
                 "group": spec.group,
                 # 任务卡片内的分节标题；None = 不分组
                 "section": spec.section,
+                **(
+                    {"options": [{"value": choice, "label": title}
+                                 for choice, title in spec.options]}
+                    if spec.options else {}
+                ),
             }
             for spec in HOT_SETTINGS
         ]
@@ -924,12 +952,20 @@ class RuntimeSettings:
         return tuple(p.strip() for p in self.model_blocklist.split(",") if p.strip())
 
     @property
+    def credential_routing_mode(self) -> str:
+        return str(self.get("credential_routing_mode"))
+
+    @property
     def quota_expiry_window_seconds(self) -> int:
         return int(self.get("quota_expiry_window_seconds"))
 
     @property
     def quota_expiry_secondary_window_seconds(self) -> int:
         return int(self.get("quota_expiry_secondary_window_seconds"))
+
+    @property
+    def token_expiry_priority_hours(self) -> int:
+        return int(self.get("token_expiry_priority_hours"))
 
     @property
     def context_compress_enabled(self) -> bool:
