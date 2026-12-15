@@ -767,3 +767,9 @@ async def test_chat_warmup_skips_busy_accounts_and_respects_cooldown(scoped):
     # 冷却期内同 key 不重复触发。
     account_models._schedule_miora_chat_warmup(services, (fast, slow))
     assert not services.model_refresh_tasks
+
+    # 释放锁且 queue_delay 非 None（空闲）时，冷却结束后正常预热。
+    services.miora_warmup_cooldowns.clear()
+    account_models._schedule_miora_chat_warmup(services, (fast,))
+    await asyncio.gather(*list(services.model_refresh_tasks))
+    assert fetched == ["fast"]

@@ -95,6 +95,7 @@ class MioraCloudToolBlocked(UpstreamTurnFailure):
 
     error_code = "upstream_tool_blocked"
     status_code = 422
+    reason: str = ""
     retryable: bool = False
 
 
@@ -470,8 +471,10 @@ class _ToolHandoff:
         logger.warning("Miora ACP turn blocked: upstream_tool_blocked "
                        "(client_functions=%s reason=%s pending=%s)%s",
                        self.allowed, reason, self.pending, diagnostic)
-        return MioraCloudToolBlocked(
+        error = MioraCloudToolBlocked(
             "Miora requested cloud tool execution; the gateway blocked it")
+        error.reason = reason
+        return error
 
 
 class MioraEmptyResponse(UpstreamTurnFailure):
@@ -1228,7 +1231,9 @@ class MioraClient(LazyClients):
                                     yielded_visible = True
                                 yield event
             except MioraCloudToolBlocked as error:
-                error.retryable = not yielded_visible
+                error.retryable = (
+                    not yielded_visible and error.reason == "client_functions_disabled"
+                )
                 raise
             except UpstreamIncompleteResponse as error:
                 if (
