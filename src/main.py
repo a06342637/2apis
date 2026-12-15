@@ -693,7 +693,10 @@ def build_app(settings: Settings | None = None, *, providers: dict | None = None
                                      scheduler=Scheduler(
                                          expiry_window=lambda: runtime.quota_expiry_window_seconds,
                                          secondary_expiry_window=lambda: (
-                                             runtime.quota_expiry_secondary_window_seconds)),
+                                             runtime.quota_expiry_secondary_window_seconds),
+                                         routing_mode=lambda: runtime.credential_routing_mode,
+                                         token_expiry_priority_hours=lambda: (
+                                             runtime.token_expiry_priority_hours)),
                                      default_model=lambda: runtime.default_model,
                                      stats=stats_collector,
                                      max_auto_continues=config.auto_continue_max,

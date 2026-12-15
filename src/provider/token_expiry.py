@@ -38,6 +38,7 @@ _EXPIRY_KEYS: tuple[str, ...] = ("expires_at", "expiresAt", "expiration")
 # 权威签发时间，不是本地回填时刻，因此可用于进度条满量程与「寿命是否短于预警
 # 窗口」的判定（见 db/repo.py 的 expiring_tokens）。
 _ISSUED_ONLY_KEYS: tuple[str, ...] = ("refresh_token",)
+_REFRESH_TOKEN_KEYS: tuple[str, ...] = ("refresh_token", "refreshToken")
 
 # 上游可能返回毫秒时间戳；超过该阈值（≈ 公元 33658 年）视为毫秒。
 _MILLISECOND_THRESHOLD = 1_000_000_000_000
@@ -150,3 +151,22 @@ def credential_token_times(data: dict[str, Any]) -> tuple[int, int]:
             if issued_at:
                 return issued_at, expires_at
     return 0, expires_at
+
+
+def credential_token_refreshable(data: dict[str, Any], *, provider: str = "") -> bool:
+    """凭证是否具备后台自动续签能力（用于「不可续签 Token 到期优先」全渠道调度）。
+
+    只看凭证自身是否持有非空 refresh_token（CodeArts 另须具备 DPoP 私钥）；
+    无刷新接口或无刷新票的凭证（如 Miora 15 天旧票、手动 bearer 票）返回 False。
+    """
+    if not isinstance(data, dict):
+        return False
+    has_refresh = any(
+        isinstance(data.get(key), str) and bool(data[key].strip())
+        for key in _REFRESH_TOKEN_KEYS
+    )
+    if not has_refresh:
+        return False
+    if provider == "codearts":
+        return bool(data.get("dpop_private_jwk"))
+    return True

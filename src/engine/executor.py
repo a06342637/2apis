@@ -701,8 +701,11 @@ class Executor:
                 now = int(time.time())
                 candidates = self._selectable(scope.all_rows(("miora",)), target, now, scope)
                 guard = self._deps.half_open
+                inflight = self._deps.inflight
                 delay_for = getattr(self._deps.providers.get("miora"), "queue_delay", None)
                 for candidate in candidates:
+                    if inflight is not None and inflight.count(candidate.credential_id) > 0:
+                        continue
                     if guard is not None:
                         key = self._half_open_key(candidate, target, now)
                         if key is not None and guard.acquired(key):

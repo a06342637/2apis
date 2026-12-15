@@ -20,6 +20,8 @@ const groupTabValue = (key: string) => `gateway-${key}`;
 
 /** 兜底 tab：归属对不上（task 指向未装配任务、后端留空 group）的项都进这里。 */
 const OTHER_TAB = "settings-other";
+/** 模型与渠道分组下的全渠道账号调度策略子分类 tab。 */
+const MODEL_SCHEDULING_TAB = "credential_scheduling";
 
 const MIORA_SUGGESTED: Record<string, string> = {
   miora_chat_min_interval: "5",
@@ -79,6 +81,9 @@ function SettingRow({
   disabled: boolean;
 }) {
   const dirty = draft !== toInputValue(setting);
+  const options = setting.options;
+  const defaultDisplay = options?.find((o) => o.value === String(setting.default))?.label
+    ?? String(setting.default);
   return (
     <div
       className="border-b border-border py-4 last:border-b-0"
@@ -98,7 +103,7 @@ function SettingRow({
           <p className="mt-1 text-xs text-muted-foreground">{setting.description}</p>
         </div>
         <div className="flex items-end gap-2">
-          <div className="w-44">
+          <div className={options && options.length > 0 ? "w-72" : "w-44"}>
             {/* 输入控件的可读名称：Field 的 label 未与控件 id 关联，读屏拿不到「生效值」属于哪一项 */}
             <Field label={`${setting.label} 生效值`} htmlFor={`input-${setting.key}`}>
               {setting.kind === "bool" ? (
@@ -111,6 +116,20 @@ function SettingRow({
                 >
                   <option value="true">开启</option>
                   <option value="false">关闭</option>
+                </Select>
+              ) : options && options.length > 0 ? (
+                <Select
+                  id={`input-${setting.key}`}
+                  value={draft}
+                  disabled={disabled}
+                  data-testid={`input-${setting.key}`}
+                  onChange={(event) => onChange(event.target.value)}
+                >
+                  {options.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
                 </Select>
               ) : (
                 <Input
@@ -137,7 +156,7 @@ function SettingRow({
       </div>
       <div className="mt-1.5 flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
         <span data-testid={`default-${setting.key}`}>
-          .env 默认：{String(setting.default)}
+          .env 默认：{defaultDisplay}
         </span>
         {dirty && <span className="text-warn">未保存的修改</span>}
       </div>
@@ -312,8 +331,14 @@ export function SettingsPage() {
   const groups = useMemo(() => data?.groups ?? [], [data]);
   const taskGroups = useMemo(() => tasksQuery.data?.groups ?? [], [tasksQuery.data]);
   const taskKeys = new Set(tasks.map((task) => task.key));
+  const schedulingRows = settings.filter((setting) => setting.group === MODEL_SCHEDULING_TAB);
+  const showModelSchedulingInTasks =
+    schedulingRows.length > 0 && tasks.some((task) => task.group === "model");
   const assignTab = (setting: RuntimeSetting) => {
     if (maintenanceQueue && setting.group === "maintenance_queue") return "maintenance";
+    if (showModelSchedulingInTasks && setting.group === MODEL_SCHEDULING_TAB) {
+      return MODEL_SCHEDULING_TAB;
+    }
     if (setting.task && taskKeys.has(setting.task)) return setting.task;
     if (groups.some((group) => group.value === setting.group)) {
       return groupTabValue(setting.group as string);
@@ -350,8 +375,17 @@ export function SettingsPage() {
       ? taskGroupKey
       : taskGroupOptions[0]?.value;
   const taskGroupTasks = tasks.filter((task) => task.group === activeTaskGroup);
-  const activeTask =
-    taskGroupTasks.find((task) => task.key === taskKey) ?? taskGroupTasks[0];
+  const taskSubTabs = [
+    ...taskGroupTasks.map((task) => ({ value: task.key, label: tabText(task) })),
+    ...(activeTaskGroup === "model" && showModelSchedulingInTasks
+      ? [{ value: MODEL_SCHEDULING_TAB, label: "调度与到期优先" }]
+      : []),
+  ];
+  const isModelSchedulingActive =
+    activeTaskGroup === "model" && showModelSchedulingInTasks && taskKey === MODEL_SCHEDULING_TAB;
+  const activeTask = isModelSchedulingActive
+    ? undefined
+    : taskGroupTasks.find((task) => task.key === taskKey) ?? taskGroupTasks[0];
 
   const activeGatewayGroup =
     gatewayGroupKey && gatewayGroupOptions.some((option) => option.value === gatewayGroupKey)
@@ -576,14 +610,11 @@ export function SettingsPage() {
                     </div>
 
                     {/* 组内只有一个任务时不摆第三排 tab：一排只有一个选项只是噪音 */}
-                    {taskGroupTasks.length > 1 && (
+                    {taskSubTabs.length > 1 && (
                       <div className="mb-3 overflow-x-auto pb-1">
                         <Tabs
-                          value={activeTask?.key ?? ""}
-                          options={taskGroupTasks.map((task) => ({
-                            value: task.key,
-                            label: tabText(task),
-                          }))}
+                          value={isModelSchedulingActive ? MODEL_SCHEDULING_TAB : (activeTask?.key ?? "")}
+                          options={taskSubTabs}
                           onChange={setTaskKey}
                           testId="settings-task-tabs"
                           compact
@@ -595,6 +626,19 @@ export function SettingsPage() {
                       <MaintenanceQueuePanel status={maintenanceQueue} stale={tasksQuery.isRefetchError}>
                         {renderSettings(settings.filter((setting) => setting.group === "maintenance_queue"))}
                       </MaintenanceQueuePanel>
+                    ) : isModelSchedulingActive ? (
+                      <Card className="mb-3 gap-0 p-4 last:mb-0" data-testid="credential-scheduling-panel">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-sm font-medium">全渠道账号调度与到期优先</span>
+                          <Badge tone="accent">全渠道适配 · 热更新</Badge>
+                        </div>
+                        <p className="mt-1 text-xs text-muted-foreground">
+                          统一控制全部渠道（含 Miora、CodeBuddy、CodeArts、Qoder、TRAE、OfficeAce、小浣熊、灵犀等）的选号策略：
+                          「到期优先」优先消耗快到期积分以及快到期且不可续签 Token 的账号，避免额度随票作废；
+                          「均衡调度」按在途最少与轮询把请求均匀分摊到各健康账号。改动后点击右上角「保存」立即热生效。
+                        </p>
+                        <div className="mt-2">{renderSettings(schedulingRows)}</div>
+                      </Card>
                     ) : activeTask ? (
                       <>
                         <TaskCard

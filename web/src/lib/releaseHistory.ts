@@ -9,6 +9,15 @@ export type ReleaseNote = {
 // Add one entry for every Neon2API release. Grouping and ordering are derived from the version.
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: "0.1.62", title: "全渠道到期优先与均衡调度热配置、Miora 冷启动目录并发防扎堆优化",
+    categories: ["调度", "Miora", "界面"],
+    changes: [
+      "在「设置 → 后台任务 → 模型与渠道」新增「调度与到期优先」热配置分类，支持一键切换「到期优先」与「均衡调度」并即时保存生效，全渠道（含 Miora 与绑定分组）统一适配。",
+      "全渠道自动识别快到期积分（支持分包阶梯与周期截止回落）以及快到期且不可续签的 Token（如 Miora 15 天无 refresh_token 旧票与手动 bearer 账号），在「到期优先」模式下按可配置窗口优先消耗，减少过期浪费。",
+      "修复 Miora 重启冷启动或目录过期时并发请求挤入单个已就绪账号导致 MioraQueueTimeout（total=1 tried=1）的问题：就绪检查避开在途繁忙账号，并在提前返回后自动去重后台预热其余账号目录。",
+    ],
+  },
+  {
     version: "0.1.61", title: "Miora GET 拒单换号补齐、连接池宽限回收与账号维护 Token 到期频控",
     categories: ["Miora", "告警", "稳定性"],
     changes: [

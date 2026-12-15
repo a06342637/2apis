@@ -479,4 +479,96 @@ describe("SettingsPage", () => {
       expect(within(nav2).queryByText("任务与配置")).not.toBeInTheDocument();
     });
   });
+
+  it("模型与渠道分组展示「调度与到期优先」分类，支持下拉切换并热保存", async () => {
+    const saved: Record<string, unknown>[] = [];
+    const spy = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/api/tasks")) {
+        return jsonResponse({
+          tasks: [
+            {
+              key: "model_catalog",
+              name: "渠道模型列表刷新",
+              description: "兜底刷新模型目录。",
+              group: "model",
+              interval_seconds: 1800,
+              enabled: true,
+              running: false,
+              runs: 1,
+              last_started_at: SERVER_TIME - 60,
+              last_finished_at: SERVER_TIME - 55,
+              last_ok: true,
+              last_report: null,
+              last_error: null,
+            },
+          ],
+          groups: TASK_GROUPS,
+          server_time: SERVER_TIME,
+        });
+      }
+      if (url.includes("/api/settings") && init?.method === "PUT") {
+        const parsed = JSON.parse(String(init.body)) as { values: Record<string, unknown> };
+        saved.push(parsed.values);
+        return jsonResponse(body());
+      }
+      return jsonResponse({
+        settings: [
+          ...SETTINGS,
+          {
+            key: "credential_routing_mode",
+            env_name: "CREDENTIAL_ROUTING_MODE",
+            label: "全渠道账号调度策略",
+            description: "切换到期优先或均衡调度。",
+            kind: "str",
+            value: "expiry_first",
+            default: "expiry_first",
+            overridden: false,
+            task: null,
+            group: "credential_scheduling",
+            section: null,
+            options: [
+              { value: "expiry_first", label: "到期优先（快到期积分 / 不可续签 Token 优先）" },
+              { value: "balanced", label: "均衡调度（在途最少 + 轮询均衡）" },
+            ],
+          },
+          {
+            key: "token_expiry_priority_hours",
+            env_name: "TOKEN_EXPIRY_PRIORITY_HOURS",
+            label: "不可续签 Token 到期优先窗口（小时）",
+            description: "优先消耗不可续签的快到期账号。",
+            kind: "int",
+            value: 72,
+            default: 72,
+            overridden: false,
+            task: null,
+            group: "credential_scheduling",
+            section: null,
+          },
+        ],
+        overridden: 1,
+        groups: [...GROUPS, { value: "credential_scheduling", label: "调度与到期优先" }],
+      });
+    });
+    vi.stubGlobal("fetch", spy);
+
+    renderPage(<SettingsPage />);
+    await settle();
+
+    // 在「后台任务 → 模型与渠道」下出现「调度与到期优先」分类 tab
+    await userEvent.click(screen.getByTestId("settings-task-groups-model"));
+    await userEvent.click(screen.getByTestId("settings-task-tabs-credential_scheduling"));
+
+    const panel = screen.getByTestId("credential-scheduling-panel");
+    expect(within(panel).getByText("全渠道账号调度与到期优先")).toBeInTheDocument();
+    expect(within(panel).getByTestId("default-credential_routing_mode")).toHaveTextContent(
+      "到期优先（快到期积分 / 不可续签 Token 优先）",
+    );
+
+    await userEvent.selectOptions(screen.getByTestId("input-credential_routing_mode"), "balanced");
+    await userEvent.click(screen.getByTestId("save-settings"));
+    await waitFor(() => {
+      expect(saved).toEqual([{ credential_routing_mode: "balanced" }]);
+    });
+  });
 });

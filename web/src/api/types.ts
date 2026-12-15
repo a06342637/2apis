@@ -902,6 +902,8 @@ export interface RuntimeSetting {
   group: string | null;
   /** 任务卡片内的分节标题（同一任务内聚合）；null = 不分组 */
   section: string | null;
+  /** 枚举候选项（后端下发）；存在时前端渲染下拉选择而非手填文本 */
+  options?: { value: string; label: string }[];
 }
 
 /** 网关卡组（后端下发顺序与文案），用于把无任务归属的项拆成一级 tab。 */

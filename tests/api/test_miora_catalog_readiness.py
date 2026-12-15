@@ -674,3 +674,72 @@ async def test_fast_listing_serves_stale_while_revalidating_in_background(scoped
     )
     assert "refreshed-model" in fresh[fast]
     assert len(calls) == 3
+
+
+def test_readiness_does_not_shortcut_for_an_inflight_account(scoped):
+    from src.engine.inflight import InflightGuard
+
+    services, executor, _, ids = scoped
+    fast = ids["fast"]
+    inflight = InflightGuard(lambda: 0)
+    executor._deps.inflight = inflight
+    ready = executor.miora_catalog_readiness(chat(), "root", (fast,), ("", ""))
+    assert ready({fast: TABLE})
+    inflight.acquire(fast)
+    assert not ready({fast: TABLE})
+    inflight.release(fast)
+    assert ready({fast: TABLE})
+
+
+async def test_chat_readiness_early_return_schedules_deduplicated_background_warmup(
+    scoped, monkeypatch,
+):
+    services, executor, provider, ids = scoped
+    fast, slow = ids["fast"], ids["slow"]
+    services.model_refreshing = set()
+    services.model_refresh_tasks = set()
+    warmup_started = asyncio.Event()
+    release_warmup = asyncio.Event()
+    slow_calls = 0
+
+    async def list_models(data):
+        nonlocal slow_calls
+        if data["uid"] == "slow":
+            slow_calls += 1
+            if slow_calls == 1:
+                await asyncio.Event().wait()
+            warmup_started.set()
+            await release_warmup.wait()
+        return list(TABLE.values())
+
+    provider.list_models = list_models
+    monkeypatch.setattr(account_models, "MIORA_CATALOG_SETTLE_SECONDS", 0)
+    ready = executor.miora_catalog_readiness(chat(), "root", (fast, slow), ("", ""))
+
+    # 1. Cold start returns early on fast and starts background warmup for slow.
+    first = await asyncio.wait_for(
+        account_models.account_model_tables(
+            services, (fast, slow), "miora", ready_for_chat=ready,
+        ),
+        timeout=3,
+    )
+    assert set(first) == {fast}
+    await asyncio.wait_for(warmup_started.wait(), timeout=3)
+    assert len(services.model_refresh_tasks) == 1
+
+    # 2. Second request hits warm_miora on fast and deduplicates warmup for slow.
+    second = await account_models.account_model_tables(
+        services, (fast, slow), "miora", ready_for_chat=ready,
+    )
+    assert set(second) == {fast}
+    assert len(services.model_refresh_tasks) == 1
+
+    # 3. Once warmup finishes, slow is warm in cache and subsequent requests see both accounts.
+    release_warmup.set()
+    await asyncio.gather(*list(services.model_refresh_tasks))
+    assert not services.model_refreshing
+    assert slow in services.credential_model_cache
+    both = await account_models.account_model_tables(
+        services, (fast, slow), "miora", ready_for_chat=ready,
+    )
+    assert set(both) == {fast, slow}

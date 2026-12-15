@@ -28,7 +28,11 @@ from ..engine.scheduler import (
 )
 from ..json_depth import JsonNestingTooDeep, check_json_depth
 from ..provider.base import ErrKind, Quota, health_score
-from ..provider.token_expiry import credential_token_times
+from ..provider.token_expiry import (
+    credential_expiry,
+    credential_token_refreshable,
+    credential_token_times,
+)
 from ..request_context import get_request_id
 from ..sorting import sort_rows, sql_order
 from ..tags import tags_text, tags_value
@@ -347,6 +351,9 @@ class CredentialRepository:
         # 读到的旧快照覆盖先写的新值（典型：刷新把刚切好的账号覆盖回去）。
         # 锁只按凭证 id 分键，不同凭证互不阻塞。
         self._edit_locks: dict[str, asyncio.Lock] = {}
+        # credential_id -> (data_enc, token_expires_at, token_refreshable) 缓存：
+        # 避免每次选号重复解密全部凭证密文，密文变动时自动重算。
+        self._token_meta_cache: dict[str, tuple[bytes, int, bool]] = {}
 
     def edit_lock(self, credential_id: str) -> asyncio.Lock:
         """取该凭证的编辑锁；调用方把「读 → await → 覆写」整段包在 `async with`。
@@ -1120,6 +1127,24 @@ class CredentialRepository:
 
     # ------------------------------------------------------------- 读取
 
+    def _token_meta(self, row: Any) -> tuple[int | None, bool]:
+        """提取凭证的 (token_expires_at, token_refreshable)，按密文缓存。"""
+        cid = row["id"]
+        enc = row["data_enc"]
+        col_exp = int(row["token_expires_at"] or 0)
+        cached = self._token_meta_cache.get(cid)
+        if cached is not None and cached[0] == enc:
+            expires = col_exp or cached[1]
+            return (expires or None), cached[2]
+        try:
+            data = _decode_credential_blob(enc, self._cipher)
+        except Exception:  # noqa: BLE001 - 单条密文损坏不影响其余凭证候选
+            return (col_exp or None), False
+        expires = col_exp or credential_expiry(data)
+        refreshable = credential_token_refreshable(data, provider=row["provider"])
+        self._token_meta_cache[cid] = (enc, expires, refreshable)
+        return (expires or None), refreshable
+
     def candidates(self, providers: Iterable[str] | None = None,
                    *, selectable_only: bool = False,
                    model: str | None = None) -> list[Candidate]:
@@ -1138,8 +1163,11 @@ class CredentialRepository:
             "SELECT id, provider, health, cooling_until, cooling_kind, disabled, enabled, "
             "err_count, pinned, "
             "quota_remaining, quota_cycle_end, quota_expiry_ladder, routing_weight, "
-            "allowed_models "
+            "allowed_models, token_expires_at, data_enc "
             "FROM credentials").fetchall()
+        live_ids = {row["id"] for row in rows}
+        for stale in set(self._token_meta_cache) - live_ids:
+            self._token_meta_cache.pop(stale, None)
         allowed = set(providers) if providers is not None else None
         # 模型级冷却整表读一次（表很小：只在模型限流/负缓存时才有行），
         # 按凭证聚合后挂到 Candidate 上；每选一次号查一次库会抵消选号的开销优势。
@@ -1154,22 +1182,29 @@ class CredentialRepository:
             by_credential.setdefault(cooling["credential_id"], {})[cooling["model"]] = (
                 ModelCooldown(cooling_until=cooling["cooling_until"], hits=cooling["hits"],
                               reason=cooling["reason"]))
-        result = [
-            Candidate(
-                credential_id=row["id"], provider=row["provider"], health=row["health"],
-                cooling_until=row["cooling_until"], disabled=bool(row["disabled"]),
-                cooling_kind=row["cooling_kind"],
-                enabled=bool(row["enabled"]), err_count=row["err_count"],
-                pinned=bool(row["pinned"]), cycle_end=row["quota_cycle_end"],
-                quota_remaining=row["quota_remaining"],
-                expiry_ladder=_ladder_value(row["quota_expiry_ladder"]),
-                routing_weight=row["routing_weight"],
-                model_cooldowns=by_credential.get(row["id"]),
+        result: list[Candidate] = []
+        for row in rows:
+            if not (
+                (allowed is None or row["provider"] in allowed)
+                and _model_glob_ok(row["allowed_models"], model)
+            ):
+                continue
+            token_exp, token_refreshable = self._token_meta(row)
+            result.append(
+                Candidate(
+                    credential_id=row["id"], provider=row["provider"], health=row["health"],
+                    cooling_until=row["cooling_until"], disabled=bool(row["disabled"]),
+                    cooling_kind=row["cooling_kind"],
+                    enabled=bool(row["enabled"]), err_count=row["err_count"],
+                    pinned=bool(row["pinned"]), cycle_end=row["quota_cycle_end"],
+                    quota_remaining=row["quota_remaining"],
+                    expiry_ladder=_ladder_value(row["quota_expiry_ladder"]),
+                    routing_weight=row["routing_weight"],
+                    model_cooldowns=by_credential.get(row["id"]),
+                    token_expires_at=token_exp,
+                    token_refreshable=token_refreshable,
+                )
             )
-            for row in rows
-            if (allowed is None or row["provider"] in allowed)
-            and _model_glob_ok(row["allowed_models"], model)
-        ]
         if selectable_only:
             result = [c for c in result if c.enabled and not c.disabled]
         return result

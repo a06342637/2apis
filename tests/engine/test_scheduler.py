@@ -689,3 +689,87 @@ def test_select_without_weight_keeps_existing_order():
             cand("burn", health=10, expiry_ladder=[(NOW + 600, 100.0)]),
             cand("zero", health=99, routing_weight=0)]
     assert Scheduler().select(pool, set(), NOW) == "burn"
+
+
+def test_expiry_credits_falls_back_to_cycle_end_when_ladder_absent():
+    """无分包阶梯但有 cycle_end + 正余量时，同样纳入到期优先（全渠道适配）。"""
+    c_in = cand("in-window", health=80, quota_remaining=120.0, cycle_end=NOW + 1800)
+    c_out = cand("far", health=90, quota_remaining=500.0, cycle_end=NOW + 10 * 86400)
+    c_zero = cand("zero", health=80, quota_remaining=0.0, cycle_end=NOW + 1800)
+    assert c_in.expiry_credits(NOW, 3600) == 120.0
+    assert c_out.expiry_credits(NOW, 3600) == 0
+    assert c_zero.expiry_credits(NOW, 3600) == 0
+    assert Scheduler().select([c_out, c_in], set(), NOW) == "in-window"
+
+
+def test_non_refreshable_token_expiry_prioritized_across_channels_and_round_robin():
+    """不可续签且快到期的 Token（如 Miora 15 天旧票）在到期优先模式下自动靠前（含轮询池）。"""
+    fresh_refreshable = cand(
+        "miora-refreshable", provider="miora", health=100, quota_remaining=250.0,
+        token_expires_at=NOW + 3600, token_refreshable=True,
+    )
+    dying_later = cand(
+        "miora-old-24h", provider="miora", health=90, quota_remaining=200.0,
+        token_expires_at=NOW + 24 * 3600, token_refreshable=False,
+    )
+    dying_sooner = cand(
+        "miora-old-6h", provider="miora", health=80, quota_remaining=150.0,
+        token_expires_at=NOW + 6 * 3600, token_refreshable=False,
+    )
+    outside_window = cand(
+        "miora-old-10d", provider="miora", health=100, quota_remaining=250.0,
+        token_expires_at=NOW + 10 * 86400, token_refreshable=False,
+    )
+    exhausted_dying = cand(
+        "miora-old-empty", provider="miora", health=EXHAUSTED, quota_remaining=0.0,
+        token_expires_at=NOW + 1800, token_refreshable=False,
+    )
+    pool = [fresh_refreshable, dying_later, dying_sooner, outside_window, exhausted_dying]
+
+    # 1. 默认到期优先（含 Miora round_robin=True 与非轮询池）：6h 不可续签最先，其次 24h。
+    sched = Scheduler(token_expiry_priority_hours=72)
+    assert sched.token_expiry_priority_seconds == 72 * 3600
+    assert sched.select(pool, set(), NOW, round_robin=True) == "miora-old-6h"
+    assert sched.select(pool, {"miora-old-6h"}, NOW, round_robin=True) == "miora-old-24h"
+    assert sched.select(pool, set(), NOW, round_robin=False) == "miora-old-6h"
+    assert exhausted_dying.non_refreshable_token_expiry(NOW, 72 * 3600) is None
+    assert outside_window.non_refreshable_token_expiry(NOW, 72 * 3600) is None
+
+    # 2. 关闭 Token 到期优先（0 小时）后，不再按不可续签 Token 提权。
+    sched_off = Scheduler(token_expiry_priority_hours=0)
+    assert sched_off.token_expiry_priority_seconds == 0
+    assert dying_sooner.non_refreshable_token_expiry(NOW, 0) is None
+    assert sched_off.select([fresh_refreshable, dying_sooner], set(), NOW) == "miora-refreshable"
+
+
+def test_balanced_routing_mode_spreads_evenly_across_all_channels_and_supports_hot_switch():
+    """均衡调度模式下全渠道按在途最少 + 轮询均衡分摊，忽略到期与余额偏好，并支持热切回。"""
+    mode = ["balanced"]
+    sched = Scheduler(routing_mode=lambda: mode[0], token_expiry_priority_hours=72)
+    assert sched.routing_mode == "balanced"
+
+    expiring = cand(
+        "expiring", provider="codebuddy", health=90, quota_remaining=100.0,
+        expiry_ladder=[(NOW + 600, 100.0)],
+        token_expires_at=NOW + 1800, token_refreshable=False,
+    )
+    normal = cand("normal", provider="codebuddy", health=90, quota_remaining=500.0)
+    pool = [expiring, normal]
+
+    # balanced 模式下连续调用均匀轮转，不反复压在 expiring 上。
+    picks = [sched.select(pool, set(), NOW) for _ in range(4)]
+    assert picks == ["expiring", "normal", "expiring", "normal"]
+
+    # balanced 模式下保留管理员同健康档权重（不跨健康档）。
+    weighted = [
+        cand("low-w", health=90, routing_weight=0),
+        cand("high-w", health=90, routing_weight=10),
+        cand("dead-w", health=EXHAUSTED, routing_weight=100),
+    ]
+    assert sched.select(weighted, set(), NOW) == "high-w"
+
+    # 热切回 expiry_first（含非法值回落）：立即恢复到期优先。
+    mode[0] = "unknown-mode"
+    assert sched.routing_mode == "expiry_first"
+    assert sched.select(pool, set(), NOW) == "expiring"
+    assert sched.select(pool, set(), NOW) == "expiring"

@@ -97,6 +97,11 @@ EXPIRY_WINDOW_SECONDS = 36 * 3600
 # 次要到期排序窗口：仅当主指标打平（最常见的是都为 0）时才启用，避免只看 36h
 # 而漏掉一周内仍会过期的额度。7 天覆盖 CodeBuddy 一个完整的小包到期周期
 SECONDARY_EXPIRY_WINDOW_SECONDS = 7 * 86400
+# 全渠道调度策略：到期优先 / 均衡调度
+ROUTING_MODE_EXPIRY_FIRST = "expiry_first"
+ROUTING_MODE_BALANCED = "balanced"
+DEFAULT_TOKEN_EXPIRY_PRIORITY_HOURS = 72
+_NO_EXPIRY_SENTINEL = 2**63 - 1
 # 采用上游 `Retry-After` 时刻时的上界：再长也最多冷却到 24h 后。上游给的
 # 恢复时刻可能是「本月配额用完」那类远期值，照单全收等于把号永久移出池子。
 # 本地风控退避已经超过24h时仍保留该策略，不能因上游提示反而提前恢复。
@@ -259,13 +264,41 @@ class Candidate:
     model_cooldowns: Mapping[str, ModelCooldown] | None = None
     # 已有账号级冷却来源；Miora 明确 x0 模型仅可豁免信用耗尽，不豁免其他失败。
     cooling_kind: str | None = None
+    # access token 到期 epoch 与是否具备自动续签能力（用于全渠道不可续签 Token 到期优先）。
+    token_expires_at: int | None = None
+    token_refreshable: bool = True
 
     def expiry_credits(self, now: int, window: int) -> float:
         """窗口内即将到期的积分总量（不含已过期与已用完的包）。
 
-        窗口 ≤ 0 或渠道无到期信息时恒为 0，选号退回健康度排序。
+        优先按分包阶梯（expiry_ladder）求和；无阶梯但具备周期截止时刻（cycle_end）与
+        正余量时一并纳入到期优先，确保全渠道均可适配。窗口 ≤ 0 时恒为 0。
         """
-        return expiring_credits(self.expiry_ladder, window, now)
+        amount = expiring_credits(self.expiry_ladder, window, now)
+        if amount > 0 or self.expiry_ladder or window <= 0:
+            return amount
+        if (
+            self.cycle_end is not None
+            and now < self.cycle_end <= now + window
+            and self.quota_remaining is not None
+            and self.quota_remaining > 0
+        ):
+            return float(self.quota_remaining)
+        return 0
+
+    def non_refreshable_token_expiry(self, now: int, window: int) -> int | None:
+        """不可续签且剩余寿命落入优先窗口内的 token 到期 epoch；不命中返回 None。"""
+        if (
+            window <= 0
+            or self.token_refreshable
+            or self.token_expires_at is None
+            or (self.health is not None and self.health < 0)
+            or (self.quota_remaining is not None and self.quota_remaining <= 0)
+        ):
+            return None
+        if now < self.token_expires_at <= now + window:
+            return self.token_expires_at
+        return None
 
     def model_cooling_until(self, model: str | None) -> int | None:
         """该模型在本凭证上的冷却截止时刻；无模型级冷却返回 None。"""
@@ -314,14 +347,18 @@ class Scheduler:
         other_cooldown: int = OTHER_COOLDOWN_SECONDS,
         expiry_window: int = EXPIRY_WINDOW_SECONDS,
         secondary_expiry_window: int = SECONDARY_EXPIRY_WINDOW_SECONDS,
+        routing_mode: str = ROUTING_MODE_EXPIRY_FIRST,
+        token_expiry_priority_hours: int = DEFAULT_TOKEN_EXPIRY_PRIORITY_HOURS,
     ) -> None:
         self.max_rotate = max_rotate
         self.err_threshold = err_threshold
-        # 到期窗口可热更：存「取值器」而不是快照，每次选号读当前值。
+        # 到期窗口与调度策略可热更：存「取值器」而不是快照，每次选号读当前值。
         # expiry_windows 的归一化（主窗口 ≤0 → 次窗口一并归零）必须同步在
         # 读取时做，否则热更把主窗口改成 0、次窗口仍会单独参与排序。
         self._expiry_window = live(expiry_window)
         self._secondary_expiry_window = live(secondary_expiry_window)
+        self._routing_mode = live(routing_mode)
+        self._token_expiry_priority_hours = live(token_expiry_priority_hours)
         self._cooldowns = {
             ErrKind.PLAN: plan_cooldown,
             ErrKind.SOFT: soft_cooldown,
@@ -343,6 +380,30 @@ class Scheduler:
     def secondary_expiry_window(self) -> int:
         """生效的次窗口；主窗口 ≤0 时恒为 0（与 expiry_windows 同口径）。"""
         return expiry_windows(self._expiry_window(), self._secondary_expiry_window())[1]
+
+    @property
+    def routing_mode(self) -> str:
+        """生效的账号调度策略（非法值安全回落到期优先）。"""
+        value = str(self._routing_mode() or "").strip().lower()
+        return (
+            ROUTING_MODE_BALANCED
+            if value == ROUTING_MODE_BALANCED
+            else ROUTING_MODE_EXPIRY_FIRST
+        )
+
+    @property
+    def token_expiry_priority_seconds(self) -> int:
+        """不可续签 Token 到期优先窗口（秒）；≤0 关闭。"""
+        hours = int(self._token_expiry_priority_hours() or 0)
+        return hours * 3600 if hours > 0 else 0
+
+    def _record_round_robin(self, key_id: str, credential_id: str) -> None:
+        self._round_robin_tick += 1
+        record = (key_id, credential_id)
+        self._round_robin_last.pop(record, None)
+        self._round_robin_last[record] = self._round_robin_tick
+        while len(self._round_robin_last) > MAX_ROUND_ROBIN_RECORDS:
+            self._round_robin_last.popitem(last=False)
 
     # ---------------------------------------------------------------- 选号
 
@@ -390,34 +451,72 @@ class Scheduler:
         ]
         if not pool:
             return None
-        if round_robin:
-            # 可信鉴权Key身份隔离轮换位置；跨Key仍共用候选的健康/冷却/在途。
-            key_id = (get_api_key_id() or "") if round_robin_key is None else round_robin_key
-            # 指定账号集合保留健康分档，再按在途数和最久未选轮询，顺序请求也分担。
-            selected = min(pool, key=lambda candidate: (
-                _round_robin_rank(candidate), candidate.inflight,
-                self._round_robin_last.get((key_id, candidate.credential_id), 0),
-                candidate.credential_id))
-            self._round_robin_tick += 1
-            record = (key_id, selected.credential_id)
-            self._round_robin_last.pop(record, None)
-            self._round_robin_last[record] = self._round_robin_tick
-            while len(self._round_robin_last) > MAX_ROUND_ROBIN_RECORDS:
-                self._round_robin_last.popitem(last=False)
-            return selected.credential_id
-        pinned = [c for c in pool if c.pinned]
-        free_present = any(c.credit_rate == 0 for c in pool)
+        mode = self.routing_mode
         primary, secondary = expiry_windows(
             self._expiry_window(), self._secondary_expiry_window())
-        chosen = sorted(
-            pinned or pool,
-            key=lambda c: (_free_first_rank(c, free_present),
-                           c.inflight,
-                           -c.expiry_credits(now, primary),
-                           -c.expiry_credits(now, secondary),
-                           _rank(c.health), -(_health_value(c.health)),
-                           -_remaining_value(c.quota_remaining), c.credential_id),
-        )
+        token_window = self.token_expiry_priority_seconds
+        free_present = any(c.credit_rate == 0 for c in pool)
+        if round_robin or mode == ROUTING_MODE_BALANCED:
+            # 可信鉴权Key身份隔离轮换位置；跨Key仍共用候选的健康/冷却/在途。
+            key_id = (get_api_key_id() or "") if round_robin_key is None else round_robin_key
+            base = ([c for c in pool if c.pinned] or pool) if not round_robin else pool
+
+            def _rr_key(candidate: Candidate):
+                last_used = self._round_robin_last.get((key_id, candidate.credential_id), 0)
+                if mode == ROUTING_MODE_BALANCED:
+                    return (
+                        _round_robin_rank(candidate),
+                        _free_first_rank(candidate, free_present),
+                        candidate.inflight,
+                        last_used,
+                        candidate.credential_id,
+                    )
+                exp_p = candidate.expiry_credits(now, primary)
+                exp_s = candidate.expiry_credits(now, secondary)
+                tok_exp = candidate.non_refreshable_token_expiry(now, token_window)
+                urgent = 0 if (exp_p > 0 or tok_exp is not None) else 1
+                return (
+                    _round_robin_rank(candidate),
+                    _free_first_rank(candidate, free_present),
+                    candidate.inflight,
+                    urgent,
+                    -exp_p,
+                    tok_exp if tok_exp is not None else _NO_EXPIRY_SENTINEL,
+                    -exp_s,
+                    last_used,
+                    candidate.credential_id,
+                )
+
+            chosen = sorted(base, key=_rr_key)
+            if not round_robin and any(c.routing_weight for c in chosen):
+                lead = _round_robin_rank(chosen[0])
+                same = [c for c in chosen if _round_robin_rank(c) == lead]
+                same.sort(key=lambda c: -_weight_value(c.routing_weight))
+                chosen = same + [c for c in chosen if _round_robin_rank(c) != lead]
+            selected = chosen[0]
+            self._record_round_robin(key_id, selected.credential_id)
+            return selected.credential_id
+        pinned = [c for c in pool if c.pinned]
+
+        def _expiry_key(c: Candidate):
+            exp_p = c.expiry_credits(now, primary)
+            exp_s = c.expiry_credits(now, secondary)
+            tok_exp = c.non_refreshable_token_expiry(now, token_window)
+            urgent = 0 if (exp_p > 0 or tok_exp is not None) else 1
+            return (
+                _free_first_rank(c, free_present),
+                c.inflight,
+                urgent,
+                -exp_p,
+                tok_exp if tok_exp is not None else _NO_EXPIRY_SENTINEL,
+                -exp_s,
+                _rank(c.health),
+                -(_health_value(c.health)),
+                -_remaining_value(c.quota_remaining),
+                c.credential_id,
+            )
+
+        chosen = sorted(pinned or pool, key=_expiry_key)
         # 管理员权重只调整**同一健康分档内**的次序：先把该档按权重稳定重排，
         # 再接回其余档。这样默认（全 0）时排序与补该列前逐字节一致，也永远
         # 不会让 exhausted / unknown 的号借权重越过 known 档（权重是偏好，

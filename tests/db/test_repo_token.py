@@ -262,3 +262,51 @@ def test_token_times_from_blob_tolerates_bad_ciphertext(tmp_path):
     # 正常载荷：两列一起给出
     payload = json.dumps({"bearer_token": _jwt(200, iat=100)}).encode("utf-8")
     assert _token_times_from_blob(cipher.encrypt(payload), cipher) == (100, 200)
+
+
+def test_credential_token_refreshable_across_providers():
+    from src.provider.token_expiry import credential_token_refreshable
+
+    assert credential_token_refreshable("not-a-dict") is False
+    assert credential_token_refreshable({"access_token": "jwt"}, provider="miora") is False
+    assert credential_token_refreshable({"access_token": "jwt", "refresh_token": "  "}) is False
+    assert credential_token_refreshable({"access_token": "jwt", "refresh_token": "rt"},
+                                        provider="miora") is True
+    assert credential_token_refreshable({"accessToken": "jwt", "refreshToken": "rt"},
+                                        provider="trae") is True
+    assert credential_token_refreshable({"refresh_token": "rt"}, provider="codearts") is False
+    assert credential_token_refreshable({"refresh_token": "rt", "dpop_private_jwk": {"k": "v"}},
+                                        provider="codearts") is True
+
+
+def test_candidates_populates_and_caches_token_meta_and_prunes_deleted(memory_repo):
+    credentials, db = memory_repo
+    now = int(time.time())
+    exp = now + 12 * 3600
+    old_id = credentials.add(
+        provider="miora",
+        credential_data={"access_token": _jwt(exp, iat=now)},
+        now=now,
+    )
+    new_id = credentials.add(
+        provider="miora",
+        credential_data={"access_token": _jwt(exp, iat=now), "refresh_token": "rt-1"},
+        now=now,
+    )
+    by_id = {c.credential_id: c for c in credentials.candidates()}
+    assert by_id[old_id].token_expires_at == exp
+    assert by_id[old_id].token_refreshable is False
+    assert by_id[new_id].token_expires_at == exp
+    assert by_id[new_id].token_refreshable is True
+
+    # 第二次读取命中密文缓存，删掉一条后自动清理旧缓存项。
+    assert credentials.delete(new_id) is True
+    by_id_after = {c.credential_id: c for c in credentials.candidates()}
+    assert list(by_id_after) == [old_id]
+    assert new_id not in credentials._token_meta_cache
+
+    # 单行密文损坏时安全降级为不可续签，不阻断候选列表。
+    db.connect().execute("UPDATE credentials SET data_enc = ? WHERE id = ?", (b"corrupt", old_id))
+    db.connect().commit()
+    broken = credentials.candidates()[0]
+    assert broken.token_refreshable is False
