@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 
 from ..db.crypto import CredentialDecryptError
 from ..db.repo import CredentialRepository
@@ -30,9 +31,10 @@ class QuotaProbeTask:
 
     async def run_once(self, *, apply_pacing: bool = True) -> TaskReport:
         report = TaskReport()
+        now_ts = int(time.time())
         for candidate in self._credentials.candidates():
-            # 软暂停不影响额度维护；已需重新登录的硬禁用凭证仍跳过。
-            if candidate.disabled:
+            # 软暂停不影响额度维护；已需重新登录的硬禁用或已过期不可续签凭证直接跳过。
+            if candidate.disabled or candidate.is_token_expired_unrefreshable(now_ts):
                 report.skipped += 1
                 continue
             provider = self._providers.get(candidate.provider)

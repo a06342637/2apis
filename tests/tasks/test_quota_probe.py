@@ -138,3 +138,24 @@ async def test_quota_probe_log_includes_type_when_message_empty(repo, caplog):
     message = next(r.getMessage() for r in caplog.records
                    if "quota probe failed" in r.getMessage())
     assert message.endswith("TimeoutError")
+
+
+async def test_quota_probe_skips_expired_unrefreshable_credentials(memory_repo):
+    """已过期且不可续签凭证直接跳过额度探测，不向上游发请求也不刷 WARNING。"""
+    credentials, _db = memory_repo
+    expired = credentials.add(
+        provider="miora",
+        credential_data={"uid": "u1", "access_token": "tok", "expires_at": 1},
+    )
+    active = credentials.add(
+        provider="miora",
+        credential_data={"uid": "u2", "access_token": "tok2"},
+    )
+    task = QuotaProbeTask(credentials, {"miora": ProbeProvider()})
+    report = await task.run_once()
+    assert report.attempted == 1
+    assert report.succeeded == 1
+    assert report.skipped == 1
+    healths = {c.credential_id: c.health for c in credentials.candidates()}
+    assert healths[expired] is None
+    assert healths[active] == 80
