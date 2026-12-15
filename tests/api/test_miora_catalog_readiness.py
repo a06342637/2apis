@@ -773,3 +773,22 @@ async def test_chat_warmup_skips_busy_accounts_and_respects_cooldown(scoped):
     account_models._schedule_miora_chat_warmup(services, (fast,))
     await asyncio.gather(*list(services.model_refresh_tasks))
     assert fetched == ["fast"]
+
+
+async def test_account_model_tables_skips_expired_unrefreshable_credentials(scoped):
+    services, _executor, provider, ids = scoped
+    fast, slow = ids["fast"], ids["slow"]
+    # slow 已过期且不可续签：目录拉取应直接跳过并清理旧缓存，不打上游。
+    services.credentials.save_credential_data(slow, {"uid": "slow", "expires_at": 1})
+    services.credential_model_cache[slow] = (0.0, dict(TABLE))
+    fetched: list[str] = []
+
+    async def list_models(data):
+        fetched.append(data["uid"])
+        return list(TABLE.values())
+
+    provider.list_models = list_models
+    tables = await account_models.account_model_tables(services, (fast, slow), "miora")
+    assert set(tables) == {fast}
+    assert fetched == ["fast"]
+    assert slow not in services.credential_model_cache

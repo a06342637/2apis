@@ -241,6 +241,9 @@ async def test_miora_contention_does_not_discard_healthy_catalog_or_write_negati
         def __init__(self, credential_id):
             self.credential_id = credential_id
 
+        def is_token_expired_unrefreshable(self, now):
+            return False
+
     accounts = [Account(cid) for cid in ("busy", "healthy")]
     locks = {row.credential_id: asyncio.Lock() for row in accounts}
     attempts = []

@@ -9,6 +9,13 @@ export type ReleaseNote = {
 // Add one entry for every Neon2API release. Grouping and ordering are derived from the version.
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: "0.1.64", title: "目录拉取与后台额度探测跳过已过期不可续签账号",
+    categories: ["稳定性", "Miora", "后台任务"],
+    changes: [
+      "账号目录拉取/预热（account_model_tables）与后台周期额度探测（QuotaProbeTask）统一跳过已过期且不可续签的凭证并清理残留目录缓存，彻底消除过期凭证反复撞 401 产生的 MioraHTTPError 告警刷屏。",
+    ],
+  },
+  {
     version: "0.1.63", title: "到期优先 LRU 均衡分摊、跳过已过期不可续签号与 Miora 预热锁争用修复",
     categories: ["调度", "Miora", "稳定性"],
     changes: [

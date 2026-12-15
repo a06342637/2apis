@@ -193,11 +193,20 @@ async def account_model_tables(
     cached = dict(services.credential_model_cache)
     versions = dict(services.credential_model_versions)
     displays = dict(services.credential_model_display_cache)
-    candidates = [candidate for candidate in current
-                  if candidate.credential_id in selected
-                  and candidate.enabled and not candidate.disabled
-                  and (not provider_binding or candidate.provider == provider_binding)
-                  and candidate.provider in services.registry]
+    now_ts = int(time.time())
+    candidates = []
+    for candidate in current:
+        if (
+            candidate.credential_id in selected
+            and candidate.enabled
+            and not candidate.disabled
+            and (not provider_binding or candidate.provider == provider_binding)
+            and candidate.provider in services.registry
+        ):
+            if candidate.is_token_expired_unrefreshable(now_ts):
+                _forget(services, candidate.credential_id)
+                continue
+            candidates.append(candidate)
     async def load(
         candidate: Candidate, *, cached_only: bool = False, allow_stale: bool = False,
     ) -> dict[str, Model] | None:
