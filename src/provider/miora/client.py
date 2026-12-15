@@ -493,6 +493,19 @@ class MioraHTTPError(UpstreamHTTPError):
     classify_status = staticmethod(classify_status)
 
 
+class MioraLifecycleBusy(MioraHTTPError):
+    """A busy sandbox is transient, not evidence that its runtime is invalid."""
+
+    def kind(self) -> ErrKind:
+        return ErrKind.SOFT
+
+
+def _lifecycle_conflict(body: bytes) -> bool:
+    text = body.lower()
+    return (b"failedoperation.requestinprogress" in text
+            and b"sandbox lifecycle or instance update is in progress" in text)
+
+
 @dataclass(slots=True)
 class _Account:
     identity: str = ""
@@ -711,6 +724,26 @@ class MioraClient(LazyClients):
     async def _request(self, credential: MioraCredential, method: str,
                        path: str, *, body: dict | None = None, params: dict | None = None,
                        timeout: float | None = None, anonymous: bool = False) -> Any:
+        # These REST operations prepare a turn; never retry ACP prompt/output here.
+        safe_prepare = path.startswith(f"{API}/cloud-agent/runtimes") or (
+            path == f"{API}/cloud-agent/sessions")
+        attempt = 0
+        while True:
+            try:
+                return await self._request_once(
+                    credential, method, path, body=body, params=params,
+                    timeout=timeout, anonymous=anonymous)
+            except MioraHTTPError as error:
+                if not safe_prepare or not _lifecycle_conflict(error.body):
+                    raise
+                if attempt == 2:
+                    raise MioraLifecycleBusy(502, error.body) from error
+                attempt += 1
+                await asyncio.sleep(0.5 * attempt)
+
+    async def _request_once(self, credential: MioraCredential, method: str,
+                            path: str, *, body: dict | None = None, params: dict | None = None,
+                            timeout: float | None = None, anonymous: bool = False) -> Any:
         credential = current_credential(credential, self.reload_credential)
         headers = self._headers(credential)
         if anonymous:
@@ -1103,6 +1136,8 @@ class MioraClient(LazyClients):
                 f"{API}/cloud-agent/runtimes/{account.runtime_id}/update-effort",
                 body={"effort": payload.get("reasoning_effort") or "medium"})
         except MioraHTTPError as error:
+            if isinstance(error, MioraLifecycleBusy):
+                raise
             if error.status == 400 and b"set effort failed" in error.body.lower():
                 # 沙箱运行时状态异常导致写档位失败：清掉本地缓存引用并按软错换号，
                 # 绝不能归为模型不支持而跳过整个 Miora 渠道。

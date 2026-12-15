@@ -9,6 +9,11 @@ export type ReleaseNote = {
 // Add one entry for every Neon2API release. Grouping and ordering are derived from the version.
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: "0.1.65", title: "Miora 沙箱生命周期冲突与目录错误诊断修复",
+    categories: ["Miora", "稳定性"],
+    changes: ["优化沙箱生命周期冲突处理，避免临时更新冲突放大运行时重建，并补充安全的目录失败诊断。"],
+  },
+  {
     version: "0.1.64", title: "目录拉取与后台额度探测跳过已过期不可续签账号",
     categories: ["稳定性", "Miora", "后台任务"],
     changes: [

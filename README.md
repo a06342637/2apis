@@ -74,7 +74,7 @@
 
 ### 方式一：Docker Compose（推荐）
 
-支持 Linux AMD64 / ARM64。对应版本发布后可从 GHCR 拉取（`docker pull ghcr.io/a06342637/2apis:v0.1.64`）。以下命令适用于已发布版本：
+支持 Linux AMD64 / ARM64。对应版本发布后可从 GHCR 拉取（`docker pull ghcr.io/a06342637/2apis:v0.1.65`）。以下命令适用于已发布版本：
 
 ```bash
 cat > .env <<'EOF'
@@ -165,3 +165,6 @@ codex -c "model_providers.neon2api={ name='neon2api', base_url='http://127.0.0.1
 ## 许可证
 
 本项目采用 [MIT License](LICENSE) 开源许可。
+
+
+Miora 沙箱准备阶段若明确返回 `FailedOperation.RequestInProgress` 且说明 sandbox lifecycle/instance update 正在进行，网关仅对运行时/会话 REST 准备操作最多退避重试两次（0.5 秒、1 秒）。仍冲突时按上游软错换号，保留已有 runtime 引用，不将暂时忙碌误作运行时失效；不重放 ACP 已提交的推理或已输出内容。该处理不消除上游拒答或沙箱故障本身。绑定账号目录错误日志使用统一脱敏摘要，疑似凭证内容仅保留异常类型。

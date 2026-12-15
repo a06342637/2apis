@@ -405,3 +405,23 @@ def test_frozen_miora_account_is_disabled_during_catalog_refresh(miora_app):
     assert row["disabled"] == 1
     assert row["disabled_reason"] == "Miora 账号已被冻结"
     assert cid not in services.credential_model_cache
+
+
+@pytest.mark.parametrize("body,expected", [
+    (b"FailedOperation.RequestInProgress sandbox lifecycle conflict", "upstream http 502"),
+    (b'authorization: Bearer secret-access-token', "MioraHTTPError"),
+])
+def test_catalog_http_error_log_is_informative_and_safe(miora_app, caplog, body, expected):
+    app, client, network = miora_app
+    services = app.state.services
+    cid, = add_accounts(services, 1)
+
+    async def catalog(_credential):
+        raise MioraHTTPError(502, body)
+
+    network.fetch_models = catalog
+    with caplog.at_level("WARNING", logger="src.api.account_models"):
+        assert client.portal.call(account_model_tables, services, (cid,)) == {cid: {}}
+    messages = [r.message for r in caplog.records if r.name == "src.api.account_models"]
+    assert any(expected in message for message in messages)
+    assert all("secret-access-token" not in message for message in messages)

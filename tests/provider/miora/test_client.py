@@ -1460,3 +1460,115 @@ async def test_hibernated_runtime_wakes_new_runtime_and_pre_prompt_error_clears_
             await client2.aclose()
 
 
+
+
+LIFECYCLE_BODY = (
+    b"FailedOperation.RequestInProgress: "
+    b"sandbox lifecycle or instance update is in progress (409)"
+)
+
+
+@pytest.mark.parametrize("status", [400, 409, 500, 502])
+@pytest.mark.parametrize("recover", [True, False])
+@pytest.mark.parametrize("path", [
+    "/api/ai/cloud-agent/runtimes/runtime",
+    "/api/ai/cloud-agent/runtimes",
+    "/api/ai/cloud-agent/runtimes/runtime/update-effort",
+    "/api/ai/cloud-agent/sessions",
+])
+async def test_lifecycle_preparation_retry_is_bounded(monkeypatch, status, recover, path):
+    calls, delays = [], []
+
+    def handle(request):
+        calls.append(request)
+        if recover and len(calls) == 3:
+            return httpx.Response(200, json={"code": 0, "data": {"ok": True}})
+        return httpx.Response(status, content=LIFECYCLE_BODY)
+
+    async def sleep(delay):
+        delays.append(delay)
+
+    monkeypatch.setattr(mod.asyncio, "sleep", sleep)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+        client = MioraClient(short_client=http, stream_client=http)
+        credential = MioraCredential("long", uid="account")
+        if recover:
+            assert await client._request(credential, "POST", path) == {"ok": True}
+        else:
+            with pytest.raises(mod.MioraLifecycleBusy) as caught:
+                await client._request(credential, "POST", path)
+            assert caught.value.status == 502
+            assert caught.value.kind() == ErrKind.SOFT
+            assert caught.value.body == LIFECYCLE_BODY
+        assert len(calls) == 3 and delays == [0.5, 1.0]
+        await client.aclose()
+
+
+@pytest.mark.parametrize("path,body", [
+    ("/api/ai/cloud-agent/sessions", b"ordinary conflict"),
+    ("/api/ai/cloud-agent/sessions", b"FailedOperation.RequestInProgress: unrelated operation"),
+    ("/api/auth/refresh-token", LIFECYCLE_BODY),
+])
+async def test_unrelated_errors_are_not_retried(path, body):
+    calls = []
+
+    def handle(request):
+        calls.append(request)
+        return httpx.Response(409, content=body)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+        client = MioraClient(short_client=http, stream_client=http)
+        with pytest.raises(MioraHTTPError) as caught:
+            await client._request(MioraCredential("long"), "POST", path)
+        assert type(caught.value) is MioraHTTPError
+        assert len(calls) == 1
+        await client.aclose()
+
+
+@pytest.mark.parametrize("stage", ["runtime", "session", "update-effort", "update-subagent-models"])
+async def test_busy_preparation_preserves_runtime_without_prompt(acp, api, monkeypatch, stage):
+    _requests, transport = api
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = MioraClient(short_client=http, stream_client=http)
+        credential = MioraCredential("long", uid="account")
+        await client.fetch_models(credential)
+        account = client._account(credential)
+        original = client._request
+
+        async def request(cred, method, path, **kwargs):
+            if (stage == "runtime" and path.endswith("/runtimes/runtime")) or (
+                stage == "session" and path.endswith("/sessions")
+            ) or path.endswith("/" + stage):
+                raise mod.MioraLifecycleBusy(502, LIFECYCLE_BODY)
+            return await original(cred, method, path, **kwargs)
+
+        monkeypatch.setattr(client, "_request", request)
+        with pytest.raises(mod.MioraLifecycleBusy):
+            _ = [event async for event in client._stream_session_once(
+                credential, account, {}, [], ("hy4flash-free", "tier"))]
+        assert account.runtime_id == "runtime"
+        assert account.catalog_session_id == "session"
+        assert not any(method == "session/prompt" for method, _ in acp.calls)
+        await client.aclose()
+
+
+async def test_lifecycle_business_error_http_200_is_retried(monkeypatch):
+    calls = []
+
+    def handle(request):
+        calls.append(request)
+        if len(calls) == 1:
+            return httpx.Response(200, json={
+                "code": 1, "httpStatus": 409, "message": LIFECYCLE_BODY.decode()})
+        return httpx.Response(200, json={"code": 0, "data": {"sessionId": "session"}})
+
+    async def sleep(delay):
+        assert delay == 0.5
+
+    monkeypatch.setattr(mod.asyncio, "sleep", sleep)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+        client = MioraClient(short_client=http, stream_client=http)
+        account = mod._Account(project_id="project", runtime_id="runtime")
+        assert await client._session(MioraCredential("long"), account) == "session"
+        assert len(calls) == 2 and account.runtime_id == "runtime"
+        await client.aclose()
