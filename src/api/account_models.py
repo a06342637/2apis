@@ -17,8 +17,9 @@ import httpx
 from ..auth.access import model_allowed
 from ..db.crypto import CredentialDecryptError
 from ..engine.scheduler import Candidate, ErrorOutcome
+from ..error_text import error_text
 from ..model_alias import parse_model_aliases
-from ..provider.base import Model, UpstreamProtocolViolation
+from ..provider.base import Model
 from ..provider.miora.subscription import subscription_signature
 from ..provider.naming import normalize_model_key
 from ..request_context import credential_scope, log_provider_scope
@@ -271,11 +272,7 @@ async def account_model_tables(
                              if model.account_available is not False}
                     display = None if media_skipped else entries
                 except Exception as error:  # noqa: BLE001 - 单账号失败不能扩大账号范围
-                    detail = (
-                        f"{type(error).__name__}: {error}"
-                        if isinstance(error, UpstreamProtocolViolation) and str(error)
-                        else type(error).__name__
-                    )
+                    detail = error_text(error)
                     logger.warning("绑定账号目录拉取失败 %s: %s", account_id, detail)
                     body = getattr(error, "body", None)
                     resolver = getattr(provider, "disabled_reason", None)
