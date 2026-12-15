@@ -31,11 +31,11 @@ describe("SystemReleaseHistory", () => {
   it("包含 v0.1.1 起每次发布，且不重复或留空", () => {
     const versions = RELEASE_NOTES.map(({ version }) => version);
     expect(new Set(versions).size).toBe(versions.length);
-    for (let patch = 1; patch <= 62; patch += 1) {
+    for (let patch = 1; patch <= 63; patch += 1) {
       if (patch !== 47) expect(versions).toContain(`0.1.${patch}`);
     }
     expect(versions).not.toContain("0.1.47");
-    expect(versions).toHaveLength(61);
+    expect(versions).toHaveLength(62);
     expect(RELEASE_NOTES.filter(({ published }) => published === false).map(({ version }) => version))
       .toEqual(["0.1.57"]);
     expect(RELEASE_NOTES.every(({ title, changes, categories }) =>
@@ -63,7 +63,7 @@ describe("SystemReleaseHistory", () => {
     const series = seriesLabel.closest("details")!;
     expect(series).toHaveAttribute("open");
     const subgroups = within(series).getAllByTestId("release-subgroup");
-    expect(subgroups[0]).toHaveTextContent("v0.1.61 – v0.1.62");
+    expect(subgroups[0]).toHaveTextContent("v0.1.61 – v0.1.63");
     expect(subgroups[1]).toHaveTextContent("v0.1.56 – v0.1.60");
     expect(subgroups[2]).toHaveTextContent("v0.1.51 – v0.1.55");
     expect(subgroups[3]).toHaveTextContent("v0.1.46 – v0.1.50");
@@ -71,19 +71,21 @@ describe("SystemReleaseHistory", () => {
     expect(within(subgroupLabel.closest("details")!).getByText("含当前版本")).toBeInTheDocument();
 
     const rows = within(series).getAllByTestId("release-item");
-    expect(rows[0]).toHaveTextContent("v0.1.62");
-    expect(rows[0]).toHaveTextContent("全渠道到期优先与均衡调度热配置、Miora 冷启动目录并发防扎堆优化");
-    expect(rows[1]).toHaveTextContent("v0.1.61");
-    expect(rows[1]).toHaveTextContent("Miora GET 拒单换号补齐、连接池宽限回收与账号维护 Token 到期频控");
-    expect(rows[2]).toHaveTextContent("v0.1.60");
-    expect(rows[2]).toHaveTextContent("Miora 未出帧拒单换号、重试首字超时重置与空终态自愈");
-    expect(rows[3]).toHaveTextContent("v0.1.59");
-    expect(rows[3]).toHaveTextContent("Miora 重试漏洞修复、错误归因修正与删除禁用账号");
-    expect(rows[4]).toHaveTextContent("v0.1.58");
-    expect(rows[4]).toHaveTextContent("告警全部删除、十条分页与阅读确认");
-    expect(rows[5]).toHaveTextContent("v0.1.57");
-    expect(rows[5]).toHaveTextContent("未独立发布，合并至 v0.1.58");
-    expect(rows[6]).toHaveTextContent("v0.1.56");
+    expect(rows[0]).toHaveTextContent("v0.1.63");
+    expect(rows[0]).toHaveTextContent("到期优先 LRU 均衡分摊、跳过已过期不可续签号与 Miora 预热锁争用修复");
+    expect(rows[1]).toHaveTextContent("v0.1.62");
+    expect(rows[1]).toHaveTextContent("全渠道到期优先与均衡调度热配置、Miora 冷启动目录并发防扎堆优化");
+    expect(rows[2]).toHaveTextContent("v0.1.61");
+    expect(rows[2]).toHaveTextContent("Miora GET 拒单换号补齐、连接池宽限回收与账号维护 Token 到期频控");
+    expect(rows[3]).toHaveTextContent("v0.1.60");
+    expect(rows[3]).toHaveTextContent("Miora 未出帧拒单换号、重试首字超时重置与空终态自愈");
+    expect(rows[4]).toHaveTextContent("v0.1.59");
+    expect(rows[4]).toHaveTextContent("Miora 重试漏洞修复、错误归因修正与删除禁用账号");
+    expect(rows[5]).toHaveTextContent("v0.1.58");
+    expect(rows[5]).toHaveTextContent("告警全部删除、十条分页与阅读确认");
+    expect(rows[6]).toHaveTextContent("v0.1.57");
+    expect(rows[6]).toHaveTextContent("未独立发布，合并至 v0.1.58");
+    expect(rows[7]).toHaveTextContent("v0.1.56");
     expect(rows.at(-1)).toHaveTextContent("v0.1.1");
 
     await user.click(subgroupLabel);

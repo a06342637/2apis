@@ -286,6 +286,14 @@ class Candidate:
             return float(self.quota_remaining)
         return 0
 
+    def is_token_expired_unrefreshable(self, now: int) -> bool:
+        """access token 已明确过期且无刷新能力：继续选它必撞 401，应直接跳过。"""
+        return (
+            not self.token_refreshable
+            and self.token_expires_at is not None
+            and 0 < self.token_expires_at <= now
+        )
+
     def non_refreshable_token_expiry(self, now: int, window: int) -> int | None:
         """不可续签且剩余寿命落入优先窗口内的 token 到期 epoch；不命中返回 None。"""
         if (
@@ -447,7 +455,9 @@ class Scheduler:
         """
         pool = [
             c for c in candidates
-            if c.is_selectable(now) and c.credential_id not in tried
+            if c.is_selectable(now)
+            and c.credential_id not in tried
+            and not c.is_token_expired_unrefreshable(now)
         ]
         if not pool:
             return None
@@ -477,15 +487,17 @@ class Scheduler:
                 exp_s = candidate.expiry_credits(now, secondary)
                 tok_exp = candidate.non_refreshable_token_expiry(now, token_window)
                 urgent = 0 if (exp_p > 0 or tok_exp is not None) else 1
+                # 同紧急档内优先按 last_used（LRU 轮询）分摊，避免把全池流量压死在
+                # 到期最早的那几个号上；若快到期号都在途/冷却，inflight 自动落回正常号。
                 return (
                     _round_robin_rank(candidate),
                     free_rank,
                     candidate.inflight,
                     urgent,
+                    last_used,
                     -exp_p,
                     tok_exp if tok_exp is not None else _NO_EXPIRY_SENTINEL,
                     -exp_s,
-                    last_used,
                     candidate.credential_id,
                 )
 

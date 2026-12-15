@@ -35,6 +35,7 @@ MIORA_ACCOUNT_CATALOG_SECONDS = 20.0
 MIORA_ACCOUNT_CATALOG_BUDGET_SECONDS = 25.0
 MIORA_CATALOG_TIMEOUT_RETRY_SECONDS = 15.0
 MIORA_CATALOG_SETTLE_SECONDS = 0.5
+MIORA_WARMUP_COOLDOWN_SECONDS = 60.0
 
 
 async def _ready_miora_tables(
@@ -125,21 +126,43 @@ def _schedule_scoped_miora_refresh(
 def _schedule_miora_chat_warmup(
     services: Services, account_ids: tuple[str, ...], *, exact_chat_model: str | None = None,
 ) -> None:
-    """聊天冷启动提前返回后，后台异步预热其余未缓存的 Miora 账号目录（防并发全挤 1 个号）。"""
+    """聊天冷启动提前返回后，后台低并发顺序预热其余空闲 Miora 账号目录。
+
+    跳过正持锁（推理中）的账号并按 60s 冷却去重，避免后台预热与前台聊天争抢
+    `account.lock` 与 `miora_catalog_slots` 造成 25s 目录超时。
+    """
     refreshing = getattr(services, "model_refreshing", None)
     tasks = getattr(services, "model_refresh_tasks", None)
     if refreshing is None or tasks is None or not account_ids:
         return
     key = "miora-warmup:" + ",".join(sorted(account_ids))
-    if key in refreshing:
+    now = time.monotonic()
+    cooldowns = getattr(services, "miora_warmup_cooldowns", None)
+    if cooldowns is None:
+        cooldowns = {}
+        services.miora_warmup_cooldowns = cooldowns
+    last_at = cooldowns.get(key)
+    if key in refreshing or (
+        last_at is not None and now - last_at < MIORA_WARMUP_COOLDOWN_SECONDS
+    ):
         return
     refreshing.add(key)
+    cooldowns[key] = now
 
     async def run() -> None:
         try:
-            await account_model_tables(
-                services, account_ids, "miora", exact_chat_model=exact_chat_model,
-            )
+            provider = services.registry.get("miora")
+            delay_for = getattr(provider, "queue_delay", None)
+            for account_id in account_ids:
+                if services.credentials.edit_lock(account_id).locked():
+                    continue
+                if callable(delay_for):
+                    data = services.credentials.credential_data(account_id)
+                    if data is None or delay_for(data) is None:
+                        continue
+                await account_model_tables(
+                    services, (account_id,), "miora", exact_chat_model=exact_chat_model,
+                )
         finally:
             refreshing.discard(key)
 

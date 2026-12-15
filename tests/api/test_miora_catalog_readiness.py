@@ -743,3 +743,33 @@ async def test_chat_readiness_early_return_schedules_deduplicated_background_war
         services, (fast, slow), "miora", ready_for_chat=ready,
     )
     assert set(both) == {fast, slow}
+
+
+async def test_chat_warmup_skips_busy_accounts_and_respects_cooldown(scoped):
+    services, _executor, provider, ids = scoped
+    fast, slow = ids["fast"], ids["slow"]
+    services.model_refreshing = set()
+    services.model_refresh_tasks = set()
+    fetched: list[str] = []
+
+    async def list_models(data):
+        fetched.append(data["uid"])
+        return list(TABLE.values())
+
+    provider.list_models = list_models
+    # fast 持编辑锁、slow 正被 queue_delay=None 标记繁忙 → 预热安全跳过，零锁争用。
+    provider.queue_delay = lambda data: None if data["uid"] == "slow" else 0.0
+    async with services.credentials.edit_lock(fast):
+        account_models._schedule_miora_chat_warmup(services, (fast, slow))
+        await asyncio.gather(*list(services.model_refresh_tasks))
+    assert fetched == []
+
+    # 冷却期内同 key 不重复触发。
+    account_models._schedule_miora_chat_warmup(services, (fast, slow))
+    assert not services.model_refresh_tasks
+
+    # 释放锁且 queue_delay 非 None（空闲）时，冷却结束后正常预热。
+    services.miora_warmup_cooldowns.clear()
+    account_models._schedule_miora_chat_warmup(services, (fast,))
+    await asyncio.gather(*list(services.model_refresh_tasks))
+    assert fetched == ["fast"]

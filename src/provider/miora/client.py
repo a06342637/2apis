@@ -95,6 +95,8 @@ class MioraCloudToolBlocked(UpstreamTurnFailure):
 
     error_code = "upstream_tool_blocked"
     status_code = 422
+    reason: str = ""
+    retryable: bool = False
 
 
 _BENIGN_DENIAL_TEXTS = frozenset({
@@ -469,8 +471,10 @@ class _ToolHandoff:
         logger.warning("Miora ACP turn blocked: upstream_tool_blocked "
                        "(client_functions=%s reason=%s pending=%s)%s",
                        self.allowed, reason, self.pending, diagnostic)
-        return MioraCloudToolBlocked(
+        error = MioraCloudToolBlocked(
             "Miora requested cloud tool execution; the gateway blocked it")
+        error.reason = reason
+        return error
 
 
 class MioraEmptyResponse(UpstreamTurnFailure):
@@ -980,6 +984,7 @@ class MioraClient(LazyClients):
         attempt = 0
         refusal_retried = False
         empty_retried = False
+        plain_tool_retried = False
         while True:
             can_retry = attempt < max_retries
             retry_refusal = [False] if not refusal_retried else None
@@ -994,6 +999,30 @@ class MioraClient(LazyClients):
                         yield event
             except (MioraCloudToolBlocked, MioraToolResponseError) as error:
                 if not can_retry:
+                    if (
+                        not tools_active
+                        and not plain_tool_retried
+                        and isinstance(error, MioraCloudToolBlocked)
+                        and error.retryable
+                    ):
+                        plain_tool_retried = True
+                        logger.info(
+                            "Miora ACP plain turn blocked (%s); retrying once in a fresh session",
+                            error.error_code,
+                        )
+                        reset_first_event_deadline()
+                        current_prompt = [
+                            *prompt,
+                            {
+                                "type": "text",
+                                "text": (
+                                    "\nCorrection: Never invoke Terminal, Bash, Read, Find, "
+                                    "Grep, Write, or any built-in cloud tool. "
+                                    "Answer the user directly in plain text."
+                                ),
+                            },
+                        ]
+                        continue
                     raise
                 attempt += 1
                 logger.info(
@@ -1063,13 +1092,13 @@ class MioraClient(LazyClients):
         )
         tier = tier or account.default_tier
         endpoint, token = await self._runtime(credential, account)
-        session = await self._session(credential, account)
-        if tier:
-            await self._request(credential, "POST",
-                f"{API}/cloud-agent/runtimes/{account.runtime_id}/update-subagent-models",
-                body={"tierKey": tier})
-        # runtime effort 是账号共享状态，每轮明确写入，不能继承上一调用的档位。
         try:
+            session = await self._session(credential, account)
+            if tier:
+                await self._request(credential, "POST",
+                    f"{API}/cloud-agent/runtimes/{account.runtime_id}/update-subagent-models",
+                    body={"tierKey": tier})
+            # runtime effort 是账号共享状态，每轮明确写入，不能继承上一调用的档位。
             await self._request(credential, "POST",
                 f"{API}/cloud-agent/runtimes/{account.runtime_id}/update-effort",
                 body={"effort": payload.get("reasoning_effort") or "medium"})
@@ -1079,6 +1108,11 @@ class MioraClient(LazyClients):
                 # 绝不能归为模型不支持而跳过整个 Miora 渠道。
                 account.runtime_id = ""
                 raise MioraHTTPError(502, error.body) from error
+            if error.status >= 500:
+                account.runtime_id = ""
+            raise
+        except httpx.TimeoutException:
+            account.runtime_id = ""
             raise
         tools = bool(payload.get("tools"))
         handoff = _ToolHandoff(
@@ -1196,6 +1230,11 @@ class MioraClient(LazyClients):
                                 if event.kind != EventKind.USAGE:
                                     yielded_visible = True
                                 yield event
+            except MioraCloudToolBlocked as error:
+                error.retryable = (
+                    not yielded_visible and error.reason == "client_functions_disabled"
+                )
+                raise
             except UpstreamIncompleteResponse as error:
                 if (
                     retry_refusal is not None

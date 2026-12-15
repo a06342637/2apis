@@ -3030,14 +3030,24 @@ class Executor:
         data = self._safe_credential_data(credential_id)
         if data is None:
             return False
-        try:
-            # 出口 IP 粘性：复探与推理必须走同一出口（见 provider/proxy.py）
-            with credential_scope(credential_id):
-                quota = await probe(data)
-        except Exception as error:  # noqa: BLE001 - 探测失败＝证据仍不明
-            logger.warning("DEAD 现场复探额度失败（凭证 %s）: %s",
-                           credential_id, _error_detail(error))
-            return False
+        retried = False
+        while True:
+            try:
+                # 出口 IP 粘性：复探与推理必须走同一出口（见 provider/proxy.py）
+                with credential_scope(credential_id):
+                    quota = await probe(data)
+                break
+            except httpx.TimeoutException as error:
+                if not retried:
+                    retried = True
+                    continue
+                logger.warning("DEAD 现场复探额度失败（凭证 %s）: %s",
+                               credential_id, _error_detail(error))
+                return False
+            except Exception as error:  # noqa: BLE001 - 探测失败＝证据仍不明
+                logger.warning("DEAD 现场复探额度失败（凭证 %s）: %s",
+                               credential_id, _error_detail(error))
+                return False
         if not quota.probe_failed:
             self._deps.credentials.save_quota(credential_id, quota)
         return self._quota_exhausted(credential_id, provider_id)
