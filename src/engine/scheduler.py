@@ -463,10 +463,12 @@ class Scheduler:
 
             def _rr_key(candidate: Candidate):
                 last_used = self._round_robin_last.get((key_id, candidate.credential_id), 0)
+                # 指定轮询集合内所有同档号均匀分摊；仅全池非绑定均衡模式保留免费渠道优先。
+                free_rank = 0 if round_robin else _free_first_rank(candidate, free_present)
                 if mode == ROUTING_MODE_BALANCED:
                     return (
                         _round_robin_rank(candidate),
-                        _free_first_rank(candidate, free_present),
+                        free_rank,
                         candidate.inflight,
                         last_used,
                         candidate.credential_id,
@@ -477,7 +479,7 @@ class Scheduler:
                 urgent = 0 if (exp_p > 0 or tok_exp is not None) else 1
                 return (
                     _round_robin_rank(candidate),
-                    _free_first_rank(candidate, free_present),
+                    free_rank,
                     candidate.inflight,
                     urgent,
                     -exp_p,
