@@ -9,6 +9,16 @@ export type ReleaseNote = {
 // Add one entry for every Neon2API release. Grouping and ordering are derived from the version.
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: "0.1.63", title: "到期优先 LRU 均衡分摊、跳过已过期不可续签号与 Miora 预热锁争用修复",
+    categories: ["调度", "Miora", "稳定性"],
+    changes: [
+      "优化全渠道「到期优先」调度：同紧急档内改按 LRU 轮询均匀分摊，不再把全池流量压死在最早到期的少数账号上；快到期号繁忙或不可用时自动落回正常健康账号，并直接跳过已过期且不可续签的账号。",
+      "修复 Miora 聊天后台目录预热与正在推理的 stream_chat 争抢 account.lock 导致高频 25 秒目录超时的问题：后台预热改为低并发顺序执行、跳过正持锁/繁忙账号并增加 60 秒冷却去重。",
+      "无客户端 tools 请求撞到 Miora 云端工具拦截（client_functions_disabled）且尚未出帧时，允许 1 次无感纯文本新会话自愈重试。",
+      "Miora 会话准备期 REST 接口遇 5xx 或 ReadTimeout 时自动清理缓存的 runtime_id 重建健康沙箱；DEAD 现场探额遇 ReadTimeout 自动重试 1 次。",
+    ],
+  },
+  {
     version: "0.1.62", title: "全渠道到期优先与均衡调度热配置、Miora 冷启动目录并发防扎堆优化",
     categories: ["调度", "Miora", "界面"],
     changes: [

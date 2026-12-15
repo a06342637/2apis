@@ -773,3 +773,45 @@ def test_balanced_routing_mode_spreads_evenly_across_all_channels_and_supports_h
     assert sched.routing_mode == "expiry_first"
     assert sched.select(pool, set(), NOW) == "expiring"
     assert sched.select(pool, set(), NOW) == "expiring"
+
+
+def test_expiry_first_round_robin_spreads_urgent_falls_back_to_normal_and_skips_expired():
+    """到期优先轮询池：跳过已过期不可续签号；快到期档内 LRU 均衡；快到期繁忙时落回正常号。"""
+    sched = Scheduler(token_expiry_priority_hours=72)
+    already_expired = cand(
+        "miora-expired", provider="miora", health=100, quota_remaining=250.0,
+        token_expires_at=NOW - 10, token_refreshable=False,
+    )
+    urgent_a = cand(
+        "miora-exp-6h", provider="miora", health=90, quota_remaining=200.0,
+        token_expires_at=NOW + 6 * 3600, token_refreshable=False,
+    )
+    urgent_b = cand(
+        "miora-exp-12h", provider="miora", health=90, quota_remaining=200.0,
+        token_expires_at=NOW + 12 * 3600, token_refreshable=False,
+    )
+    normal = cand(
+        "miora-normal", provider="miora", health=100, quota_remaining=250.0,
+        token_expires_at=NOW + 10 * 86400, token_refreshable=True,
+    )
+    pool = [already_expired, urgent_b, urgent_a, normal]
+
+    # 1. 已过期不可续签号被跳过；两个快到期号按 LRU 均匀轮换，不压死单号。
+    picks = [sched.select(pool, set(), NOW, round_robin=True) for _ in range(4)]
+    assert picks == ["miora-exp-6h", "miora-exp-12h", "miora-exp-6h", "miora-exp-12h"]
+    assert already_expired.is_token_expired_unrefreshable(NOW) is True
+    assert normal.is_token_expired_unrefreshable(NOW) is False
+
+    # 2. 若快到期号都在途繁忙，自动落回空闲正常号，绝不死等快到期号。
+    busy_urgent_pool = [
+        already_expired,
+        cand("miora-exp-6h", provider="miora", health=90, quota_remaining=200.0,
+             token_expires_at=NOW + 6 * 3600, token_refreshable=False, inflight=1),
+        cand("miora-exp-12h", provider="miora", health=90, quota_remaining=200.0,
+             token_expires_at=NOW + 12 * 3600, token_refreshable=False, inflight=1),
+        normal,
+    ]
+    assert sched.select(busy_urgent_pool, set(), NOW, round_robin=True) == "miora-normal"
+
+    # 3. 无快到期号时正常选空闲正常号。
+    assert sched.select([already_expired, normal], set(), NOW, round_robin=True) == "miora-normal"

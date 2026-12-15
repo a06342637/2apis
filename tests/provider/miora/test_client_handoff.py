@@ -1195,3 +1195,88 @@ async def test_single_account_missing_model_classifies_as_blocked_for_failover(
         assert post_lock.value.kind() is ErrKind.BLOCKED
         assert _classify(post_lock.value) is ErrKind.BLOCKED
 
+
+async def test_plain_turn_client_functions_disabled_retries_once_only_before_visible_output(
+    acp, api, monkeypatch,
+):
+    from tests.provider.miora.test_client import RAW, FakeAcp
+
+    async def load_ok(self, method, params):
+        return RAW if method == "session/load" else {}
+
+    monkeypatch.setattr(FakeAcp, "call", load_ok)
+    _, transport = api
+    plain_payload = {"messages": [{"role": "user", "content": "hi"}]}
+    cred = MioraCredential("long", uid="account")
+
+    # 1. No visible output yet -> retries once in fresh session and recovers plain text.
+    prompts_seen: list[list[dict]] = []
+
+    async def blocked_then_plain_ok(self, method, params):
+        if method != "session/prompt":  # pragma: no cover - call() 已桩住控制请求
+            yield {"jsonrpc": "2.0", "id": 1, "result": {}}
+            return
+        prompts_seen.append(params["prompt"])
+        if len(prompts_seen) == 1:
+            yield native(tool_id="native-1", tool_kind="execute")
+            return
+        yield update("agent_message_chunk", "clean plain answer")
+        yield FINISH
+
+    monkeypatch.setattr(FakeAcp, "rpc_frames", blocked_then_plain_ok)
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = MioraClient(short_client=http, stream_client=http)
+        events = [event async for event in client.stream_chat(cred, plain_payload, "hy4flash-free")]
+    assert len(prompts_seen) == 2
+    assert "Answer the user directly in plain text" in prompts_seen[1][-1]["text"]
+    assert [e.kind for e in events] == [EventKind.CONTENT, EventKind.FINISH]
+
+    # 2. Already yielded visible text -> must NOT retry.
+    prompts_seen.clear()
+
+    async def visible_then_blocked(self, method, params):
+        if method != "session/prompt":  # pragma: no cover - call() 已桩住控制请求
+            yield {"jsonrpc": "2.0", "id": 1, "result": {}}
+            return
+        prompts_seen.append(params["prompt"])
+        yield update("agent_message_chunk", "partial text")
+        yield native(tool_id="native-2", tool_kind="execute")
+
+    monkeypatch.setattr(FakeAcp, "rpc_frames", visible_then_blocked)
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = MioraClient(short_client=http, stream_client=http)
+        with pytest.raises(MioraCloudToolBlocked):
+            _ = [event async for event in client.stream_chat(cred, plain_payload, "hy4flash-free")]
+    assert len(prompts_seen) == 1
+
+
+@pytest.mark.parametrize("failure_kind", ["http_500", "timeout"])
+async def test_session_setup_5xx_or_timeout_resets_cached_runtime_id(
+    acp, api, monkeypatch, failure_kind,
+):
+    from src.provider.miora.client import MioraHTTPError
+    from tests.provider.miora.test_client import RAW, FakeAcp
+
+    async def load_ok(self, method, params):
+        return RAW if method == "session/load" else {}
+
+    monkeypatch.setattr(FakeAcp, "call", load_ok)
+    _, base_transport = api
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/update-effort"):
+            if failure_kind == "timeout":
+                raise httpx.ReadTimeout("slow sandbox")
+            return httpx.Response(
+                500, json={"code": 10005, "message": "Runtime API HTTP error 524"},
+            )
+        return await base_transport.handle_async_request(request)
+
+    cred = MioraCredential("long", uid="account")
+    expected = httpx.ReadTimeout if failure_kind == "timeout" else MioraHTTPError
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+        client = MioraClient(short_client=http, stream_client=http)
+        with pytest.raises(expected):
+            _ = [event async for event in client.stream_chat(cred, PAYLOAD, "hy4flash-free")]
+        assert client._account(cred).runtime_id == ""
+
