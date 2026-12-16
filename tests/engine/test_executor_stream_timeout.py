@@ -610,3 +610,15 @@ async def test_total_budget_preserves_client_cancellation_cleanup(memory_repo):
     row = db.connect().execute("SELECT cooling_until FROM credentials").fetchone()
     assert row["cooling_until"] is None
     db.close()
+
+
+async def test_total_budget_already_expired_before_read(memory_repo):
+    credentials, _db = memory_repo
+    credentials.add(provider="trae", credential_data={"accessToken": "a"})
+    provider = _BudgetProvider()
+    executor = _executor(credentials, provider, complete_timeout_seconds=1)
+    ticks = iter((0.0, 2.0))
+    executor._clock = lambda: next(ticks, 2.0)
+    frames = await _drain(executor)
+    assert _error_of(frames)["code"] == "upstream_first_event_timeout"
+    assert provider.calls == provider.closed == 0
