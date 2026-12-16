@@ -280,9 +280,9 @@ def _error_of(frames: list[bytes]) -> dict | None:
     return None
 
 
-async def test_first_event_timeout_rotates_to_second_credential(repo):
+async def test_first_event_timeout_rotates_to_second_credential(memory_repo):
     """第一个凭证永不吐帧 → SOFT 冷却后换号；客户端只收到第二个凭证的内容。"""
-    credentials, db = repo
+    credentials, db = memory_repo
     credentials.add(provider="trae", credential_data={"accessToken": "a"})
     credentials.add(provider="trae", credential_data={"accessToken": "b"})
     provider = _StallProvider(first=[], later=GOOD)
@@ -303,14 +303,14 @@ async def test_first_event_timeout_rotates_to_second_credential(repo):
     db.close()
 
 
-async def test_role_only_frames_do_not_switch_to_idle_budget(repo):
+async def test_role_only_frames_do_not_switch_to_idle_budget(memory_repo):
     """上游只发空 role/空 delta（无正文）时仍按**首事件**窗口计时。
 
     R93（`ruo40018293/OmniGate` 7e574baf）为同类上游补了独立的「首内容截止」；
     本仓的 role 帧不会变成可发送事件——`StreamTranslator.translate` 对空 content
     不产帧，`emitted` 保持 False，故天然沿用 first_event 预算，不需要额外截止。
     """
-    credentials, db = repo
+    credentials, db = memory_repo
     credentials.add(provider="trae", credential_data={"accessToken": "a"})
     credentials.add(provider="trae", credential_data={"accessToken": "b"})
     provider = _StallProvider(first=[Event(kind=EventKind.CONTENT),
@@ -329,9 +329,9 @@ async def test_role_only_frames_do_not_switch_to_idle_budget(repo):
     db.close()
 
 
-async def test_first_event_timeout_without_candidates_is_503(repo):
+async def test_first_event_timeout_without_candidates_is_503(memory_repo):
     """唯一凭证首事件超时且无候选 → 受控 503 帧（文案含超时标识）。"""
-    credentials, db = repo
+    credentials, db = memory_repo
     credentials.add(provider="trae", credential_data={"accessToken": "a"})
     provider = _StallProvider(first=[])
     executor = _executor(credentials, provider,
@@ -348,9 +348,9 @@ async def test_first_event_timeout_without_candidates_is_503(repo):
     db.close()
 
 
-async def test_first_event_timeout_cools_account_level(repo):
+async def test_first_event_timeout_cools_account_level(memory_repo):
     """首事件超时按 SOFT 落库：账号级冷却 + 不累计 err_count（不罚死号）。"""
-    credentials, db = repo
+    credentials, db = memory_repo
     credentials.add(provider="trae", credential_data={"accessToken": "a"})
     executor = _executor(credentials, _StallProvider(first=[]),
                          first_event_timeout_seconds=STALL,
@@ -366,11 +366,11 @@ async def test_first_event_timeout_cools_account_level(repo):
 # ------------------------------------------- 空闲超时：只收尾不换号（真实短窗口）
 
 
-async def test_idle_timeout_after_frames_sends_error_and_does_not_rotate(repo):
+async def test_idle_timeout_after_frames_sends_error_and_does_not_rotate(memory_repo):
     """已出帧后上游停住 → 一帧错误收尾，不换号（半截输出不可回滚）。"""
     from src.stats.collector import StatsCollector
 
-    credentials, db = repo
+    credentials, db = memory_repo
     credentials.add(provider="trae", credential_data={"accessToken": "a"})
     credentials.add(provider="trae", credential_data={"accessToken": "b"})
     collector = StatsCollector(db)
@@ -391,17 +391,18 @@ async def test_idle_timeout_after_frames_sends_error_and_does_not_rotate(repo):
     assert error["code"] == "upstream_idle_timeout"
     # 统计：error_type 是受控值，且带上了已知 usage（半截输出也真实计费）
     row = db.connect().execute(
-        "SELECT error_type, input_tokens, output_tokens FROM usage_events").fetchone()
+        "SELECT error_type, input_tokens, output_tokens, ttfb_ms FROM usage_events").fetchone()
     assert row["error_type"] == "upstream_idle_timeout"
     assert row["input_tokens"] == 7 and row["output_tokens"] == 3
+    assert row["ttfb_ms"] is not None
     db.close()
 
 
-async def test_idle_timeout_records_controlled_error_type(repo):
+async def test_idle_timeout_records_controlled_error_type(memory_repo):
     """统计白名单：`upstream_idle_timeout` 不被归一成兜底值。"""
     from src.stats.collector import CONTROLLED_ERROR_TYPES, StatsCollector
 
-    credentials, db = repo
+    credentials, db = memory_repo
     credentials.add(provider="trae", credential_data={"accessToken": "a"})
     executor = _executor(credentials,
                          _StallProvider(first=[Event(kind=EventKind.CONTENT,
@@ -417,9 +418,9 @@ async def test_idle_timeout_records_controlled_error_type(repo):
 # ----------------------------------------------------------- 关闭（0）保持原行为
 
 
-async def test_timeouts_disabled_behaves_as_before(repo):
+async def test_timeouts_disabled_behaves_as_before(memory_repo):
     """两个超时都关（默认 0）：慢流照常完成，不产生错误帧。"""
-    credentials, db = repo
+    credentials, db = memory_repo
     credentials.add(provider="trae", credential_data={"accessToken": "a"})
 
     class Slow:
@@ -516,3 +517,108 @@ def test_error_type_for_stream_timeout_is_controlled():
     assert _stream_error_type(_StreamTimeout(1, "first_event")) in CONTROLLED_ERROR_TYPES
     assert _stream_error_type(_StreamTimeout(1, "idle")) in CONTROLLED_ERROR_TYPES
     assert _stream_error_type(None) == "upstream_protocol"
+
+
+class _BudgetProvider:
+    id = "trae"
+
+    def __init__(self, *, reset=False, long_stream=False):
+        self.reset = reset
+        self.long_stream = long_stream
+        self.calls = 0
+        self.closed = 0
+        self.started = asyncio.Event()
+
+    async def stream_chat(self, _credential_data, _payload, _model):
+        from src.request_context import reset_first_event_deadline
+
+        self.calls += 1
+        self.started.set()
+        try:
+            if self.long_stream:
+                yield Event(kind=EventKind.CONTENT, content="first")
+                await asyncio.sleep(0.08)
+                yield Event(kind=EventKind.CONTENT, content="last")
+                yield Event(kind=EventKind.FINISH, finish_reason="stop")
+            elif self.reset:
+                while True:
+                    await asyncio.sleep(0.01)
+                    reset_first_event_deadline()
+            else:
+                await asyncio.Event().wait()
+        finally:
+            self.closed += 1
+
+
+async def test_total_first_frame_budget_survives_rotation(memory_repo):
+    credentials, db = memory_repo
+    for token in ("a", "b", "c"):
+        credentials.add(provider="trae", credential_data={"accessToken": token})
+    provider = _BudgetProvider()
+    executor = _executor(credentials, provider, first_event_timeout_seconds=0.6,
+                         complete_timeout_seconds=1.0, short_cooldown_wait_seconds=0)
+    terminals = []
+    frames = [frame async for frame in executor.stream(
+        _stream_request(), on_terminal=lambda code, message: terminals.append(code))]
+    assert _error_of(frames)["code"] == "upstream_first_event_timeout"
+    assert terminals == ["upstream_first_event_timeout"]
+    assert provider.calls == provider.closed == 2
+    # Only the first attempt reached its own timeout; total cancellation must not
+    # penalize the second credential or start a third attempt.
+    rows = db.connect().execute("SELECT cooling_until FROM credentials").fetchall()
+    assert sum(row["cooling_until"] is not None for row in rows) == 1
+    db.close()
+
+
+async def test_total_budget_limits_internal_deadline_resets(memory_repo):
+    credentials, db = memory_repo
+    credentials.add(provider="trae", credential_data={"accessToken": "a"})
+    provider = _BudgetProvider(reset=True)
+    executor = _executor(credentials, provider, first_event_timeout_seconds=0.03,
+                         complete_timeout_seconds=0.08)
+    frames = await _drain(executor)
+    assert _error_of(frames)["code"] == "upstream_first_event_timeout"
+    assert provider.calls == provider.closed == 1
+    row = db.connect().execute("SELECT cooling_until FROM credentials").fetchone()
+    assert row["cooling_until"] is None
+    db.close()
+
+
+@pytest.mark.parametrize("budget", [0, 0.02])
+async def test_total_budget_does_not_limit_started_stream(memory_repo, budget):
+    credentials, db = memory_repo
+    credentials.add(provider="trae", credential_data={"accessToken": "a"})
+    provider = _BudgetProvider(long_stream=True)
+    frames = await _drain(_executor(credentials, provider, complete_timeout_seconds=budget))
+    assert _content_of(frames) == "firstlast"
+    assert _error_of(frames) is None
+    assert provider.calls == provider.closed == 1
+    db.close()
+
+
+async def test_total_budget_preserves_client_cancellation_cleanup(memory_repo):
+    credentials, db = memory_repo
+    credentials.add(provider="trae", credential_data={"accessToken": "a"})
+    provider = _BudgetProvider()
+    executor = _executor(credentials, provider, complete_timeout_seconds=1)
+    task = asyncio.create_task(_drain(executor))
+    await provider.started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert provider.closed == 1
+    row = db.connect().execute("SELECT cooling_until FROM credentials").fetchone()
+    assert row["cooling_until"] is None
+    db.close()
+
+
+async def test_total_budget_already_expired_before_read(memory_repo):
+    credentials, _db = memory_repo
+    credentials.add(provider="trae", credential_data={"accessToken": "a"})
+    provider = _BudgetProvider()
+    executor = _executor(credentials, provider, complete_timeout_seconds=1)
+    ticks = iter((0.0, 2.0))
+    executor._clock = lambda: next(ticks, 2.0)
+    frames = await _drain(executor)
+    assert _error_of(frames)["code"] == "upstream_first_event_timeout"
+    assert provider.calls == provider.closed == 0

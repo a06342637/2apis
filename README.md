@@ -74,7 +74,7 @@
 
 ### 方式一：Docker Compose（推荐）
 
-支持 Linux AMD64 / ARM64。对应版本发布后可从 GHCR 拉取（`docker pull ghcr.io/a06342637/2apis:v0.1.65`）。以下命令适用于已发布版本：
+支持 Linux AMD64 / ARM64。对应版本发布后可从 GHCR 拉取（`docker pull ghcr.io/a06342637/2apis:v0.1.66`）。以下命令适用于已发布版本：
 
 ```bash
 cat > .env <<'EOF'
@@ -168,3 +168,7 @@ codex -c "model_providers.neon2api={ name='neon2api', base_url='http://127.0.0.1
 
 
 Miora 沙箱准备阶段若明确返回 `FailedOperation.RequestInProgress` 且说明 sandbox lifecycle/instance update 正在进行，网关仅对运行时/会话 REST 准备操作最多退避重试两次（0.5 秒、1 秒）。仍冲突时按上游软错换号，保留已有 runtime 引用，不将暂时忙碌误作运行时失效；不重放 ACP 已提交的推理或已输出内容。该处理不消除上游拒答或沙箱故障本身。绑定账号目录错误日志使用统一脱敏摘要，疑似凭证内容仅保留异常类型。
+
+### 流式未出帧总预算（v0.1.66）
+
+流式执行器在首个实际响应帧之前，复用 `UPSTREAM_COMPLETE_TIMEOUT_SECONDS` 建立跨换号、渠道内部重试和模型回退的总等待截止时间（默认 600 秒，非正值关闭）。单轮首事件窗口仍独立生效；首帧之后解除该总预算，长流继续使用空闲超时。该预算从执行器开始，不包含 API 入口资源准入及前置目录阶段；非流式聚合仍保持原有单轮超时语义。默认 600 秒不会自动缩短此前 246–471 秒的请求，但可防止换号链无限延长。失败统计保留已经记录的首字指标，没有首字时仍为未知，不据此推断可安全重放。

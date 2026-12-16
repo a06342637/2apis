@@ -8,15 +8,10 @@ import pytest
 from starlette.requests import ClientDisconnect
 
 from src.compat.openai.request import parse_chat_request
-from src.db.conn import Database
-from src.db.crypto import CredentialCipher
-from src.db.migrate import apply_schema
-from src.db.repo import CredentialRepository
 from src.engine.executor import Executor, ExecutorDeps
 from src.engine.scheduler import Scheduler
 from src.provider.base import Event, EventKind, Usage
 from src.stats.collector import StatsCollector
-from tests.helpers.constants import SECRET
 
 
 class _Scripted:
@@ -52,14 +47,6 @@ class _Blocking:
         return []
 
 
-def _open(tmp_path):
-    db = Database(tmp_path / "d.sqlite3")
-    apply_schema(db.connect())
-    credentials = CredentialRepository(db, CredentialCipher(SECRET))
-    credentials.add(provider="trae", credential_data={"accessToken": "a"})
-    return db, credentials
-
-
 def _executor(credentials, provider, db):
     return Executor(ExecutorDeps(providers={"trae": provider},
                                  credentials=credentials,
@@ -76,9 +63,10 @@ async def _true():
     return True
 
 
-async def test_nonstream_disconnect_records_partial_usage(tmp_path):
+async def test_nonstream_disconnect_records_partial_usage(memory_repo):
     """断开前拿到的 usage 照记，ok=False + client_disconnect，不冷却凭证。"""
-    db, credentials = _open(tmp_path)
+    credentials, db = memory_repo
+    credentials.add(provider="trae", credential_data={"accessToken": "a"})
     provider = _Scripted([Event(kind=EventKind.USAGE, usage=Usage(5, 7, 2)),
                           Event(kind=EventKind.CONTENT, content="ignored")])
     executor = _executor(credentials, provider, db)
@@ -103,9 +91,10 @@ async def test_nonstream_disconnect_records_partial_usage(tmp_path):
     db.close()
 
 
-async def test_nonstream_disconnect_before_first_event_still_records_request(tmp_path):
+async def test_nonstream_disconnect_before_first_event_still_records_request(memory_repo):
     """一个 token 都没拿到也记一行（口径：拿不到就记请求）。"""
-    db, credentials = _open(tmp_path)
+    credentials, db = memory_repo
+    credentials.add(provider="trae", credential_data={"accessToken": "a"})
     provider = _Scripted([Event(kind=EventKind.CONTENT, content="never")])
     executor = _executor(credentials, provider, db)
 
@@ -120,9 +109,10 @@ async def test_nonstream_disconnect_before_first_event_still_records_request(tmp
     db.close()
 
 
-async def test_nonstream_cancellation_records_disconnect(tmp_path):
+async def test_nonstream_cancellation_records_disconnect(memory_repo):
     """非流式保活/连接超时取消工作协程：同样记 client_disconnect。"""
-    db, credentials = _open(tmp_path)
+    credentials, db = memory_repo
+    credentials.add(provider="trae", credential_data={"accessToken": "a"})
     provider = _Blocking()
     executor = _executor(credentials, provider, db)
 
