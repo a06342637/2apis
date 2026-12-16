@@ -1373,6 +1373,10 @@ class Executor:
                                      model_policy=credential_model_policy)
         state = _StreamState(translator=translator or StreamTranslator(target.model),
                              started=time.monotonic(), username=username)
+        # 整请求未出帧预算：与单轮首事件窗口独立，换号、排队、渠道内部
+        # reset 和模型回退均不续期。首个实际响应帧后解除，不限制长流输出。
+        budget = self._deps.complete_timeout_seconds
+        first_frame_deadline = self._clock() + budget if budget > 0 else None
         exhausted: _ModelExhausted | None = None
         for index, attempt in enumerate(chain):
             if index:
@@ -1393,8 +1397,31 @@ class Executor:
                 loop_source = self._stream_loop(
                     self._with_model(request, attempt.model), attempt, state)
                 try:
-                    async for frame in loop_source:
+                    while True:
+                        remaining = (first_frame_deadline - self._clock()
+                                     if first_frame_deadline is not None else None)
+                        # 只包住 anext，不能跨 yield 持有 timeout：客户端慢读不应
+                        # 被计作上游等待。取消会进入内层 finally 归还 reader/租约。
+                        if remaining is not None and remaining <= 0:
+                            raise TimeoutError
+                        async with asyncio.timeout(remaining):
+                            try:
+                                frame = await anext(loop_source)
+                            except StopAsyncIteration:
+                                break
+                        first_frame_deadline = None
                         yield frame
+                except TimeoutError:
+                    error = _StreamTimeout(budget, "first_event")
+                    self._deps.record(
+                        username=state.username, provider=state.provider,
+                        credential_id=state.credential_id, model=attempt.model, ok=False,
+                        error_type=error.error_code, ttfb_ms=state.ttfb_ms(),
+                        latency_ms=_elapsed_ms(state.started))
+                    if on_terminal is not None:
+                        on_terminal(error.error_code, error.summary)
+                    yield state.translator.error_frame(error.summary, error.error_code)
+                    return
                 except _ModelExhausted as error:
                     exhausted = error
                     continue
@@ -1515,7 +1542,7 @@ class Executor:
                             credential_id=state.credential_id, model=target.model, ok=False,
                             error_type=self._exhaust_error_type(
                                 target, last_kind, last_error),
-                            latency_ms=_elapsed_ms(state.started))
+                            ttfb_ms=state.ttfb_ms(), latency_ms=_elapsed_ms(state.started))
                     hint = self._pool_hint(target, tried)
                     if hint:
                         with log_provider_scope(attr_provider if attr_provider != "-" else None):
@@ -1654,7 +1681,8 @@ class Executor:
                             event.error_code, event.error_message)
                         attributed = self._note_upstream_error(
                             credential_id, kind, provider_id, target.model, event,
-                            username=state.username, started=state.started) or attributed
+                            username=state.username, started=state.started,
+                            ttfb_ms=state.ttfb_ms()) or attributed
                         last_error, last_kind = UpstreamStreamError(event), kind
                         broken = True
                         break
@@ -1708,7 +1736,7 @@ class Executor:
                 attributed = self._note_upstream_error(
                     credential_id, turn_kind, provider_id, target.model,
                     turn_error, username=state.username,
-                    started=state.started) or attributed
+                    started=state.started, ttfb_ms=state.ttfb_ms()) or attributed
                 last_error, last_kind = turn_error, turn_kind
             except Exception as error:  # noqa: BLE001 - 统一转为冷却或上抛
                 reason = _content_rejection_reason(error)
@@ -1796,7 +1824,7 @@ class Executor:
                         attributed = self._note_upstream_error(
                             credential_id, kind, provider_id, target.model,
                             error, username=state.username,
-                            started=state.started) or attributed
+                            started=state.started, ttfb_ms=state.ttfb_ms()) or attributed
                         last_error, last_kind = error, kind
             finally:
                 # break / 异常 / 客户端断开都走到这里：先清掉在途的取帧任务
@@ -1852,7 +1880,7 @@ class Executor:
                         cached_tokens=_usage_field(usage, "cached_tokens"),
                         credit=_usage_field(usage, "credit"),
                         credit_estimated=bool(_usage_field(usage, "credit_estimated")),
-                        latency_ms=_elapsed_ms(state.started))
+                        ttfb_ms=state.ttfb_ms(), latency_ms=_elapsed_ms(state.started))
                 if isinstance(last_error, _StreamTimeout):
                     # 空闲超时（已出帧）：半截输出不可回滚，不换号，直接以错误帧
                     # 收尾；对外文案带上受控标识（A1 验收口径）
@@ -3285,7 +3313,8 @@ class Executor:
     def _note_upstream_error(self, credential_id: str, kind: ErrKind,
                              provider_id: str, model: str,
                              error: Exception | None = None, *,
-                             username: str, started: float) -> bool:
+                             username: str, started: float,
+                             ttfb_ms: int | None = None) -> bool:
         """对一次上游错误作出反应：记账 + 落库（DEAD/RESTRICTED 另落一条统计）。
         REQUEST / CONTEXT / NETWORK 类零动作。
 
@@ -3350,7 +3379,7 @@ class Executor:
         self._deps.record(
             username=username, provider=provider_id, credential_id=credential_id,
             model=model, ok=False, error_type=_error_type_for(kind),
-            latency_ms=_elapsed_ms(started))
+            ttfb_ms=ttfb_ms, latency_ms=_elapsed_ms(started))
         return True
 
     def _record_unclassified_failure(self, *, username: str, provider_id: str,
