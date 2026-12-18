@@ -69,13 +69,18 @@ MODEL_SYNONYMS: dict[str, tuple[str, str]] = {
     # 右侧取其余渠道已在用的写法（CodeArts 的 `glm-5.3` 等）。
     "glm-5-3": ("glm-5.3", "GLM 5.3"),
     "glm-5-3-flash": ("glm-5.3-flash", "GLM 5.3 Flash"),
-    # 小浣熊目录的无后缀写法与 `1017` 快照归为同一模型身份；只有实际出现在
-    # 目录里的原始 ID 才能用于转发，这里不补目录条目。
+    "glm-5-4": ("glm-5.4", "GLM 5.4"),
+    "kimi-k3-1-pro": ("kimi-k3.1-pro", "Kimi K3.1 Pro"),
+    # 小浣熊目录的无后缀写法与 `1017` 快照归为同一模型身份；`1214` 是不同快照与
+    # 倍率，保持独立规范 ID。只有实际出现在目录里的原始 ID 才能用于转发，这里不补目录条目。
     "deepseek-v4-1-flash": ("deepseek-v4.1-flash", "DeepSeek V4.1 Flash"),
     "deepseek-v4-1-flash-1017": ("deepseek-v4.1-flash", "DeepSeek V4.1 Flash"),
+    "deepseek-v4-1-flash-1214": ("deepseek-v4.1-flash-1214",
+                                 "DeepSeek V4.1 Flash 1214"),
     "sensenova-6-8-flash": ("sensenova-6.8-flash", "Sensenova 6.8 Flash"),
     "sensenova-6-8-flash-lite": ("sensenova-6.8-flash-lite",
                                  "Sensenova 6.8 Flash Lite"),
+    "sensenova-6-9-flash": ("sensenova-6.9-flash", "Sensenova 6.9 Flash"),
 }
 _SYNONYM_DISPLAY: dict[str, str] = {
     key: display for key, (_, display) in MODEL_SYNONYMS.items()}

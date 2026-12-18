@@ -274,14 +274,29 @@ class TestCrossChannelAlignment:
         assert normalize_model_key("sn-glm-5-3") == "glm-5.3"
         assert normalize_model_key("sn-glm-5-3") == normalize_model_key("glm-5.3")
         assert display_model_name("sn-glm-5-3") == "GLM 5.3"
+        assert normalize_model_key("sn-glm-5-4") == "glm-5.4"
+        assert display_model_name("sn-glm-5-4") == "GLM 5.4"
+        assert normalize_model_key("sn-kimi-k3-1-pro") == "kimi-k3.1-pro"
+        assert normalize_model_key("sn-kimi-k3-1-pro") == \
+            normalize_model_key("Kimi-K3.1-Pro")
+        assert display_model_name("sn-kimi-k3-1-pro") == "Kimi K3.1 Pro"
         assert normalize_model_key("sn-sensenova-6-8-flash") == "sensenova-6.8-flash"
+        assert normalize_model_key("sn-sensenova-6-9-flash") == "sensenova-6.9-flash"
+        assert display_model_name("sn-sensenova-6-9-flash") == "Sensenova 6.9 Flash"
+        assert normalize_model_key("sn-deepseek-v4-1-flash-1214") == \
+            "deepseek-v4.1-flash-1214"
+        assert display_model_name("sn-deepseek-v4-1-flash-1214") == \
+            "DeepSeek V4.1 Flash 1214"
 
     @pytest.mark.parametrize("raw_id", ["sn-deepseek-v4-1-flash-1017", "sn-deepseek-v4-1-flash"])
     def test_raccoon_deepseek_v41_flash_synonyms(self, raw_id):
         assert normalize_model_key(raw_id) == "deepseek-v4.1-flash"
         assert display_model_name(raw_id) == "DeepSeek V4.1 Flash"
 
-    @pytest.mark.parametrize("raw_id", ["sn-deepseek-v4-flash", "sn-deepseek-v4-1-flash-9999"])
+    @pytest.mark.parametrize(
+        "raw_id",
+        ["sn-deepseek-v4-flash", "sn-deepseek-v4-1-flash-1214", "sn-deepseek-v4-1-flash-9999"],
+    )
     def test_raccoon_does_not_merge_other_deepseek_variants(self, raw_id):
         assert normalize_model_key(raw_id) != "deepseek-v4.1-flash"
 

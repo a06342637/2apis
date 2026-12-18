@@ -495,12 +495,18 @@ class RaccoonClient(LazyClients):
         return data if isinstance(data, dict) else {}
 
 
+def _positive_int(value: Any) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return None
+
+
 def _model_from_item(item: Any) -> Model | None:
     """目录条目 → 中立 Model；缺 id 的条目跳过。
 
     倍率取 `billing_effective_multiplier`（含限时优惠后的**实际**倍率）：
-    0 就是免费（调度器会优先选），非 0 透传。上下文/输出上限上游不提供，
-    留 None——**不猜**（本仓压缩只在有上限时才裁剪）。
+    0 就是免费（调度器会优先选），非 0 透传。上下文/输出上限从上游
+    `params.context_window` / `params.max_tokens` 读取，缺失或无效留 None（不猜）。
     """
     if not isinstance(item, dict):
         return None
@@ -510,12 +516,19 @@ def _model_from_item(item: Any) -> Model | None:
     tags = item.get("tags")
     tag_set = {str(tag).lower() for tag in tags} if isinstance(tags, list) else set()
     rate = item.get("billing_effective_multiplier")
+    params = item.get("params")
+    max_input = (_positive_int(params.get("context_window"))
+                 if isinstance(params, dict) else None)
+    max_output = (_positive_int(params.get("max_tokens"))
+                  if isinstance(params, dict) else None)
     return Model(
         id=model_id.strip(),
         name=model_id.strip(),
         credit_rate=(float(rate)
                      if isinstance(rate, (int, float)) and not isinstance(rate, bool)
                      else None),
+        max_input_tokens=max_input,
+        max_output_tokens=max_output,
         supports_images=("vision" in tag_set) if tag_set else None,
         supports_tool_call=True,
         supports_reasoning=("reasoning" in tag_set) if tag_set else None,

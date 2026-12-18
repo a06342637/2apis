@@ -657,3 +657,62 @@ def test_entry_response_omits_token_aliases_when_absent():
     result = _entry_response(entry)
     assert "context_length" not in result
     assert "max_completion_tokens" not in result
+
+
+def test_models_merges_raccoon_kimi_and_normalizes_new_models(tmp_path):
+    """小浣熊的连字符版本号模型在合并层归一到小数点写法并保留真实转发 ID。"""
+    settings = Settings(_env_file=None, APP_SECRET=SECRET, DATA_DIR=str(tmp_path))
+
+    class Stub:
+        def __init__(self, pid: str, models):
+            self.id = pid
+            self._models = models
+
+        async def list_models(self, _data):
+            return list(self._models)
+
+        def import_credential(self, raw):  # pragma: no cover - 未使用
+            return raw
+
+    from src.provider.base import Model
+
+    app = build_app(settings, providers={
+        "codearts": Stub("codearts", [
+            Model(id="kimi-k3.1-pro", name="Kimi-K3.1-Pro", credit_rate=1.63),
+        ]),
+        "raccoon": Stub("raccoon", [
+            Model(id="sn-kimi-k3-1-pro", name="sn-kimi-k3-1-pro", credit_rate=1.0),
+            Model(id="sn-glm-5-4", name="sn-glm-5-4", credit_rate=1.0,
+                  max_input_tokens=1000000, max_output_tokens=100000),
+            Model(id="sn-deepseek-v4-1-flash-1017", name="sn-deepseek-v4-1-flash-1017",
+                  credit_rate=0.25),
+            Model(id="sn-deepseek-v4-1-flash-1214", name="sn-deepseek-v4-1-flash-1214",
+                  credit_rate=0.45),
+            Model(id="sn-sensenova-6-9-flash", name="sn-sensenova-6-9-flash",
+                  credit_rate=0.0),
+        ]),
+    })
+    for provider_id in ("codearts", "raccoon"):
+        app.state.credentials.add(provider=provider_id, credential_data={"t": "x"})
+    key = app.state.api_keys.create("root")["api_key"]
+    with TestClient(app) as client:
+        entries = {m["id"]: m for m in client.get(
+            "/v1/models", headers={"Authorization": f"Bearer {key}"}).json()["data"]}
+
+    assert set(entries) == {
+        "kimi-k3.1-pro",
+        "glm-5.4",
+        "deepseek-v4.1-flash",
+        "deepseek-v4.1-flash-1214",
+        "sensenova-6.9-flash",
+    }
+    assert entries["kimi-k3.1-pro"]["providers"] == ["codearts", "raccoon"]
+    assert entries["kimi-k3.1-pro"]["by_provider"]["raccoon"]["raw_id"] == "sn-kimi-k3-1-pro"
+    assert entries["glm-5.4"]["context_length"] == 1000000
+    assert entries["glm-5.4"]["max_completion_tokens"] == 100000
+    aliases = app.state.services.model_aliases["raccoon"]
+    assert aliases["kimi-k3.1-pro"] == "sn-kimi-k3-1-pro"
+    assert aliases["glm-5.4"] == "sn-glm-5-4"
+    assert aliases["deepseek-v4.1-flash"] == "sn-deepseek-v4-1-flash-1017"
+    assert aliases["deepseek-v4.1-flash-1214"] == "sn-deepseek-v4-1-flash-1214"
+    assert aliases["sensenova-6.9-flash"] == "sn-sensenova-6-9-flash"
