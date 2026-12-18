@@ -74,7 +74,7 @@
 
 ### 方式一：Docker Compose（推荐）
 
-支持 Linux AMD64 / ARM64。对应版本发布后可从 GHCR 拉取（`docker pull ghcr.io/a06342637/2apis:v0.1.66`）。以下命令适用于已发布版本：
+支持 Linux AMD64 / ARM64。对应版本发布后可从 GHCR 拉取（`docker pull ghcr.io/a06342637/2apis:v0.1.67`）。以下命令适用于已发布版本：
 
 ```bash
 cat > .env <<'EOF'
@@ -172,3 +172,7 @@ Miora 沙箱准备阶段若明确返回 `FailedOperation.RequestInProgress` 且�
 ### 流式未出帧总预算（v0.1.66）
 
 流式执行器在首个实际响应帧之前，复用 `UPSTREAM_COMPLETE_TIMEOUT_SECONDS` 建立跨换号、渠道内部重试和模型回退的总等待截止时间（默认 600 秒，非正值关闭）。单轮首事件窗口仍独立生效；首帧之后解除该总预算，长流继续使用空闲超时。该预算从执行器开始，不包含 API 入口资源准入及前置目录阶段；非流式聚合仍保持原有单轮超时语义。默认 600 秒不会自动缩短此前 246–471 秒的请求，但可防止换号链无限延长。失败统计保留已经记录的首字指标，没有首字时仍为未知，不据此推断可安全重放。
+
+### 小浣熊新模型命名归一与窗口解析（v0.1.67）
+
+补齐小浣熊近期新增与已有连字符版本号模型的规范命名映射（`sn-glm-5-4` → `glm-5.4`、`sn-kimi-k3-1-pro` → `kimi-k3.1-pro`、`sn-deepseek-v4-1-flash-1214` → `deepseek-v4.1-flash-1214`、`sn-sensenova-6-9-flash` → `sensenova-6.9-flash`），使 `kimi-k3.1-pro` 可与 CodeArts / Miora 同名合并、其余新品展示与对外 ID 统一使用小数点版本号；转发仍按真实目录原 ID 下发。同时解析上游目录 `params.context_window` 与 `params.max_tokens`，补齐小浣熊模型的上下文长度与最大输出元数据。

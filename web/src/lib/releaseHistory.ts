@@ -9,6 +9,14 @@ export type ReleaseNote = {
 // Add one entry for every Neon2API release. Grouping and ordering are derived from the version.
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: "0.1.67", title: "小浣熊新模型命名归一与上下文窗口解析",
+    categories: ["小浣熊", "模型目录"],
+    changes: [
+      "补齐小浣熊连字符版本号模型的规范命名映射（glm-5.4、kimi-k3.1-pro、deepseek-v4.1-flash-1214、sensenova-6.9-flash），使 kimi-k3.1-pro 与其他渠道自动合并并保持新品独立转发。",
+      "解析小浣熊上游目录 params.context_window 与 params.max_tokens，补齐模型上下文与最大输出上限元数据。",
+    ],
+  },
+  {
     version: "0.1.66", title: "跨重试未出帧预算与失败首字记录修复",
     categories: ["稳定性", "可观测性"],
     changes: ["增加跨换号和内部重试的未出帧时间上限，复用聚合超时配置，首帧后保持长流语义；补齐已有首字指标在失败落账中的传递，不伪造指标。"],

@@ -449,7 +449,7 @@
 | `zen` / `kilo` | 标准 OpenAI，虚拟凭证 | zen 需门禁伪装（UA / session / tools），充值后可落 Console API Key 切付费档（单槽覆盖）；kilo 有 `isFree` 无需探活 |
 | `generic` | 标准 OpenAI，部署者自己的 key | 401/403 → `DEAD`（与 zen / kilo 相反） |
 
-小浣熊兼容 xiaohuanxiong2api 单账号 JSON 与账号文件批量导入；保留刷新票据，过期时间归一为秒，由标准刷新任务在凭证编辑锁内轮换。只对 `session_without_bound_device` 且上游明确允许首次绑定的会话补绑定；不重绑会话不匹配的设备，签到以当天发放流水确认为准。DeepSeek V4.1 Flash 的小浣熊目录异名合并到规范 ID，在 Playground 按渠道筛选选中后可锁定路由，转发仍使用真实目录的原始 ID。
+小浣熊兼容 xiaohuanxiong2api 单账号 JSON 与账号文件批量导入；保留刷新票据，过期时间归一为秒，由标准刷新任务在凭证编辑锁内轮换。只对 `session_without_bound_device` 且上游明确允许首次绑定的会话补绑定；不重绑会话不匹配的设备，签到以当天发放流水确认为准。小浣熊目录的连字符版本号异名（含 `glm-5-4`、`kimi-k3-1-pro`、`deepseek-v4-1-flash-1017/1214`、`sensenova-6-8/6-9-flash`）合并到规范 ID，目录同步解析 `params.context_window` / `params.max_tokens`，在 Playground 按渠道筛选选中后可锁定路由，转发仍使用真实目录的原始 ID。
 
 **跨渠道事实**：
 

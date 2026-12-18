@@ -152,6 +152,28 @@ def test_model_from_item_ignores_non_numeric_multiplier():
     assert numeric is not None and numeric.credit_rate == 0.75
 
 
+def test_model_from_item_parses_context_and_output_limits():
+    model = _model_from_item({
+        "name": "sn-glm-5-4",
+        "params": {"context_window": 1000000, "max_tokens": 100000},
+    })
+    assert model is not None
+    assert model.max_input_tokens == 1000000
+    assert model.max_output_tokens == 100000
+
+    for bad_params in (
+        None,
+        "invalid",
+        {"context_window": True, "max_tokens": False},
+        {"context_window": 0, "max_tokens": -1},
+        {"context_window": "1000000", "max_tokens": 12.5},
+    ):
+        parsed = _model_from_item({"name": "sn-glm-5-4", "params": bad_params})
+        assert parsed is not None
+        assert parsed.max_input_tokens is None
+        assert parsed.max_output_tokens is None
+
+
 async def test_fetch_models_flattens_categories_and_dedupes():
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.path == EP_MODELS

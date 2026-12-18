@@ -66,7 +66,13 @@ def test_model_mismatch_tolerates_channel_naming():
     """
     assert _model_mismatch(
         "deepseek-v4.1-flash", "sn-deepseek-v4-1-flash-1017") is False
+    assert _model_mismatch(
+        "deepseek-v4.1-flash-1214", "sn-deepseek-v4-1-flash-1214") is False
     assert _model_mismatch("glm-5.3-flash", "sn-glm-5-3-flash") is False
+    assert _model_mismatch("glm-5.4", "sn-glm-5-4") is False
+    assert _model_mismatch("kimi-k3.1-pro", "sn-kimi-k3-1-pro") is False
+    assert _model_mismatch(
+        "sensenova-6.9-flash", "sn-sensenova-6-9-flash") is False
     # trae 回的是部署端点 ID，不含模型信息，不构成证据
     assert _model_mismatch(
         "deepseek-v4.1-flash", "ep-20261020194436-p4fjc") is False
