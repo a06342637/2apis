@@ -417,6 +417,40 @@ async def _warm_upstream_status(task: UpstreamStatusTask) -> None:
         logger.warning("启动预热上游状态页失败: %s", error)
 
 
+async def _onboard_raccoon_credential(
+    credentials: CredentialRepository,
+    provider: Any,
+    credential_id: str,
+    probe_data: dict,
+    *,
+    claim_points: bool,
+) -> None:
+    """小浣熊导入收尾（在即时额度探测前运行，失败不阻断探测）：
+
+    1. 昵称缺失（或默认占位「小浣熊」）时自动按手机号优先、兜底 uid 回填；
+    2. 首次导入且开启开关时自动幂等领取桌面端 + 移动端新人积分，使紧随其后的
+       额度探测直接反映领完后的真实余额。
+    """
+    current_name = (credentials.nickname_of(credential_id) or "").strip()
+    resolve_name = getattr(provider, "resolve_default_nickname", None)
+    if (not current_name or current_name == "小浣熊") and callable(resolve_name):
+        try:
+            resolved = str(await resolve_name(probe_data) or "").strip()
+            if resolved:
+                credentials.set_nickname(credential_id, resolved)
+        except Exception as error:  # noqa: BLE001 - 命名回填失败不阻断探测
+            logger.warning("小浣熊自动命名失败 %s: %s", credential_id, error)
+    claim_fn = getattr(provider, "claim_new_user_points", None)
+    if claim_points and callable(claim_fn):
+        try:
+            outcome = await claim_fn(probe_data)
+            granted = int(outcome.get("granted_points") or 0)
+            if granted > 0:
+                logger.info("小浣熊首次导入自动领取新人积分 %s: +%d", credential_id, granted)
+        except Exception as error:  # noqa: BLE001 - 自动领分失败不阻断探测
+            logger.warning("小浣熊自动领取新人积分失败 %s: %s", credential_id, error)
+
+
 def _restore_model_list(services) -> None:
     """启动时同步回灌落盘模型目录：失败仅记日志（缓存是加速手段，不是必需项）。"""
     try:
@@ -454,7 +488,10 @@ def build_app(settings: Settings | None = None, *, providers: dict | None = None
     cipher = CredentialCipher(config.app_secret)
     remote_backups = RemoteBackups(config.db_path, RemoteBackupStore(
         Path(config.data_dir) / "remote-backup", cipher), admin_backups.verify_and_stage)
-    credentials = CredentialRepository(db, cipher)
+    credentials = CredentialRepository(
+        db, cipher,
+        raccoon_external_renew=lambda: bool(runtime.raccoon_renew_endpoint),
+    )
     growth_events = GrowthRepository(db)
     credit_events = CreditEventRepository(db)
     checkin_events = CheckinEventRepository(db)
@@ -590,7 +627,10 @@ def build_app(settings: Settings | None = None, *, providers: dict | None = None
         "raccoon": RaccoonProvider(
             client=RaccoonClient(host=_raccoon_endpoint(config),
                                  proxy=proxies.get("raccoon")),
-            pacer=raccoon_pacer),
+            pacer=raccoon_pacer,
+            renew_endpoint=lambda: runtime.raccoon_renew_endpoint,
+            renew_token=lambda: runtime.raccoon_renew_token,
+            renew_timeout=lambda: config.raccoon_renew_timeout_seconds),
         "lingxi": LingxiProvider(
             client=LingxiClient(host=_lingxi_endpoint(config),
                                 proxy=proxies.get("lingxi")),
@@ -792,6 +832,14 @@ def build_app(settings: Settings | None = None, *, providers: dict | None = None
                 probe_data = credentials.credential_data(credential_id)
                 if probe_data is None or not credentials.maintenance_allowed(credential_id):
                     return
+                if provider_id == "raccoon":
+                    onboard_new = credential_id in services.pending_raccoon_onboard
+                    services.pending_raccoon_onboard.discard(credential_id)
+                    await _onboard_raccoon_credential(
+                        credentials, provider, credential_id, probe_data,
+                        claim_points=(onboard_new
+                                      and runtime.raccoon_auto_claim_points_on_import),
+                    )
                 quota = await provider.probe_quota(probe_data)
                 credentials.save_quota(credential_id, quota)
         except MaintenanceBusy:
@@ -1003,6 +1051,7 @@ def build_app(settings: Settings | None = None, *, providers: dict | None = None
             waiting_probes.clear()
             maintenance.pending_probes = 0
             services_.pending_quota_probes.clear()
+            services_.pending_raccoon_onboard.clear()
             for provider in registry.values():
                 closer = getattr(provider, "aclose", None)
                 if callable(closer):

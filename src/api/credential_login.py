@@ -145,10 +145,14 @@ async def save_login_credential(
                 raise DuplicateCredential("duplicate")
             async with services.credentials.edit_lock(existing_id):
                 updated = credential_data
-                if provider_id == "miora" and not credential_data.get("project_id"):
+                if provider_id in ("miora", "raccoon"):
                     old = services.credentials.credential_data(existing_id)
-                    if isinstance(old, dict) and old.get("project_id"):
-                        updated = {**credential_data, "project_id": old["project_id"]}
+                    if isinstance(old, dict):
+                        keep = ("project_id",) if provider_id == "miora" else ("phone", "password")
+                        preserved = {key: old[key] for key in keep
+                                     if old.get(key) and not credential_data.get(key)}
+                        if preserved:
+                            updated = {**credential_data, **preserved}
                 if services.credentials.merge_login_credential(
                         existing_id, updated, nickname):
                     return existing_id, True

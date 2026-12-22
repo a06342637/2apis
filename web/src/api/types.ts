@@ -151,6 +151,39 @@ export interface CredentialLimits {
 /** 写入用的限额形态（updated_at / updated_by 由后端填）。 */
 export type CredentialLimitsInput = Omit<CredentialLimits, "updated_at" | "updated_by">;
 
+/** 小浣熊新人三端积分任务项（register_pack / desktop_login / mobile_login）。 */
+export type RaccoonNewUserTaskKey = "register_pack" | "desktop_login" | "mobile_login";
+export type RaccoonClaimTarget = "desktop_login" | "mobile_login";
+
+export interface RaccoonNewUserTask {
+  key: RaccoonNewUserTaskKey;
+  label: string;
+  points: number;
+  claimable: boolean;
+  description: string;
+  status: string;
+  completed: boolean;
+}
+
+export interface RaccoonTasksResponse {
+  tasks: RaccoonNewUserTask[];
+}
+
+export interface RaccoonClaimItem {
+  key: RaccoonClaimTarget;
+  label: string;
+  display_name: string;
+  granted: boolean;
+  already_claimed: boolean;
+  points: number;
+}
+
+export interface RaccoonClaimResponse {
+  results: RaccoonClaimItem[];
+  granted_points: number;
+  tasks: RaccoonNewUserTask[];
+}
+
 export interface ApiKey {
   id: string;
   username: string;

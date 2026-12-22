@@ -134,6 +134,8 @@ export function CredentialsPage() {
   const [webCookieFor, setWebCookieFor] = useState<string | null>(null);
   // 小浣熊账号密码对话框（按需登录用）：同样存 id，取最新快照
   const [loginSecretFor, setLoginSecretFor] = useState<string | null>(null);
+  // 小浣熊新人三端积分弹窗：同样存 id，取最新快照
+  const [raccoonTasksFor, setRaccoonTasksFor] = useState<string | null>(null);
   // 列表筛选：池子一大就没有「找到某个号」的路径，这里收搜索 + 渠道 + 状态 + 标签四件套。
   // 筛选是纯展示层收敛，不改后端排序（后端仍按 sort/order 给全量）。
   const [filters, setFilters] = useState(DEFAULT_FILTERS);
@@ -258,6 +260,10 @@ export function CredentialsPage() {
   const loginSecretCredential = useMemo(
     () => credentials.find((item) => item.id === loginSecretFor) ?? null,
     [credentials, loginSecretFor],
+  );
+  const raccoonTasksCredential = useMemo(
+    () => credentials.find((item) => item.id === raccoonTasksFor) ?? null,
+    [credentials, raccoonTasksFor],
   );
   // 是否有任何筛选生效：决定「N / 总数」计数与「清空」入口是否出现
   const filtering =
@@ -524,6 +530,7 @@ export function CredentialsPage() {
     setWeightFor,
     setWebCookieFor,
     setLoginSecretFor,
+    setRaccoonTasksFor,
     exportCredential: (credential, mode) => void exportOne(credential, mode),
   });
 
@@ -734,6 +741,8 @@ export function CredentialsPage() {
         setLoginSecretFor={setLoginSecretFor}
         webCookieCredential={webCookieCredential}
         setWebCookieFor={setWebCookieFor}
+        raccoonTasksCredential={raccoonTasksCredential}
+        setRaccoonTasksFor={setRaccoonTasksFor}
         batchOpen={batchOpen}
         setBatchOpen={setBatchOpen}
         addOpen={addOpen}

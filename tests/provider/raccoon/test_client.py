@@ -697,3 +697,147 @@ async def test_page_boot_with_existing_binding_never_rebinds():
         return httpx.Response(200, json={"data": {}})
 
     assert await _client(handler).page_boot("tok", "known-device", bind=False) is None
+
+
+async def test_fetch_new_user_tasks_normalizes_three_platforms():
+    from src.provider.raccoon.client import EP_POINTS_TASKS
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == EP_POINTS_TASKS
+        assert request.headers["authorization"] == "Bearer tok"
+        return httpx.Response(200, json={
+            "code": 0,
+            "data": {
+                "new_user_task_states": [
+                    "ignored",
+                    {"key": "register_pack", "status": "completed"},
+                    {"key": "desktop_login", "status": "unfinished"},
+                    {"key": 123, "status": "bad"},
+                ],
+            },
+        })
+
+    tasks = await _client(handler).fetch_new_user_tasks("tok")
+    assert [t["key"] for t in tasks] == ["register_pack", "desktop_login", "mobile_login"]
+    assert tasks[0]["completed"] is True and tasks[0]["claimable"] is False
+    assert tasks[1]["status"] == "unfinished" and tasks[1]["completed"] is False
+    assert tasks[2]["status"] == "unknown" and tasks[2]["claimable"] is True
+
+    # data 缺失列表时使用安全默认值
+    empty_client = _client(lambda _: httpx.Response(200, json={"code": 0, "data": {}}))
+    empty = await empty_client.fetch_new_user_tasks("tok")
+    assert empty[0]["status"] == "completed"
+    assert empty[1]["status"] == "unknown"
+
+
+async def test_grant_client_points_desktop_and_mobile_and_errors():
+    from src.provider.raccoon.client import EP_GRANT_DESKTOP, EP_GRANT_MOBILE
+
+    seen: list[tuple[str, str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((
+            request.url.path,
+            request.headers.get("x-client-platform", ""),
+            request.headers.get("x-client-version", ""),
+        ))
+        if request.url.path == EP_GRANT_DESKTOP:
+            return httpx.Response(200, json={
+                "code": 0,
+                "data": {
+                    "granted": True,
+                    "popup": {"display_name": "桌面端登录奖励", "points": 3000},
+                },
+            })
+        return httpx.Response(200, json={"code": 0, "data": {"granted": False, "popup": None}})
+
+    client = _client(handler)
+    desktop = await client.grant_client_points("tok", "desktop_login")
+    mobile = await client.grant_client_points("tok", "mobile_login")
+    assert seen == [
+        (EP_GRANT_DESKTOP, "desktop-windows", "v1.1.3"),
+        (EP_GRANT_MOBILE, "mobile-android", "v1.1.3"),
+    ]
+    assert desktop["granted"] is True and desktop["points"] == 3000
+    assert mobile["granted"] is False
+    assert mobile["already_claimed"] is True and mobile["points"] == 0
+
+    with pytest.raises(ValueError, match="unsupported"):
+        await client.grant_client_points("tok", "register_pack")
+
+    for bad_body in ({"code": 500, "data": {}}, {"code": 0, "data": "bad"}):
+        with pytest.raises(UpstreamProtocolViolation):
+            await _client(lambda _, b=bad_body: httpx.Response(200, json=b)).grant_client_points(
+                "tok", "desktop_login")
+
+
+async def test_exchange_authorization_code_and_external_renew():
+    from src.provider.raccoon.client import EP_EXCHANGE_AUTH_CODE
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == EP_EXCHANGE_AUTH_CODE:
+            assert json.loads(request.content) == {"authorization_code": "code-123"}
+            return httpx.Response(200, json={"code": 0, "data": {"access_token": "new-tok"}})
+        if str(request.url) == "http://127.0.0.1:9999/renew":
+            assert request.headers.get("authorization") == "Bearer ext-secret"
+            return httpx.Response(200, json={"authorization_code": "code-123"})
+        if str(request.url) == "http://127.0.0.1:9999/direct":
+            assert "authorization" not in request.headers
+            return httpx.Response(200, json={"data": {"access_token": "direct-tok"}})
+        return httpx.Response(200, json={"data": {}})
+
+    client = _client(handler)
+    exchanged = await client.exchange_authorization_code("code-123")
+    assert exchanged == {"access_token": "new-tok"}
+
+    via_code = await client.request_external_renew(
+        "http://127.0.0.1:9999/renew",
+        payload={"uid": "u1"},
+        bearer_token="ext-secret",
+    )
+    assert via_code == {"access_token": "new-tok"}
+
+    via_direct = await client.request_external_renew(
+        "http://127.0.0.1:9999/direct",
+        payload={"uid": "u1"},
+    )
+    assert via_direct == {"access_token": "direct-tok"}
+
+    for bad in ([], {"code": 1}, {"code": 0, "data": {}}):
+        with pytest.raises(UpstreamProtocolViolation):
+            bad_client = _client(lambda _, b=bad: httpx.Response(200, json=b))
+            await bad_client.exchange_authorization_code("x")
+
+    for bad_ext in ([], {"data": {}}, {"authorization_code": "bad code with spaces"}):
+        with pytest.raises(UpstreamProtocolViolation):
+            await _client(lambda _, b=bad_ext: httpx.Response(200, json=b)).request_external_renew(
+                "http://127.0.0.1:9999/bad", payload={})
+
+
+def test_extract_authorization_code_and_account_identity():
+    from src.provider.raccoon.client import extract_account_identity, extract_authorization_code
+
+    assert extract_authorization_code("") == ""
+    assert extract_authorization_code("  plain_code_123  ") == "plain_code_123"
+    assert extract_authorization_code("bad code with space") == ""
+    assert extract_authorization_code("office-raccoon://callback?code=cb_1&state=s") == "cb_1"
+    frag_url = "https://xiaohuanxiong.com/cb#authorization_code=frag_2"
+    assert extract_authorization_code(frag_url) == "frag_2"
+    assert extract_authorization_code("https://xiaohuanxiong.com/cb?state=only") == ""
+    assert extract_authorization_code("code=qs_3&state=s") == "qs_3"
+    assert extract_authorization_code("state=only") == "state=only"
+    assert extract_authorization_code('{"authorization_code":"json_4"}') == "json_4"
+    assert extract_authorization_code('{"data":{"authorization_code":"nested_5"}}') == "nested_5"
+    assert extract_authorization_code("{bad json") == ""
+    assert extract_authorization_code('{"other": 1}') == ""
+    assert extract_authorization_code('["not-dict"]') == ""
+
+    assert extract_account_identity({"phone": "13900001111", "uid": 8792842}) == (
+        "13900001111", "8792842")
+    assert extract_account_identity({"user": {"mobile": "13800002222", "user_id": "u-9"}}) == (
+        "13800002222", "u-9")
+    nested_both = {"phone": "137", "uid": 99, "user": {"phone": "x", "uid": 1}}
+    assert extract_account_identity(nested_both) == ("137", "99")
+    assert extract_account_identity({"uid": 0, "user": {"id": "str-id"}}) == ("", "str-id")
+    assert extract_account_identity({}, fallback_uid="pu-fallback") == ("", "pu-fallback")
+    assert extract_account_identity(None, fallback_uid="pu-none") == ("", "pu-none")

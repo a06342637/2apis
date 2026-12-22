@@ -687,6 +687,21 @@ export function SettingsPage() {
                         </Button>
                       </div>
                     )}
+                    {activeGatewayGroup === groupTabValue("raccoon_account") && (
+                      <div className="mb-3 space-y-1.5 rounded-lg border border-border p-3 text-xs text-muted-foreground"
+                        data-testid="raccoon-account-settings-help">
+                        <p>
+                          小浣熊网页会话 <code>xhx_token</code> 有效期为 30 天，上游 <code>/refresh</code>{" "}
+                          不会延长到期时间。纯 Token 账号可在「凭证管理 → 更多操作 → 重新提取 Key」复制桌面授权链接并在无痕窗口完成换码续签。
+                        </p>
+                        <p>
+                          若已在宿主机或内网部署合规外部续签服务，填入「外部续签服务地址」（支持{" "}
+                          <code>http://127.0.0.1</code> / <code>http://host.docker.internal</code> 等内网地址）即可启用服务器到期自动续签；
+                          网关 POST <code>{"{provider, credential_id, uid, access_token, expires_at}"}</code>，接收{" "}
+                          <code>{"{authorization_code}"}</code>（由网关调官方换码）或新 <code>{"{access_token}"}</code>。
+                        </p>
+                      </div>
+                    )}
                     {activeRows.length > 0 ? (
                       renderSettings(activeRows)
                     ) : (

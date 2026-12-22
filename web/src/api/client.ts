@@ -28,6 +28,9 @@ import type {
   ProbeResult,
   Provider,
   ProviderStats,
+  RaccoonClaimResponse,
+  RaccoonClaimTarget,
+  RaccoonTasksResponse,
   Role,
   SessionInfo,
   StatsMetric,
@@ -381,6 +384,27 @@ export const api = {
     request<{ ok: boolean }>(`/api/credentials/${encodeURIComponent(id)}/credential`, {
       method: "PUT", ...json({ provider, credential }),
     }),
+  /** 查询小浣熊三端新人积分任务状态（注册礼包 / 桌面端 / 移动端）。 */
+  raccoonTasks: (id: string) =>
+    request<RaccoonTasksResponse>(`/api/credentials/${encodeURIComponent(id)}/raccoon/tasks`),
+  /** 领取小浣熊新人三端积分（不传 targets = 桌面+移动端全部领取）。 */
+  claimRaccoonPoints: (id: string, targets?: RaccoonClaimTarget[]) =>
+    request<RaccoonClaimResponse>(
+      `/api/credentials/${encodeURIComponent(id)}/raccoon/claim-points`,
+      {
+        method: "POST",
+        ...json(targets ? { targets } : {}),
+      },
+    ),
+  /** 小浣熊桌面授权换码续签：用浏览器拿到的 authorization_code（或回调地址）换全新 30 天票。 */
+  exchangeRaccoonCode: (id: string, code: string) =>
+    request<{ ok: boolean }>(
+      `/api/credentials/${encodeURIComponent(id)}/raccoon/exchange-code`,
+      {
+        method: "POST",
+        ...json({ code }),
+      },
+    ),
   /** 设置 / 清除凭证限额护栏（整体替换；全关时后端删行）。 */
   setCredentialLimits: (id: string, limits: CredentialLimitsInput) =>
     request<{ limits: CredentialLimits | null }>(`/api/credentials/${id}/limits`, {

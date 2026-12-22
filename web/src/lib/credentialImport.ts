@@ -114,8 +114,17 @@ function providerFromObject(value: Record<string, unknown>): Provider | null {
 }
 
 function raccoonImportNickname(account: Record<string, unknown>): string | undefined {
-  for (const value of [account.nickname, account.name]) {
+  for (const value of [
+    account.nickname,
+    account.name,
+    account.phone,
+    account.phone_number,
+    account.mobile,
+    account.uid,
+    account.user_id,
+  ]) {
     if (typeof value === "string" && value.trim()) return value.trim();
+    if (typeof value === "number" && Number.isFinite(value) && value > 0) return String(value);
   }
   return undefined;
 }
@@ -132,7 +141,10 @@ function providerFromCurlTarget(text: string): Provider | null {
   const target = /^curl\s+(?:(?:--location|-L)\s+)?(['"])(https?:\/\/[^\s]+?)\1/i.exec(text);
   if (!target) return null;
   try {
-    return new URL(target[2]).hostname === "miora.design" ? "miora" : null;
+    const host = new URL(target[2]).hostname.toLowerCase();
+    if (host === "miora.design") return "miora";
+    if (host === "xiaohuanxiong.com" || host.endsWith(".xiaohuanxiong.com")) return "raccoon";
+    return null;
   } catch {
     return null;
   }

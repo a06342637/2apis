@@ -117,6 +117,10 @@ class RaccoonCredential:
             cookie = raw.get("cookie")
             if isinstance(cookie, str):
                 token = token_from_cookie(cookie)
+        elif "xhx_token=" in token:
+            extracted = token_from_cookie(token)
+            if extracted:
+                token = extracted
         credential = cls._from_token(token)
         # 显式字段优先于 JWT 推断（用户可能填了昵称）
         credential.uid = _text(raw.get("uid")) or _text(raw.get("user_id")) \
@@ -135,8 +139,14 @@ class RaccoonCredential:
         credential.password = _text(raw.get("password"))
         return credential
 
-    def needs_refresh(self, skew_seconds: int, now: int) -> bool:
-        return bool(self.refresh_token and 0 < self.expires_at <= now + skew_seconds)
+    def needs_refresh(self, skew_seconds: int, now: int, *,
+                      external_renew: bool = False) -> bool:
+        """上游 `/refresh` 不会延长 30 天 exp，仅在外部续签端点或账号密码可用时触发。"""
+        can_renew = (
+            (external_renew and bool(self.access_token))
+            or (bool(self.phone) and bool(self.password))
+        )
+        return bool(can_renew and 0 < self.expires_at <= now + skew_seconds)
 
     @classmethod
     def _from_token(cls, token: str) -> RaccoonCredential:

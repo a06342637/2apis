@@ -16,6 +16,7 @@ import { errorText } from "../lib/errors";
 import { copyText } from "../lib/clipboard";
 import { Button, Field, Input, Notice, Select, Tabs, Textarea } from "../ui";
 import { CredentialLoginLink } from "./CredentialLoginLink";
+import { RaccoonImportHelp } from "./RaccoonImportHelp";
 
 /** 支持「登录渠道账号」按钮的渠道（有 poll / callback / paste 轨道的渠道）。 */
 export const LOGIN_PROVIDERS: Provider[] = [
@@ -572,11 +573,7 @@ export function AddCredentialDialog({
               <summary className={IMPORT_SUMMARY_CLASS}
                 data-testid="manual-raccoon-summary">小浣熊 · 手工添加</summary>
               <div className="mt-3 space-y-2">
-              <div className="mb-2 text-xs text-muted-foreground">
-                小浣熊没有 OAuth 登录轨道，凭据是网页会话 JWT：在浏览器 DevTools →
-                Application → Cookies 里复制 <code>xhx_token</code> 的值，或粘贴
-                xiaohuanxiong2api 的单账号 JSON（含刷新凭证）。整个 accounts.json 请用「批量导入」。
-              </div>
+              <RaccoonImportHelp />
               <div className="flex flex-wrap items-center gap-2">
                 <div className="w-64">
                   <Textarea
@@ -584,7 +581,7 @@ export function AddCredentialDialog({
                     aria-label="小浣熊凭证"
                     data-testid="raccoon-token"
                     value={raccoonToken}
-                    placeholder="粘贴 xhx_token 或单账号 JSON"
+                    placeholder="粘贴 F12 脚本输出 JSON / xhx_token / Cookie / Copy as cURL"
                     spellCheck={false}
                     onChange={(event) => setRaccoonToken(event.target.value)}
                   />
@@ -596,8 +593,13 @@ export function AddCredentialDialog({
                   disabled={busy || raccoonToken.trim().length === 0}
                   onClick={async () => {
                     const text = raccoonToken.trim();
-                    // 此入口已明确是小浣熊；裸 token 仍按原样提交，不受通用长度限制。
-                    const parsed = text.startsWith("{") || text.startsWith("[")
+                    // 此入口已明确是小浣熊：支持 JSON / Cookie / Copy as cURL / 裸 token。
+                    const structured =
+                      text.startsWith("{")
+                      || text.startsWith("[")
+                      || /^curl\s/i.test(text)
+                      || /xhx_token=/i.test(text);
+                    const parsed = structured
                       ? parseCredentialInput(text, "raccoon", false) : null;
                     if (parsed && !parsed.ok) {
                       onError(parsed.error);
@@ -608,7 +610,7 @@ export function AddCredentialDialog({
                       await api.importCredential(
                         "raccoon",
                         parsed?.credential ?? { access_token: text },
-                        parsed?.nickname || "小浣熊",
+                        parsed?.nickname ?? "",
                         parsed?.tags,
                       );
                       setRaccoonToken("");
@@ -790,6 +792,10 @@ export function AddCredentialDialog({
             {effectiveProvider === "miora" && <details className={IMPORT_DETAILS_CLASS} data-testid="miora-json-help">
               <summary className={IMPORT_SUMMARY_CLASS}>Miora · 获取登录凭证</summary>
               <div className="mt-3"><MioraImportHelp /></div>
+            </details>}
+            {effectiveProvider === "raccoon" && <details className={IMPORT_DETAILS_CLASS} data-testid="raccoon-json-help" open>
+              <summary className={IMPORT_SUMMARY_CLASS}>小浣熊 · 获取登录凭证（F12 一键提取）</summary>
+              <div className="mt-3"><RaccoonImportHelp /></div>
             </details>}
             {effectiveProvider === "lingxi" && lingxiCount > 0 && (
               <div data-testid="import-lingxi-warning">

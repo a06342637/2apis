@@ -10,6 +10,7 @@ import { CredentialRefreshDialog } from "../../components/CredentialRefreshDialo
 import { CredentialTagsDialog } from "../../components/CredentialTagsDialog";
 import { CredentialWebCookieDialog } from "../../components/CredentialWebCookieDialog";
 import { CredentialWeightDialog } from "../../components/CredentialWeightDialog";
+import { RaccoonTasksDialog } from "../../components/RaccoonTasksDialog";
 
 /**
  * 凭证页的对话框组：限额 / 标签 / 昵称 / 权重 / 账号密码 / 网页 Cookie / 批量导入 /
@@ -39,6 +40,8 @@ export function CredentialDialogs({
   setLoginSecretFor,
   webCookieCredential,
   setWebCookieFor,
+  raccoonTasksCredential,
+  setRaccoonTasksFor,
   batchOpen,
   setBatchOpen,
   addOpen,
@@ -75,6 +78,8 @@ export function CredentialDialogs({
   setLoginSecretFor: (id: string | null) => void;
   webCookieCredential: Credential | null;
   setWebCookieFor: (id: string | null) => void;
+  raccoonTasksCredential?: Credential | null;
+  setRaccoonTasksFor?: (id: string | null) => void;
   batchOpen: boolean;
   setBatchOpen: (open: boolean) => void;
   addOpen: boolean;
@@ -193,6 +198,18 @@ export function CredentialDialogs({
             void refresh();
           }}
           onError={(message) => showError(message)}
+        />
+      )}
+
+      {canWrite && raccoonTasksCredential && setRaccoonTasksFor && (
+        <RaccoonTasksDialog
+          key={raccoonTasksCredential.id}
+          credential={raccoonTasksCredential}
+          onClose={() => setRaccoonTasksFor(null)}
+          onClaimed={(message) => {
+            showNotice(message);
+            void refresh();
+          }}
         />
       )}
 

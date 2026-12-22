@@ -153,14 +153,30 @@ def credential_token_times(data: dict[str, Any]) -> tuple[int, int]:
     return 0, expires_at
 
 
-def credential_token_refreshable(data: dict[str, Any], *, provider: str = "") -> bool:
+def credential_token_refreshable(
+    data: dict[str, Any], *, provider: str = "", raccoon_external_renew: bool = False,
+) -> bool:
     """凭证是否具备后台自动续签能力（用于「不可续签 Token 到期优先」全渠道调度）。
 
-    只看凭证自身是否持有非空 refresh_token（CodeArts 另须具备 DPoP 私钥）；
-    无刷新接口或无刷新票的凭证（如 Miora 15 天旧票、手动 bearer 票）返回 False。
+    小浣熊特例：上游 `/api/web/auth/v1/refresh` 实测不会延长 30 天 `exp`，故
+    `refresh_token` 不代表可续签；只有配置了外部续签端点（且有有效 token）或
+    凭证已保存登录 `phone` + `password` 时才算可自动续签。
+    其余渠道看是否持有非空 refresh_token（CodeArts 另须具备 DPoP 私钥）。
     """
     if not isinstance(data, dict):
         return False
+    if provider == "raccoon":
+        if raccoon_external_renew and any(
+            isinstance(data.get(key), str) and bool(data[key].strip())
+            for key in ("access_token", "token", "jwt", "xhx_token")
+        ):
+            return True
+        phone = data.get("phone")
+        password = data.get("password")
+        return (
+            isinstance(phone, str) and bool(phone.strip())
+            and isinstance(password, str) and bool(password)
+        )
     has_refresh = any(
         isinstance(data.get(key), str) and bool(data[key].strip())
         for key in _REFRESH_TOKEN_KEYS

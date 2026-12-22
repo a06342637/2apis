@@ -343,17 +343,19 @@ def quota_ledger(provider: str) -> str:
 
 
 class CredentialRepository:
-    def __init__(self, db, cipher: CredentialCipher) -> None:
+    def __init__(self, db, cipher: CredentialCipher, *,
+                 raccoon_external_renew: Callable[[], bool] | None = None) -> None:
         self._db = db
         self._cipher = cipher
+        self._raccoon_external_renew = raccoon_external_renew or (lambda: False)
         # 凭证级编辑锁：refresh / 账号切换都是「解密取整份 data → await
         # 上游 → 整份覆写 data_enc」，两个写者在 await 点交错时，后写的会用自己
         # 读到的旧快照覆盖先写的新值（典型：刷新把刚切好的账号覆盖回去）。
         # 锁只按凭证 id 分键，不同凭证互不阻塞。
         self._edit_locks: dict[str, asyncio.Lock] = {}
-        # credential_id -> (data_enc, token_expires_at, token_refreshable) 缓存：
-        # 避免每次选号重复解密全部凭证密文，密文变动时自动重算。
-        self._token_meta_cache: dict[str, tuple[bytes, int, bool]] = {}
+        # credential_id -> (data_enc, token_expires_at, token_refreshable, raccoon_ext) 缓存：
+        # 避免每次选号重复解密全部凭证密文，密文或外部续签开关变动时自动重算。
+        self._token_meta_cache: dict[str, tuple[bytes, int, bool, bool]] = {}
 
     def edit_lock(self, credential_id: str) -> asyncio.Lock:
         """取该凭证的编辑锁；调用方把「读 → await → 覆写」整段包在 `async with`。
@@ -1131,9 +1133,11 @@ class CredentialRepository:
         """提取凭证的 (token_expires_at, token_refreshable)，按密文缓存。"""
         cid = row["id"]
         enc = row["data_enc"]
+        provider = row["provider"]
+        ext_renew = bool(self._raccoon_external_renew()) if provider == "raccoon" else False
         col_exp = int(row["token_expires_at"] or 0)
         cached = self._token_meta_cache.get(cid)
-        if cached is not None and cached[0] == enc:
+        if cached is not None and cached[0] == enc and cached[3] == ext_renew:
             expires = col_exp or cached[1]
             return (expires or None), cached[2]
         try:
@@ -1141,8 +1145,9 @@ class CredentialRepository:
         except Exception:  # noqa: BLE001 - 单条密文损坏不影响其余凭证候选
             return (col_exp or None), False
         expires = col_exp or credential_expiry(data)
-        refreshable = credential_token_refreshable(data, provider=row["provider"])
-        self._token_meta_cache[cid] = (enc, expires, refreshable)
+        refreshable = credential_token_refreshable(
+            data, provider=provider, raccoon_external_renew=ext_renew)
+        self._token_meta_cache[cid] = (enc, expires, refreshable, ext_renew)
         return (expires or None), refreshable
 
     def candidates(self, providers: Iterable[str] | None = None,
@@ -1403,7 +1408,12 @@ class CredentialRepository:
                 issued_at, expires_at = row["token_issued_at"] or 0, row["token_expires_at"]
             rec["token_expires_at"] = expires_at
             rec["token_issued_at"] = issued_at
-            if row["has_refresh_token"] is None:
+            if row["provider"] == "raccoon":
+                rec["has_refresh_token"] = (
+                    bool(self._raccoon_external_renew())
+                    or bool(row["login_secret"])
+                )
+            elif row["has_refresh_token"] is None:
                 rec["has_refresh_token"] = _refresh_token_from_blob(data_enc, self._cipher)
             else:
                 rec["has_refresh_token"] = bool(row["has_refresh_token"])

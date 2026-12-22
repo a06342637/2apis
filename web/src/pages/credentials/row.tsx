@@ -6,6 +6,7 @@ import {
   Download,
   FolderInput,
   Gauge,
+  Gift,
   HeartPulse,
   History,
   KeyRound,
@@ -428,6 +429,48 @@ export function Row({
                         <Sparkles className="size-4" /> 成长中心
                       </DropdownMenuItem>
                     )}
+                    {credential.provider === "raccoon" && (
+                      <DropdownMenuSub>
+                        <DropdownMenuSubTrigger
+                          disabled={busy}
+                          data-testid={`raccoon-points-sub-${credential.id}`}
+                          title="查看或单独领取小浣熊新人三端积分（注册 / 桌面端 / 移动端）"
+                        >
+                          <Gift className="size-4" /> 新人三端积分
+                        </DropdownMenuSubTrigger>
+                        <DropdownMenuSubContent className="min-w-44">
+                          <DropdownMenuItem
+                            data-testid={`raccoon-tasks-open-${credential.id}`}
+                            onSelect={() => actions.raccoonTasks?.(credential)}
+                          >
+                            查看三端状态（分端面板）
+                          </DropdownMenuItem>
+                          <DropdownMenuSeparator />
+                          <DropdownMenuItem
+                            data-testid={`raccoon-claim-all-${credential.id}`}
+                            onSelect={() => actions.raccoonClaim?.(credential)}
+                          >
+                            一键领取桌面+移动 (+6000)
+                          </DropdownMenuItem>
+                          <DropdownMenuItem
+                            data-testid={`raccoon-claim-desktop-${credential.id}`}
+                            onSelect={() =>
+                              actions.raccoonClaim?.(credential, ["desktop_login"])
+                            }
+                          >
+                            单独领取桌面端 (+3000)
+                          </DropdownMenuItem>
+                          <DropdownMenuItem
+                            data-testid={`raccoon-claim-mobile-${credential.id}`}
+                            onSelect={() =>
+                              actions.raccoonClaim?.(credential, ["mobile_login"])
+                            }
+                          >
+                            单独领取移动端 (+3000)
+                          </DropdownMenuItem>
+                        </DropdownMenuSubContent>
+                      </DropdownMenuSub>
+                    )}
                     {supportsActivity(credential.provider) && (
                       <DropdownMenuItem onSelect={() => actions.activity(credential)}>
                         <Radio className="size-4" /> 活跃上报
@@ -475,14 +518,18 @@ export function Row({
                     {supportsRefresh(credential.provider) && (
                       <DropdownMenuItem
                         disabled={
-                          credential.provider === "miora"
+                          (credential.provider === "miora"
+                            || credential.provider === "raccoon")
                           && credential.has_refresh_token === false
                         }
                         title={
                           credential.provider === "miora"
                           && credential.has_refresh_token === false
                             ? "当前凭证不含 refresh_token，请先通过「重新提取 Key」或批量导入补齐后再续签"
-                            : "使用已保存的刷新令牌立即向该渠道续签新票"
+                            : credential.provider === "raccoon"
+                              && credential.has_refresh_token === false
+                              ? "纯 Token 小浣熊账号不支持直接刷新；请点「重新提取 Key」走桌面授权换码，或在「小浣熊账号」配置外部续签服务"
+                              : "使用已保存的刷新能力立即向该渠道续签新票"
                         }
                         onSelect={() => actions.manualRefresh(credential)}
                       >

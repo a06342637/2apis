@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import json
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 
 import httpx
 
@@ -33,7 +35,40 @@ RACCOON_HOST = "https://xiaohuanxiong.com"
 EP_CHAT = "/api/web/llm/v2/chat/completions"
 EP_MODELS = "/api/web/llm/v2/model_catalog"
 EP_BALANCE = "/api/web/points/v1/balance"
+EP_POINTS_TASKS = "/api/web/points/v1/tasks"
+EP_GRANT_DESKTOP = "/api/web/desktop/v1/login/points/grant"
+EP_GRANT_MOBILE = "/api/web/mobile/v1/login/points/grant"
+EP_EXCHANGE_AUTH_CODE = "/api/web/auth/v1/login_with_authorization_code"
 EP_BILLS = "/api/web/points/v2/bills"
+#: 新人三端积分配置：register_pack 注册即自动到账，无主动领取接口；
+#: desktop_login / mobile_login 可由纯网页 token + X-Client-Platform 幂等领取各 3000 分。
+NEW_USER_TASK_ORDER: tuple[str, ...] = ("register_pack", "desktop_login", "mobile_login")
+NEW_USER_TASK_META: dict[str, dict[str, Any]] = {
+    "register_pack": {
+        "label": "注册礼包",
+        "points": 3000,
+        "claimable": False,
+        "description": "注册时由服务端自动发放，无需手动领取",
+    },
+    "desktop_login": {
+        "label": "桌面端登录奖励",
+        "points": 3000,
+        "claimable": True,
+        "endpoint": EP_GRANT_DESKTOP,
+        "platform": "desktop-windows",
+        "description": "模拟桌面端登录发放 +3000 积分（幂等）",
+    },
+    "mobile_login": {
+        "label": "移动端登录奖励",
+        "points": 3000,
+        "claimable": True,
+        "endpoint": EP_GRANT_MOBILE,
+        "platform": "mobile-android",
+        "description": "模拟移动端登录发放 +3000 积分（幂等）",
+    },
+}
+CLAIMABLE_NEW_USER_TARGETS: tuple[str, ...] = ("desktop_login", "mobile_login")
+NEW_USER_CLIENT_VERSION = "v1.1.3"
 #: 流水过滤口径：`all` 混消费；`income` 只留发放（签到/到期阶梯用后者）
 BILL_TYPE_ALL = "all"
 BILL_TYPE_INCOME = "income"
@@ -301,6 +336,153 @@ class RaccoonClient(LazyClients):
         payload = data.get("data") if isinstance(data, dict) else None
         return payload if isinstance(payload, dict) else {}
 
+    async def fetch_new_user_tasks(self, token: str) -> list[dict[str, Any]]:
+        """GET 新人任务状态（register_pack / desktop_login / mobile_login）。"""
+        headers = {
+            **request_headers(token, accept="application/json, text/plain, */*"),
+            "User-Agent": LOGIN_UA,
+            "X-Raccoon-Language": "zh-Hans",
+            "Origin": self.host,
+            "Referer": f"{self.host}/events/tasks",
+        }
+        response = await self._short.get(f"{self.host}{EP_POINTS_TASKS}", headers=headers)
+        data = await json_or_raise(
+            response, UpstreamHTTPError, "points/tasks",
+            message="non-JSON points tasks response",
+            violation_cls=UpstreamProtocolViolation)
+        payload = data.get("data") if isinstance(data, dict) else None
+        raw_states = (payload.get("new_user_task_states")
+                      if isinstance(payload, dict) else None)
+        state_map: dict[str, str] = {}
+        if isinstance(raw_states, list):
+            for entry in raw_states:
+                if not isinstance(entry, dict):
+                    continue
+                key = entry.get("key")
+                status = entry.get("status")
+                if isinstance(key, str) and isinstance(status, str):
+                    state_map[key.strip()] = status.strip()
+        tasks: list[dict[str, Any]] = []
+        for key in NEW_USER_TASK_ORDER:
+            meta = NEW_USER_TASK_META[key]
+            status = state_map.get(key) or ("completed" if key == "register_pack" else "unknown")
+            tasks.append({
+                "key": key,
+                "label": meta["label"],
+                "points": meta["points"],
+                "claimable": meta["claimable"],
+                "description": meta["description"],
+                "status": status,
+                "completed": status == "completed",
+            })
+        return tasks
+
+    async def grant_client_points(self, token: str, target: str) -> dict[str, Any]:
+        """POST 领取桌面端或移动端新人登录积分（各 +3000，幂等）。"""
+        meta = NEW_USER_TASK_META.get(target)
+        if meta is None or not meta.get("claimable"):
+            raise ValueError(f"unsupported raccoon point target: {target!r}")
+        headers = {
+            **request_headers(token, accept="application/json, text/plain, */*"),
+            "User-Agent": LOGIN_UA,
+            "X-Raccoon-Language": "zh-Hans",
+            "X-Client-Platform": meta["platform"],
+            "X-Client-Version": NEW_USER_CLIENT_VERSION,
+            "Origin": self.host,
+            "Referer": f"{self.host}/events/tasks",
+        }
+        response = await self._short.post(f"{self.host}{meta['endpoint']}", headers=headers)
+        data = await json_or_raise(
+            response, UpstreamHTTPError, f"points/grant/{target}",
+            message="non-JSON points grant response",
+            violation_cls=UpstreamProtocolViolation)
+        if not isinstance(data, dict) or data.get("code", 0) != 0:
+            raise UpstreamProtocolViolation(
+                f"raccoon grant {target} returned a business error")
+        payload = data.get("data")
+        if not isinstance(payload, dict):
+            raise UpstreamProtocolViolation(
+                f"raccoon grant {target} response missing data")
+        granted = bool(payload.get("granted"))
+        popup = payload.get("popup") if isinstance(payload.get("popup"), dict) else {}
+        raw_points = popup.get("points")
+        points = (int(raw_points)
+                  if isinstance(raw_points, (int, float)) and not isinstance(raw_points, bool)
+                  else (meta["points"] if granted else 0))
+        display_name = (popup.get("display_name")
+                        if isinstance(popup.get("display_name"), str)
+                        and popup.get("display_name").strip()
+                        else meta["label"])
+        return {
+            "key": target,
+            "label": meta["label"],
+            "display_name": display_name,
+            "granted": granted,
+            "already_claimed": not granted,
+            "points": points if granted else 0,
+        }
+
+    async def exchange_authorization_code(self, code: str) -> dict[str, Any]:
+        """POST 桌面授权换码 → 全新 30 天会话（新 sid / 新 exp）。"""
+        response = await self._short.post(
+            f"{self.host}{EP_EXCHANGE_AUTH_CODE}",
+            json={"authorization_code": code},
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "User-Agent": LOGIN_UA,
+                "Origin": self.host,
+                "Referer": f"{self.host}/authorize",
+            },
+        )
+        data = await json_or_raise(
+            response, UpstreamHTTPError, "login_with_authorization_code",
+            message="non-JSON authorization code exchange response",
+            violation_cls=UpstreamProtocolViolation)
+        if not isinstance(data, dict) or data.get("code", 0) != 0:
+            raise UpstreamProtocolViolation(
+                "raccoon authorization code exchange returned a business error")
+        payload = data.get("data")
+        if not isinstance(payload, dict) or not RaccoonCredential.from_dict(payload).access_token:
+            raise UpstreamProtocolViolation(
+                "raccoon authorization code exchange response missing access_token")
+        return payload
+
+    async def request_external_renew(
+        self,
+        endpoint: str,
+        *,
+        payload: dict[str, Any],
+        bearer_token: str = "",
+        timeout: float = 120.0,
+    ) -> dict[str, Any]:
+        """调用管理员配置的外部续签服务；接受 authorization_code 或直接返回 access_token。"""
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": OFFICIAL_UA,
+        }
+        if bearer_token:
+            headers["Authorization"] = f"Bearer {bearer_token}"
+        response = await self._short.post(
+            endpoint, json=payload, headers=headers, timeout=timeout)
+        data = await json_or_raise(
+            response, UpstreamHTTPError, "external_renew",
+            message="non-JSON external renew response",
+            violation_cls=UpstreamProtocolViolation)
+        if not isinstance(data, dict):
+            raise UpstreamProtocolViolation("external renew response must be a JSON object")
+        inner = data.get("data") if isinstance(data.get("data"), dict) else data
+        raw_code = inner.get("authorization_code") or inner.get("code")
+        if isinstance(raw_code, str) and raw_code.strip():
+            extracted = extract_authorization_code(raw_code)
+            if extracted:
+                return await self.exchange_authorization_code(extracted)
+        if RaccoonCredential.from_dict(inner).access_token:
+            return inner
+        raise UpstreamProtocolViolation(
+            "external renew response missing authorization_code or access_token")
+
     async def refresh_token(self, refresh_token: str) -> dict[str, Any]:
         """仅提交刷新票据；不把访问令牌当成刷新失败时的隐式替代。"""
         response = await self._short.post(
@@ -495,6 +677,75 @@ class RaccoonClient(LazyClients):
         return data if isinstance(data, dict) else {}
 
 
+def extract_authorization_code(raw: str) -> str:
+    """提取小浣熊桌面授权码：兼容裸 code、JSON、query 串和 `office-raccoon://` 回调地址。"""
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    if text.startswith(("{", "[")):
+        try:
+            parsed_json = json.loads(text)
+        except ValueError:
+            return ""
+        if isinstance(parsed_json, dict):
+            candidate = (parsed_json.get("authorization_code")
+                         or parsed_json.get("code")
+                         or (parsed_json.get("data") or {}).get("authorization_code")
+                         if isinstance(parsed_json.get("data"), dict)
+                         else (parsed_json.get("authorization_code") or parsed_json.get("code")))
+            return candidate.strip() if isinstance(candidate, str) else ""
+        return ""
+    if "://" in text:
+        parsed_url = urlparse(text)
+        for source in (parsed_url.query, parsed_url.fragment):
+            values = parse_qs(source)
+            for key in ("authorization_code", "code"):
+                items = values.get(key)
+                if items and items[0].strip():
+                    return items[0].strip()
+        return ""
+    if "=" in text and not any(ch.isspace() for ch in text):
+        values = parse_qs(text.lstrip("?#"))
+        for key in ("authorization_code", "code"):
+            items = values.get(key)
+            if items and items[0].strip():
+                return items[0].strip()
+    if any(ch.isspace() for ch in text):
+        return ""
+    return text
+
+
+def extract_account_identity(
+    user_info: dict[str, Any] | None, *, fallback_uid: str = "",
+) -> tuple[str, str]:
+    """从 `/api/web/auth/v1/user_info` 提取 `(phone, uid)`（命名用：手机号优先、兜底 uid）。"""
+    sources: list[dict[str, Any]] = []
+    if isinstance(user_info, dict):
+        sources.append(user_info)
+        nested = user_info.get("user")
+        if isinstance(nested, dict):
+            sources.append(nested)
+    phone = ""
+    uid = ""
+    for src in sources:
+        if not phone:
+            for key in ("phone", "phone_number", "mobile", "masked_phone", "tel"):
+                value = src.get(key)
+                if isinstance(value, str) and value.strip():
+                    phone = value.strip()
+                    break
+        if not uid:
+            for key in ("uid", "user_id", "id"):
+                value = src.get(key)
+                if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                    uid = str(value)
+                    break
+                if isinstance(value, str) and value.strip():
+                    uid = value.strip()
+                    break
+    return phone, uid or fallback_uid.strip()
+
+
 def _positive_int(value: Any) -> int | None:
     if isinstance(value, int) and not isinstance(value, bool) and value > 0:
         return value
@@ -547,11 +798,35 @@ class RaccoonProvider:
 
     client: RaccoonClient = field(default_factory=RaccoonClient)
     pacer: Any | None = None
+    renew_endpoint: Callable[[], str] | str = ""
+    renew_token: Callable[[], str] | str = ""
+    renew_timeout: Callable[[], float] | float = 120.0
 
     id: str = "raccoon"
     # 最近一次目录里的模型（小写）；用于发请求前的廉价校验。空集表示还没拉过
     # 目录，放行（真实保护靠上游回显的 `model`）。`init=False` 让它不参与构造。
     known_models: set[str] = field(default_factory=set, init=False)
+
+    def _renew_endpoint_url(self) -> str:
+        raw = self.renew_endpoint() if callable(self.renew_endpoint) else self.renew_endpoint
+        return str(raw or "").strip()
+
+    def _renew_bearer(self) -> str:
+        raw = self.renew_token() if callable(self.renew_token) else self.renew_token
+        return str(raw or "").strip()
+
+    def _renew_timeout_seconds(self) -> float:
+        raw = self.renew_timeout() if callable(self.renew_timeout) else self.renew_timeout
+        return max(5.0, float(raw))
+
+    def has_external_renew(self) -> bool:
+        return bool(self._renew_endpoint_url())
+
+    def can_direct_refresh(self, credential_data: dict) -> bool:
+        credential = self.credential_from(credential_data)
+        if self.has_external_renew() and credential.access_token:
+            return True
+        return bool(credential.phone and credential.password)
 
     def import_credential(self, raw: dict) -> dict:
         """导入入参 → 落库形态；token 为空直接报错（不让空凭证进池）。"""
@@ -565,17 +840,132 @@ class RaccoonProvider:
     def credential_from(self, credential_data: dict) -> RaccoonCredential:
         return RaccoonCredential.from_dict(credential_data)
 
-    async def refresh(self, credential_data: dict) -> dict:
-        """RefreshTask 持编辑锁调用，并在锁内保存上游轮转后的票据。"""
-        credential = self.credential_from(credential_data)
-        payload = await self.client.refresh_token(credential.refresh_token)
+    def _merge_refreshed_credential(
+        self, old: RaccoonCredential, payload: dict[str, Any], *, require_newer: bool = True,
+    ) -> dict[str, Any]:
         updated = RaccoonCredential.from_import(payload)
-        updated.uid = credential.uid or updated.uid
-        updated.nickname = credential.nickname
-        updated.phone = credential.phone
-        updated.password = credential.password
-        updated.refresh_token = updated.refresh_token or credential.refresh_token
+        if not updated.access_token:
+            raise UpstreamProtocolViolation("renewed raccoon credential missing access_token")
+        if old.uid and updated.uid and old.uid != updated.uid:
+            raise UpstreamProtocolViolation(
+                f"renewed raccoon token belongs to another uid ({updated.uid} != {old.uid})")
+        if require_newer and old.expires_at > 0 and updated.expires_at > 0 \
+                and updated.expires_at <= old.expires_at:
+            raise UpstreamProtocolViolation(
+                "renewed raccoon token did not extend expiry time")
+        updated.uid = updated.uid or old.uid
+        updated.nickname = old.nickname or updated.nickname
+        updated.phone = old.phone or updated.phone
+        updated.password = old.password or updated.password
         return updated.to_dict()
+
+    async def refresh(self, credential_data: dict, *, credential_id: str = "") -> dict:
+        """续签出真正的新 30 天会话。
+
+        实测上游 `/api/web/auth/v1/refresh` 不会延长 exp/sid，故彻底不再调用它：
+        1. 若管理员在「小浣熊账号」配置了外部续签服务，走外部服务换码/换票；
+        2. 否则若凭证存有 phone + password，走无验证码 IAM 密码登录链路；
+        3. 否则明确报错，引导使用「重新提取 Key → 桌面授权换码」或配置外部续签服务。
+        """
+        credential = self.credential_from(credential_data)
+        endpoint = self._renew_endpoint_url()
+        if endpoint:
+            if not credential.access_token:
+                raise UpstreamProtocolViolation("raccoon credential missing token")
+            payload = await self.client.request_external_renew(
+                endpoint,
+                payload={
+                    "provider": self.id,
+                    "credential_id": credential_id,
+                    "uid": credential.uid,
+                    "access_token": credential.access_token,
+                    "expires_at": credential.expires_at,
+                },
+                bearer_token=self._renew_bearer(),
+                timeout=self._renew_timeout_seconds(),
+            )
+            merged = self._merge_refreshed_credential(credential, payload, require_newer=True)
+            refreshed = RaccoonCredential.from_dict(merged)
+            if refreshed.uid:
+                await self.client.bind_device(
+                    refreshed.access_token,
+                    raccoon_credential.derive_device_id(refreshed.uid))
+            return merged
+        if credential.phone and credential.password:
+            relogged = await self.relogin(credential_data)
+            if relogged is not None:  # pragma: no branch - phone/password 均非空时必返回 dict
+                return relogged
+        raise UpstreamProtocolViolation(
+            "纯 Token 小浣熊账号不支持直接刷新，请在「任务与配置 → 网关配置 → 小浣熊账号」"
+            "配置外部续签服务，或点击「重新提取 Key」通过桌面授权换码续签。")
+
+    async def exchange_authorization_code(
+        self, credential_data: dict, raw_code: str,
+    ) -> dict[str, Any]:
+        """用用户在浏览器拿到的 authorization_code（或回调地址）换新 30 天凭证。"""
+        code = extract_authorization_code(raw_code)
+        if not code:
+            raise UpstreamProtocolViolation(
+                "未识别到有效的 authorization_code，请粘贴授权码或 office-raccoon:// 回调地址。")
+        credential = self.credential_from(credential_data)
+        payload = await self.client.exchange_authorization_code(code)
+        merged = self._merge_refreshed_credential(credential, payload, require_newer=False)
+        refreshed = RaccoonCredential.from_dict(merged)
+        if refreshed.uid:
+            await self.client.bind_device(
+                refreshed.access_token,
+                raccoon_credential.derive_device_id(refreshed.uid))
+        return merged
+
+    async def get_new_user_tasks(self, credential_data: dict) -> dict[str, Any]:
+        """查询三端新人积分任务状态（register_pack / desktop_login / mobile_login）。"""
+        credential = RaccoonCredential.from_dict(credential_data)
+        if not credential.access_token:
+            raise UpstreamProtocolViolation("raccoon credential missing token")
+        tasks = await self.client.fetch_new_user_tasks(credential.access_token)
+        return {"tasks": tasks}
+
+    async def claim_new_user_points(
+        self, credential_data: dict, targets: tuple[str, ...] | list[str] | None = None,
+    ) -> dict[str, Any]:
+        """按指定端领取小浣熊新人积分（默认同时尝试桌面端与移动端，幂等）。"""
+        credential = RaccoonCredential.from_dict(credential_data)
+        if not credential.access_token:
+            raise UpstreamProtocolViolation("raccoon credential missing token")
+        selected = tuple(targets) if targets is not None else CLAIMABLE_NEW_USER_TARGETS
+        if not selected:
+            raise ValueError("targets must not be empty")
+        results: list[dict[str, Any]] = []
+        total_points = 0
+        for target in selected:
+            if target not in CLAIMABLE_NEW_USER_TARGETS:
+                raise ValueError(f"unsupported raccoon point target: {target!r}")
+            item = await self.client.grant_client_points(credential.access_token, target)
+            results.append(item)
+            total_points += int(item.get("points") or 0)
+        tasks: list[dict[str, Any]] = []
+        with contextlib.suppress(httpx.HTTPError, UpstreamHTTPError, UpstreamProtocolViolation):
+            tasks = await self.client.fetch_new_user_tasks(credential.access_token)
+        return {
+            "results": results,
+            "granted_points": total_points,
+            "tasks": tasks,
+        }
+
+    async def resolve_default_nickname(self, credential_data: dict) -> str:
+        """导入后自动命名：优先手机号，抓不到回落数字 uid 或 JWT sub。"""
+        credential = RaccoonCredential.from_dict(credential_data)
+        if credential.phone:
+            return credential.phone
+        if credential.access_token:
+            with contextlib.suppress(httpx.HTTPError, UpstreamHTTPError, UpstreamProtocolViolation):
+                user_info = await self.client.visit(credential.access_token)
+                phone, uid = extract_account_identity(user_info, fallback_uid=credential.uid)
+                if phone:
+                    return phone
+                if uid:
+                    return uid
+        return credential.uid
 
     def credential_expires_at(self, credential_data: dict) -> int:
         """JWT `exp`：供管理台提示「30 天后要重新取」；0 = 未知。"""

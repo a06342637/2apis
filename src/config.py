@@ -123,6 +123,19 @@ class Settings(BaseSettings):
     miora_refresh_skew_hours: int = Field(default=0, ge=0, le=336)
     # Miora 云端工具拦截/工具 JSON 破损时，在未向客户端出帧前自动新开会话纠偏重试次数。
     miora_tool_block_retries: int = Field(default=2, ge=0, le=3)
+    # 小浣熊首次导入后自动领取桌面端 / 移动端新人积分（幂等，各 3000 分）。
+    raccoon_auto_claim_points_on_import: bool = True
+    # 小浣熊后台自动续签（仅在配置外部续签服务或凭证含账号密码时生效）。
+    raccoon_auto_refresh_enabled: bool = True
+    # 小浣熊独立提前续签窗口（小时）：30 天会话默认提前 72 小时续签；0 = 沿用全局。
+    raccoon_refresh_skew_hours: int = Field(default=72, ge=0, le=672)
+    # 小浣熊外部续签服务地址（可选，允许内网 / 回环地址）：接收当前凭证并回传
+    # authorization_code（由网关换新 30 天票）或直接回传新 access_token。
+    raccoon_renew_endpoint: str = ""
+    # 外部续签服务的 Bearer 鉴权令牌（可选）。
+    raccoon_renew_token: str = ""
+    # 外部续签单次请求超时（秒）。
+    raccoon_renew_timeout_seconds: float = Field(default=120.0, ge=5.0, le=600.0)
     # 库默认保持原并发；Docker/小内存部署使用 4 活跃、16 MiB 输入缓冲配置。
     resource_max_active_requests: int = Field(default=0, ge=0, le=64)
     resource_max_queued_requests: int = Field(default=32, ge=0, le=256)

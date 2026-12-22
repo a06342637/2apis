@@ -9,6 +9,15 @@ export type ReleaseNote = {
 // Add one entry for every Neon2API release. Grouping and ordering are derived from the version.
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: "0.1.68", title: "小浣熊三端新人积分、F12 提取、自动命名与双轨续签",
+    categories: ["小浣熊", "账号维护"],
+    changes: [
+      "新增「小浣熊账号」独立网关配置分组，集中管理自动领分、自动续签、提前续签窗口（默认 72h）、外部续签服务地址/令牌以及并发节流参数。",
+      "首次导入小浣熊自动按手机号优先/UID 兜底命名并异步领取桌面端与移动端新人积分（各 +3000）；行内更多操作新增「新人三端积分」二级/三级子菜单与分端弹窗。",
+      "单条/批量导入与重新提取 Key 补齐小浣熊 F12 一键提取脚本，并新增桌面授权换码续签（可复制授权链接至无痕窗口换取全新 30 天会话）及可选外部续签服务协议。",
+    ],
+  },
+  {
     version: "0.1.67", title: "小浣熊新模型命名归一与上下文窗口解析",
     categories: ["小浣熊", "模型目录"],
     changes: [

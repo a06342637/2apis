@@ -7,6 +7,7 @@ import { IMPORT_PROVIDERS, parseBatchCredentialInput } from "../lib/credentialIm
 import { useDialogFocus } from "../hooks/useDialogFocus";
 import { Button, Notice } from "../ui";
 import { useBatchImportGrouping } from "./BatchImportGrouping";
+import { RaccoonImportHelp } from "./RaccoonImportHelp";
 
 type ParseError = { line: number; message: string };
 
@@ -172,6 +173,16 @@ export function BatchImportDialog({
           </select>
           <span>JSON/Cookie 的明确渠道优先</span>
         </label>
+        {(fallback === "raccoon" || providers.includes("raccoon")) && (
+          <details className="rounded border border-border p-3" data-testid="batch-raccoon-help" open>
+            <summary className="cursor-pointer text-xs font-medium">
+              小浣熊 · F12 一键提取与自动命名 / 领分说明
+            </summary>
+            <div className="mt-3">
+              <RaccoonImportHelp />
+            </div>
+          </details>
+        )}
         {grouping.controls}
         <label className="flex items-center gap-2 text-xs text-muted-foreground">
           <input

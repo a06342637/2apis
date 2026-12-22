@@ -449,7 +449,7 @@
 | `zen` / `kilo` | 标准 OpenAI，虚拟凭证 | zen 需门禁伪装（UA / session / tools），充值后可落 Console API Key 切付费档（单槽覆盖）；kilo 有 `isFree` 无需探活 |
 | `generic` | 标准 OpenAI，部署者自己的 key | 401/403 → `DEAD`（与 zen / kilo 相反） |
 
-小浣熊兼容 xiaohuanxiong2api 单账号 JSON 与账号文件批量导入；保留刷新票据，过期时间归一为秒，由标准刷新任务在凭证编辑锁内轮换。只对 `session_without_bound_device` 且上游明确允许首次绑定的会话补绑定；不重绑会话不匹配的设备，签到以当天发放流水确认为准。小浣熊目录的连字符版本号异名（含 `glm-5-4`、`kimi-k3-1-pro`、`deepseek-v4-1-flash-1017/1214`、`sensenova-6-8/6-9-flash`）合并到规范 ID，目录同步解析 `params.context_window` / `params.max_tokens`，在 Playground 按渠道筛选选中后可锁定路由，转发仍使用真实目录的原始 ID。
+小浣熊兼容 xiaohuanxiong2api 单账号 JSON、Cookie、`Copy as cURL` 与账号文件批量导入；前端单条与批量导入均提供 F12 一键提取脚本，导入后缺昵称时按「手机号优先、兜底 UID」自动命名，并在首次导入时自动幂等领取桌面端 + 移动端新人积分（各 +3000），账号行内三点菜单提供「新人三端积分」二级/三级子菜单与分端状态弹窗。由于实测上游 `/api/web/auth/v1/refresh` 不会延长 30 天 `exp`，小浣熊续签改由管理台「重新提取 Key → 桌面授权换码（可复制链接进无痕窗口授权后粘贴 `authorization_code` / 回调串）」与「小浣熊账号」独立配置分组下的可选外部续签服务协议（`raccoon_renew_endpoint` + 提前窗口 `raccoon_refresh_skew_hours`）协同承担，未启用自动续签的纯 Token 账号诚实标为不可自动续签以激活临期优先调度。只对 `session_without_bound_device` 且上游明确允许首次绑定的会话补绑定；不重绑会话不匹配的设备，签到以当天发放流水确认为准。小浣熊目录的连字符版本号异名（含 `glm-5-4`、`kimi-k3-1-pro`、`deepseek-v4-1-flash-1017/1214`、`sensenova-6-8/6-9-flash`）合并到规范 ID，目录同步解析 `params.context_window` / `params.max_tokens`，在 Playground 按渠道筛选选中后可锁定路由，转发仍使用真实目录的原始 ID。
 
 **跨渠道事实**：
 

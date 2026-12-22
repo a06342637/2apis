@@ -306,6 +306,8 @@ class Provider(Protocol):
 - 分类：401 / `user identity could not be verified` → DEAD；积分耗尽 → CREDIT；`429 user_model_rate_limited` → CONCURRENCY（首枪 60s、同链翻倍、封顶 30min）；其余 429 → SOFT；400/404/422 → INVALID。并发 `RACCOON_MAX_CONCURRENCY`（默认 2）+ 独立 pacer。
 - 签到＝`user_info` → `fetch_quota` → `fetch_bills` → `checkin_result()`；只认流水 `daily_grant`，今天没有 = 失败；会话需重登信号无自愈通道。按需登录（`raccoon_auto_login`，默认关）：密码经 `PUT /api/credentials/{id}/login-secret` 录入；登录成功后 `devices_current_bind` 绑设备；`derive_device_id` 必须 ≤ 64 字符。
 - 活跃上报：`GET /api/web/auth/v1/user_info` → `POST /api/web/auth/v1/devices_current_heartbeat`，头族 `x-client-device-id` 等；心跳不补积分。
+- 新人三端积分与导入自动命名：首次导入且开启 `raccoon_auto_claim_points_on_import`（默认开）时，在即时额度探测前按「手机号优先、兜底 UID」自动补齐缺失昵称，并幂等调用 `POST /api/web/desktop/v1/login/points/grant`（`X-Client-Platform: desktop-windows`）与 `POST /api/web/mobile/v1/login/points/grant`（`X-Client-Platform: mobile-android`）领取各 +3000 积分（`register_pack` 注册自动到账）。管理台另提供 `GET /api/credentials/{id}/raccoon/tasks` 与 `POST /api/credentials/{id}/raccoon/claim-points` 支持分端查看与单端补领。
+- 30 天会话续签边界：实测上游 `POST /api/web/auth/v1/refresh` 不会延长 `exp`/`sid`，因此纯 Token（即使携带 `refresh_token`）不再被判为 `token_refreshable=True`。真正续签走两条路径：① 管理台「重新提取 Key」提供可复制的桌面授权链接，用户在浏览器/无痕窗口完成授权后粘贴 `authorization_code`（或 `office-raccoon://` 回调地址）至 `POST /api/credentials/{id}/raccoon/exchange-code` 调 `POST /api/web/auth/v1/login_with_authorization_code` 换出全新 30 天会话；② 在「任务与配置 → 网关配置 → 小浣熊账号」配置可选的 `raccoon_renew_endpoint`（支持内网/回环 `http(s)`）与 `raccoon_refresh_skew_hours`（默认 72h），由 `RefreshTask` 在到期前自动请求外部服务拿 `authorization_code` 或新 `access_token` 并校验同 `uid` 且 `exp` 延长后落库。
 
 ### 5.8 灵犀（`lingxi`）
 

@@ -167,11 +167,30 @@ def test_reference_account_import_falls_back_to_exported_expiry(expires, seconds
     assert RaccoonCredential.from_dict(stored).refresh_token == "refresh"
 
 
-def test_reference_account_prefers_jwt_sub_and_exp_and_refreshes_only_in_window():
+def test_reference_account_prefers_jwt_sub_and_exp_and_refreshes_only_when_capable():
     credential = RaccoonCredential.from_import({"access_token": BOX, "user_id": "",
                                                "expires_at": 1, "refresh_token": " refresh "})
     assert credential.uid == "pu-01a" and credential.expires_at == 1796391693
-    assert not credential.needs_refresh(10, 1796391682)
-    assert credential.needs_refresh(10, 1796391683)
-    assert not RaccoonCredential.from_import(BOX).needs_refresh(10, 1796391683)
-    assert not RaccoonCredential(refresh_token="refresh").needs_refresh(10, 1)
+    # 纯 token（哪怕带了 refresh_token）不能延长 30 天 exp，不触发预刷新
+    assert not credential.needs_refresh(10, 1796391683)
+    # 启用外部续签服务时，只在窗口内触发
+    assert not credential.needs_refresh(10, 1796391682, external_renew=True)
+    assert credential.needs_refresh(10, 1796391683, external_renew=True)
+    # 保存了 phone + password 时，在窗口内触发 IAM 登录续签
+    with_secret = RaccoonCredential.from_import({
+        "access_token": BOX, "phone": "13900000001", "password": "secret-password",
+    })
+    assert not with_secret.needs_refresh(10, 1796391682)
+    assert with_secret.needs_refresh(10, 1796391683)
+    assert not RaccoonCredential(refresh_token="refresh").needs_refresh(10, 1, external_renew=True)
+
+
+def test_from_import_extracts_cookie_accidentally_pasted_into_access_token():
+    credential = RaccoonCredential.from_import({
+        "access_token": f"foo=1; xhx_token={BOX}; bar=2",
+    })
+    assert credential.access_token == BOX
+    assert credential.uid == "pu-01a"
+    # 含 xhx_token= 但值为空时保持原样（不误清空）
+    empty_cookie = RaccoonCredential.from_import({"access_token": "xhx_token= ; other=1"})
+    assert empty_cookie.access_token == "xhx_token= ; other=1"

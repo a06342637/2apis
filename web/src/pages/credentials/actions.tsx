@@ -1,7 +1,12 @@
 import type { ReactNode } from "react";
 import { api } from "../../api/client";
 import { formatNumber, probeFailureLabel } from "../../api/display";
-import type { CheckinEvent, Credential, CreditEvent } from "../../api/types";
+import type {
+  CheckinEvent,
+  Credential,
+  CreditEvent,
+  RaccoonClaimTarget,
+} from "../../api/types";
 import type { ToastItem } from "../../components/Toast";
 import type { Ledger } from "../../lib/credentialList";
 import { errorText } from "../../lib/errors";
@@ -47,6 +52,7 @@ export interface ActionsDeps {
   setWeightFor: (id: string) => void;
   setWebCookieFor: (id: string) => void;
   setLoginSecretFor: (id: string) => void;
+  setRaccoonTasksFor?: (id: string) => void;
   exportCredential: (credential: Credential, mode: CredentialExportMode) => void;
 }
 
@@ -72,6 +78,8 @@ export interface Actions {
   weight: (credential: Credential) => void;
   webCookie: (credential: Credential) => void;
   loginSecret: (credential: Credential) => void;
+  raccoonTasks?: (credential: Credential) => void;
+  raccoonClaim?: (credential: Credential, targets?: RaccoonClaimTarget[]) => void;
   export: (credential: Credential, mode: CredentialExportMode) => void;
 }
 export function buildActions(deps: ActionsDeps): Actions {
@@ -95,6 +103,7 @@ export function buildActions(deps: ActionsDeps): Actions {
     setWeightFor,
     setWebCookieFor,
     setLoginSecretFor,
+    setRaccoonTasksFor,
   } = deps;
   return {
     // 会话失效被硬禁用的凭证：重新登录后用「恢复」放回池子，
@@ -267,6 +276,29 @@ export function buildActions(deps: ActionsDeps): Actions {
       ),
     refreshCredential: (credential) => setRefreshFor(credential.id),
     loginSecret: (credential) => setLoginSecretFor(credential.id),
+    raccoonTasks: (credential) => setRaccoonTasksFor?.(credential.id),
+    raccoonClaim: (credential, targets) =>
+      void (async () => {
+        setBusy(true);
+        try {
+          const result = await api.claimRaccoonPoints(credential.id, targets);
+          const summary = result.results
+            .map((item) =>
+              item.granted ? `${item.label} +${item.points}` : `${item.label}已领取过`,
+            )
+            .join("；");
+          showNotice(
+            result.granted_points > 0
+              ? `新人积分领取成功（+${result.granted_points}）：${summary}`
+              : `无需重复领取：${summary}`,
+          );
+          void refresh();
+        } catch (caught) {
+          showError(errorText(caught, "新人积分领取失败"));
+        } finally {
+          setBusy(false);
+        }
+      })(),
     export: deps.exportCredential,
   };
 }

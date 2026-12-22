@@ -79,6 +79,7 @@ GATEWAY_GROUPS: tuple[tuple[str, str], ...] = (
     ("chat_throttle", "聊天节流"),
     ("codearts_throttle", "CodeArts 节流"),
     ("miora_throttle", "Miora 账号"),
+    ("raccoon_account", "小浣熊账号"),
     ("pacer", "后台任务节流"),
     ("maintenance_queue", "队列设置"),
     ("observability", "可观测性"),
@@ -281,9 +282,30 @@ HOT_SETTINGS: tuple[HotSetting, ...] = (
     HotSetting("kilo_chat_min_interval", float, "Kilo 聊天最小间隔（秒）",
                "Kilo 匿名免费层专用节流（0 关闭，默认）。与 zen / CodeBuddy / TRAE"
                "各自独立，不共享。", minimum=0.0, group="chat_throttle"),
+    HotSetting("raccoon_auto_claim_points_on_import", bool, "导入后自动领三端积分",
+               "首次导入小浣熊账号后自动异步领取桌面端（+3000）与移动端（+3000）新人积分"
+               "（注册礼包由上游自动发放，均幂等）；不影响手动在账号菜单单独领取。",
+               group="raccoon_account"),
+    HotSetting("raccoon_auto_refresh_enabled", bool, "小浣熊自动续签",
+               "开启后后台预刷新任务会为可自动续签的小浣熊账号在到期前自动换新 30 天会话"
+               "（需配置外部续签服务地址，或账号已保存密码；纯 Token 无外部服务时自动跳过）。",
+               group="raccoon_account"),
+    HotSetting("raccoon_refresh_skew_hours", int, "小浣熊提前续签窗口（小时）",
+               "小浣熊单独的提前续签窗口（0 表示沿用全局 REFRESH_SKEW_HOURS）。"
+               "小浣熊 JWT 有效期 30 天（720 小时），默认提前 72 小时（3 天）轮转。",
+               minimum=0, maximum=672, group="raccoon_account"),
+    HotSetting("raccoon_renew_endpoint", str, "外部续签服务地址",
+               "可选的服务器外部续签端点（支持 http/https 及内网/本机回环地址，如 "
+               "http://host.docker.internal:xxxx/renew）。网关 POST {credential_id, uid, "
+               "access_token, expires_at}，接受 {authorization_code}（由网关调官方换码）"
+               "或直接接受 {access_token}；留空表示未启用外部续签。",
+               group="raccoon_account"),
+    HotSetting("raccoon_renew_token", str, "外部续签鉴权令牌",
+               "调用外部续签服务时附带的 Authorization: Bearer 令牌（可选，留空不发送）。",
+               group="raccoon_account"),
     HotSetting("raccoon_chat_min_interval", float, "小浣熊聊天最小间隔（秒）",
                "小浣熊真实账号渠道专用节流（0 关闭，默认）。与其余渠道各自独立，"
-               "不共享。", minimum=0.0, group="chat_throttle"),
+               "不共享。", minimum=0.0, group="raccoon_account"),
     HotSetting("lingxi_chat_min_interval", float, "灵犀聊天最小间隔（秒）",
                "灵犀真实账号渠道专用节流（0 关闭，默认）。上游按 run 计费，"
                "run 缓存与单飞已避免重复计费；与其余渠道各自独立，不共享。",
@@ -291,7 +313,7 @@ HOT_SETTINGS: tuple[HotSetting, ...] = (
     HotSetting("raccoon_max_concurrency", int, "小浣熊每账号并发上限",
                "上游按请求频率限流（实测 5 并发放行、第 6 个 429 "
                "user_model_rate_limited）。默认 2 留余量；0 关闭上限。",
-               minimum=0, group="codearts_throttle"),
+               minimum=0, group="raccoon_account"),
     HotSetting("miora_auto_media_enabled", bool, "Miora 对话自动生成媒体",
                "允许 Miora 对话模型在用户要求生成图片或视频时调用网关媒体工具，"
                "返回可下载的资源链接。仅使用此 Key 获准的账号与媒体模型；"
@@ -630,7 +652,21 @@ def _coerce(spec: HotSetting, raw: Any) -> Any:
     if spec.key in ("alert_webhook_url", "alert_feishu_webhook_url",
                     "alert_slack_webhook_url"):
         _validate_webhook_urls(value)
+    if spec.key == "raccoon_renew_endpoint":
+        _validate_http_endpoint(value, spec.key)
     return value
+
+
+def _validate_http_endpoint(raw: str, key: str) -> None:
+    """校验可选的单个 http(s) 端点地址（允许内网与回环地址，由 admin 显式配置）。"""
+    entry = raw.strip()
+    if not entry:
+        return
+    parsed = urlparse(entry)
+    if parsed.scheme.lower() not in WEBHOOK_SCHEMES:
+        raise InvalidSetting(f"{key} 只支持 http/https，收到 {entry!r}")
+    if not (parsed.hostname or "").strip():
+        raise InvalidSetting(f"{key} 缺少主机名: {entry!r}")
 
 
 # 告警 webhook 只允许 http/https：地址由 admin 配置（受信边界），但仍不能是
@@ -786,6 +822,10 @@ class RuntimeSettings:
         # `ALERT_WEBHOOK_URL=file:///etc/passwd`（或内网地址）会绕过
         # `_coerce`/`_validate_webhook_urls`，只靠 httpx 运行时失败兜底。
         _validate_webhook_urls(str(getattr(base, "alert_webhook_url", "") or ""))
+        _validate_http_endpoint(
+            str(getattr(base, "raccoon_renew_endpoint", "") or ""),
+            "raccoon_renew_endpoint",
+        )
 
     # ------------------------------------------------------------- 覆盖层
 
@@ -1090,6 +1130,26 @@ class RuntimeSettings:
     @property
     def raccoon_max_concurrency(self) -> int:
         return int(self.get("raccoon_max_concurrency"))
+
+    @property
+    def raccoon_auto_claim_points_on_import(self) -> bool:
+        return bool(self.get("raccoon_auto_claim_points_on_import"))
+
+    @property
+    def raccoon_auto_refresh_enabled(self) -> bool:
+        return bool(self.get("raccoon_auto_refresh_enabled"))
+
+    @property
+    def raccoon_refresh_skew_hours(self) -> int:
+        return int(self.get("raccoon_refresh_skew_hours"))
+
+    @property
+    def raccoon_renew_endpoint(self) -> str:
+        return str(self.get("raccoon_renew_endpoint")).strip()
+
+    @property
+    def raccoon_renew_token(self) -> str:
+        return str(self.get("raccoon_renew_token")).strip()
 
     @property
     def miora_auto_media_enabled(self) -> bool:

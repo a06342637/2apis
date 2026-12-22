@@ -514,6 +514,8 @@ def create_router(services: Services) -> APIRouter:
             # 日志留一条，事后能回答「这号当时知不知道是灰区」
             logger.warning("导入 %s 凭证 %s：ToS 评级 %s —— %s",
                            provider_id, credential_id, risk.level, risk.reason)
+        if provider_id == "raccoon" and not merged:
+            services.pending_raccoon_onboard.add(credential_id)
         schedule_probe(credential_id)
         # 灵犀：同一浏览器登录新账号会顶掉旧会话。新号导入后顺手复探其它
         # 灵犀凭证——只有探测确认 401 才硬禁用，不用「新登录＝旧号必死」
@@ -1422,5 +1424,78 @@ def create_router(services: Services) -> APIRouter:
         # 账号切换后额度对应的是新账号，必须重探测而不是沿用旧值
         schedule_probe(credential_id)
         return {"switched": True}
+
+    @router.get("/api/credentials/{credential_id}/raccoon/tasks")
+    async def get_raccoon_tasks(credential_id: str,
+                                principal=Depends(principal_from_request)):
+        """查询小浣熊账号的三端新人积分任务状态（注册礼包 / 桌面端 / 移动端）。"""
+        require_operator(principal)
+        async with services.maintenance.slot(
+                credentials.provider_of(credential_id) or "", credential_id, "raccoon_tasks"):
+            provider, data = provider_for(
+                credential_id, "get_new_user_tasks",
+                error="credential does not support raccoon tasks")
+            with credential_scope(credential_id):
+                return await provider.get_new_user_tasks(data)
+
+    @router.post("/api/credentials/{credential_id}/raccoon/claim-points")
+    async def claim_raccoon_points(credential_id: str, payload: dict | None = None,
+                                   _csrf: None = Depends(csrf_protected),
+                                   principal=Depends(principal_from_request)):
+        """手动领取小浣熊新人三端积分（可单独指定 desktop_login / mobile_login，或默认全领）。"""
+        require_operator(principal)
+        body = payload or {}
+        raw_targets = body.get("targets")
+        targets: list[str] | None = None
+        if raw_targets is not None:
+            if not isinstance(raw_targets, list) or not raw_targets:
+                raise InvalidRequest("targets must be a non-empty list")
+            targets = [str(item).strip() for item in raw_targets if str(item).strip()]
+            if not targets:
+                raise InvalidRequest("targets must be a non-empty list")
+        async with services.maintenance.slot(
+                credentials.provider_of(credential_id) or "", credential_id, "raccoon_claim"):
+            provider, data = provider_for(
+                credential_id, "claim_new_user_points",
+                error="credential does not support raccoon point claim")
+            try:
+                with credential_scope(credential_id):
+                    result = await provider.claim_new_user_points(data, targets=targets)
+            except ValueError as error:
+                raise InvalidRequest(str(error)) from error
+        granted = int(result.get("granted_points") or 0)
+        logger.info("管理员 %s 手动领取小浣熊积分 %s（targets=%s，+%d）",
+                    principal.username, credential_id, targets or "all", granted)
+        if granted > 0:
+            schedule_probe(credential_id)
+        return result
+
+    @router.post("/api/credentials/{credential_id}/raccoon/exchange-code")
+    async def exchange_raccoon_code(credential_id: str, payload: dict,
+                                    _csrf: None = Depends(csrf_protected),
+                                    principal=Depends(principal_from_request)):
+        """使用桌面授权换码（authorization_code / 回调 URL）换取全新 30 天小浣熊凭证。"""
+        require_operator(principal)
+        raw_code = payload.get("code")
+        if not isinstance(raw_code, str) or not raw_code.strip():
+            raise InvalidRequest("请粘贴 authorization_code 或回调链接。")
+        async with (
+            services.maintenance.slot(
+                credentials.provider_of(credential_id) or "", credential_id, "refresh"),
+            credentials.edit_lock(credential_id),
+        ):
+            provider, data = provider_for(
+                credential_id, "exchange_authorization_code",
+                error="credential does not support authorization code exchange")
+            with credential_scope(credential_id):
+                updated = await provider.exchange_authorization_code(data, raw_code)
+            if not credentials.merge_login_credential(credential_id, updated):
+                raise InvalidRequest("当前账号已不存在。")
+        services.audit.record(actor=principal.username, action=ACTION_CREDENTIAL_IMPORT,
+                              target=credential_id, detail="上游 raccoon；来源 桌面授权换码")
+        logger.info("管理员 %s 通过桌面授权换码续签小浣熊凭证 %s",
+                    principal.username, credential_id)
+        schedule_probe(credential_id)
+        return {"ok": True}
 
     return router

@@ -37,7 +37,9 @@ class RefreshTask:
                  pacer: Pacer | None = None,
                  maintenance: MaintenanceQueue | None = None,
                  miora_auto_refresh_enabled: Callable[[], bool] | bool = True,
-                 miora_skew_seconds: Callable[[], int] | int = 0) -> None:
+                 miora_skew_seconds: Callable[[], int] | int = 0,
+                 raccoon_auto_refresh_enabled: Callable[[], bool] | bool = True,
+                 raccoon_skew_seconds: Callable[[], int] | int = 0) -> None:
         self._credentials = credentials
         self._providers = providers
         self._maintenance = maintenance
@@ -52,6 +54,16 @@ class RefreshTask:
             if callable(miora_skew_seconds)
             else (lambda: int(miora_skew_seconds))
         )
+        self._raccoon_auto_refresh_enabled = (
+            raccoon_auto_refresh_enabled
+            if callable(raccoon_auto_refresh_enabled)
+            else (lambda: bool(raccoon_auto_refresh_enabled))
+        )
+        self._raccoon_skew_seconds = (
+            raccoon_skew_seconds
+            if callable(raccoon_skew_seconds)
+            else (lambda: int(raccoon_skew_seconds))
+        )
         self._now = now or (lambda: int(time.time()))
         self._pacer = pacer
         self._rotations: set[asyncio.Task] = set()
@@ -60,6 +72,10 @@ class RefreshTask:
     def _skew_for(self, provider_id: str) -> int:
         if provider_id == "miora":
             custom = int(self._miora_skew_seconds())
+            if custom > 0:
+                return custom
+        if provider_id == "raccoon":
+            custom = int(self._raccoon_skew_seconds())
             if custom > 0:
                 return custom
         return self.skew_seconds
@@ -81,6 +97,9 @@ class RefreshTask:
                 report.skipped += 1
                 continue
             if candidate.provider == "miora" and not self._miora_auto_refresh_enabled():
+                report.skipped += 1
+                continue
+            if candidate.provider == "raccoon" and not self._raccoon_auto_refresh_enabled():
                 report.skipped += 1
                 continue
             provider = self._providers.get(candidate.provider)
@@ -158,7 +177,14 @@ class RefreshTask:
                 if data is None or self._stopping:
                     raise InvalidRequest("账号已移除或服务正在停止，请刷新页面。")
                 credential = provider.credential_from(data)
-                if (not credential.refresh_token
+                if provider_id == "raccoon":
+                    can_direct = getattr(provider, "can_direct_refresh", None)
+                    if not (callable(can_direct) and can_direct(data)):
+                        raise InvalidRequest(
+                            "纯 Token 小浣熊账号无法直接续签，请在「小浣熊账号」配置外部续签服务，"
+                            "或使用「重新提取 Key → 桌面授权换码」换新 30 天凭证。"
+                        )
+                elif (not credential.refresh_token
                         or not getattr(credential, "is_oauth", True)
                         or not getattr(credential, "dpop_private_jwk", True)):
                     raise InvalidRequest("当前凭证无法直接续签，请重新授权或粘贴新凭证。")
@@ -182,7 +208,10 @@ class RefreshTask:
         """由 run_once 的编辑锁保护，停机也先完成票据与凭证状态的同步写入。"""
         try:
             with credential_scope(credential_id):
-                refreshed = await provider.refresh(data)
+                if getattr(provider, "id", None) == "raccoon":
+                    refreshed = await provider.refresh(data, credential_id=credential_id)
+                else:
+                    refreshed = await provider.refresh(data)
         except UpstreamReloginRequired as error:
             logger.warning("refresh for %s needs re-login, disabling credential: %s",
                            credential_id, error_text(error))
@@ -241,4 +270,10 @@ def _needs_refresh(provider, data: dict, skew_seconds: int, now: int) -> bool:
         return False
     credential = builder(data)
     needs = getattr(credential, "needs_refresh", None)
-    return bool(needs(skew_seconds, now)) if callable(needs) else False
+    if not callable(needs):
+        return False
+    if getattr(provider, "id", None) == "raccoon":
+        ext_fn = getattr(provider, "has_external_renew", None)
+        ext = bool(ext_fn()) if callable(ext_fn) else False
+        return bool(needs(skew_seconds, now, external_renew=ext))
+    return bool(needs(skew_seconds, now))

@@ -660,21 +660,192 @@ async def test_checkin_uses_grant_even_when_balance_probe_fails(frozen_now):
     assert result.ok and result.credit == 300
 
 
-@pytest.mark.parametrize("rotated,uid", [("new-refresh", ""), ("", "same-account")])
-async def test_refresh_keeps_account_metadata_and_last_valid_refresh_token(rotated, uid):
+async def test_refresh_external_renew_and_password_and_error():
+    import base64
+    import json
+
     from tests.provider.raccoon.test_credential import BOX
 
-    class Client:
-        async def refresh_token(self, token):
-            assert token == "old-refresh"
-            return {"access_token": BOX, "refresh_token": rotated}
+    def make_jwt(sub: str, exp: int) -> str:
+        header = base64.urlsafe_b64encode(b'{"alg":"HS256"}').rstrip(b"=").decode()
+        payload = base64.urlsafe_b64encode(
+            json.dumps({"sub": sub, "exp": exp}).encode()).rstrip(b"=").decode()
+        return f"{header}.{payload}.sig"
 
-    provider = RaccoonProvider(client=Client())
-    previous = {**DATA, "refresh_token": "old-refresh", "uid": uid,
-                "phone": "1234", "password": "test-password"}
-    assert provider.credential_from(previous).needs_refresh(3, 2)
-    refreshed = await provider.refresh(previous)
-    assert refreshed == {"access_token": BOX, "refresh_token": rotated or "old-refresh",
-                         "uid": uid or "pu-01a", "nickname": DATA["nickname"],
-                         "expires_at": 1796391693, "phone": "1234",
-                         "password": "test-password"}
+    old_tok = make_jwt("pu-01a", 1796391693)
+    newer_tok = make_jwt("pu-01a", 1798983693)
+    other_uid_tok = make_jwt("pu-other", 1798983693)
+
+    class ExtClient:
+        def __init__(self, returned_tok: str, *, expect_bearer: str = "") -> None:
+            self.returned_tok = returned_tok
+            self.expect_bearer = expect_bearer
+            self.bound: list[tuple[str, str]] = []
+
+        async def request_external_renew(self, endpoint, *, payload, bearer_token, timeout):
+            assert endpoint == "http://127.0.0.1:9999/renew"
+            assert bearer_token == self.expect_bearer
+            assert timeout >= 5.0
+            return {"access_token": self.returned_tok}
+
+        async def bind_device(self, token, device_id):
+            self.bound.append((token, device_id))
+            return {}
+
+    provider = RaccoonProvider(
+        client=ExtClient(newer_tok, expect_bearer="secret"),
+        renew_endpoint=lambda: "http://127.0.0.1:9999/renew",
+        renew_token=lambda: "secret",
+        renew_timeout=lambda: 60.0,
+    )
+    previous = {**DATA, "access_token": old_tok, "uid": "pu-01a", "expires_at": 1796391693}
+    assert provider.has_external_renew() is True
+    assert provider.can_direct_refresh(previous) is True
+    refreshed = await provider.refresh(previous, credential_id="cred_1")
+    assert refreshed["access_token"] == newer_tok
+    assert refreshed["expires_at"] == 1798983693
+    assert len(provider.client.bound) == 1
+
+    # 无 uid 的新票跳过 bind_device
+    no_uid_client = ExtClient("opaque-new-token")
+    no_uid_provider = RaccoonProvider(
+        client=no_uid_client, renew_endpoint="http://127.0.0.1:9999/renew")
+    no_uid_refreshed = await no_uid_provider.refresh({"access_token": "opaque-old", "uid": ""})
+    assert no_uid_refreshed["access_token"] == "opaque-new-token" and no_uid_client.bound == []
+
+    # 外部续签返回相同/更旧 exp → 拒收（杜绝假续签）
+    stale_provider = RaccoonProvider(
+        client=ExtClient(old_tok), renew_endpoint="http://127.0.0.1:9999/renew")
+    with pytest.raises(UpstreamProtocolViolation, match="did not extend"):
+        await stale_provider.refresh(previous)
+
+    # 外部续签返回其他 uid → 拒收
+    wrong_uid_provider = RaccoonProvider(
+        client=ExtClient(other_uid_tok), renew_endpoint="http://127.0.0.1:9999/renew")
+    with pytest.raises(UpstreamProtocolViolation, match="another uid"):
+        await wrong_uid_provider.refresh(previous)
+
+    # 外部续签缺少 access_token 或凭证缺 token → 拒收
+    with pytest.raises(UpstreamProtocolViolation, match="missing token"):
+        await stale_provider.refresh({"access_token": ""})
+    empty_ext = RaccoonProvider(
+        client=ExtClient(""), renew_endpoint="http://127.0.0.1:9999/renew")
+    with pytest.raises(UpstreamProtocolViolation, match="missing access_token"):
+        await empty_ext.refresh(previous)
+
+    # 无外部服务但有 phone + password → 走无验证码 IAM 密码登录
+    class LoginClient:
+        async def login(self, phone, password):
+            assert phone == "13900000001" and password == "pass123456"
+            return {"access_token": BOX}
+
+        async def page_boot(self, token, device_id, *, bind=True):
+            return {}
+
+    pwd_provider = RaccoonProvider(client=LoginClient())
+    pwd_data = {**DATA, "phone": "13900000001", "password": "pass123456"}
+    assert pwd_provider.can_direct_refresh(pwd_data) is True
+    pwd_refreshed = await pwd_provider.refresh(pwd_data)
+    assert pwd_refreshed["access_token"] == BOX
+    assert pwd_refreshed["phone"] == "13900000001"
+    updated_secret = pwd_provider.set_login_secret(DATA, "13900000001", "pass123456")
+    assert updated_secret["phone"] == "13900000001" and updated_secret["password"] == "pass123456"
+
+    # 纯 Token 且未配置外部续签 → 明确报错
+    assert pwd_provider.can_direct_refresh(DATA) is False
+    with pytest.raises(UpstreamProtocolViolation, match="纯 Token"):
+        await pwd_provider.refresh(DATA)
+
+
+async def test_exchange_code_tasks_claim_and_default_nickname():
+    from tests.provider.raccoon.test_credential import BOX
+
+    class RichClient:
+        def __init__(self, *, fail_tasks: bool = False, user_info=None,
+                     exchange_tok: str = BOX) -> None:
+            self.fail_tasks = fail_tasks
+            self.user_info = user_info if user_info is not None else {}
+            self.exchange_tok = exchange_tok
+            self.bound = 0
+
+        async def exchange_authorization_code(self, code):
+            assert code == "auth-code-1"
+            return {"access_token": self.exchange_tok}
+
+        async def bind_device(self, token, device_id):
+            self.bound += 1
+            return {}
+
+        async def fetch_new_user_tasks(self, token):
+            if self.fail_tasks:
+                raise UpstreamHTTPError(500, b"")
+            return [
+                {"key": "register_pack", "status": "completed", "completed": True},
+                {"key": "desktop_login", "status": "completed", "completed": True},
+                {"key": "mobile_login", "status": "unfinished", "completed": False},
+            ]
+
+        async def grant_client_points(self, token, target):
+            return {
+                "key": target, "label": target, "display_name": target,
+                "granted": target == "desktop_login",
+                "already_claimed": target != "desktop_login",
+                "points": 3000 if target == "desktop_login" else 0,
+            }
+
+        async def visit(self, token):
+            if isinstance(self.user_info, Exception):
+                raise self.user_info
+            return self.user_info
+
+    client = RichClient(user_info={"phone": "13900009999", "uid": 8792842})
+    provider = RaccoonProvider(client=client)
+
+    exchanged = await provider.exchange_authorization_code(
+        {**DATA, "uid": "pu-01a"}, "office-raccoon://cb?code=auth-code-1")
+    assert exchanged["access_token"] == BOX and client.bound == 1
+
+    # 无 uid 换码跳过 bind_device
+    opaque_client = RichClient(exchange_tok="opaque-tok")
+    opaque_ex = await RaccoonProvider(client=opaque_client).exchange_authorization_code(
+        {"access_token": "old", "uid": ""}, "auth-code-1")
+    assert opaque_ex["access_token"] == "opaque-tok" and opaque_client.bound == 0
+
+    with pytest.raises(UpstreamProtocolViolation, match="authorization_code"):
+        await provider.exchange_authorization_code(DATA, "   ")
+
+    tasks = await provider.get_new_user_tasks(DATA)
+    assert len(tasks["tasks"]) == 3
+    with pytest.raises(UpstreamProtocolViolation, match="missing token"):
+        await provider.get_new_user_tasks({"access_token": ""})
+
+    claimed = await provider.claim_new_user_points(DATA)
+    assert claimed["granted_points"] == 3000 and len(claimed["results"]) == 2
+    assert len(claimed["tasks"]) == 3
+
+    with pytest.raises(UpstreamProtocolViolation, match="missing token"):
+        await provider.claim_new_user_points({"access_token": ""})
+    with pytest.raises(ValueError, match="empty"):
+        await provider.claim_new_user_points(DATA, targets=[])
+    with pytest.raises(ValueError, match="unsupported"):
+        await provider.claim_new_user_points(DATA, targets=["register_pack"])
+
+    # 领完后复查 tasks 失败被吞，不阻断领取结果
+    claim_no_refresh = await RaccoonProvider(
+        client=RichClient(fail_tasks=True)).claim_new_user_points(DATA, targets=["desktop_login"])
+    assert claim_no_refresh["granted_points"] == 3000 and claim_no_refresh["tasks"] == []
+
+    # 自动命名：已有 phone → 直接返回；visit 拿 phone → 返回；无 phone → uid；异常 → sub
+    phone_name = await provider.resolve_default_nickname({**DATA, "phone": "18800001111"})
+    assert phone_name == "18800001111"
+    assert await provider.resolve_default_nickname(DATA) == "13900009999"
+    assert await RaccoonProvider(
+        client=RichClient(user_info={"uid": 8182947})).resolve_default_nickname(DATA) == "8182947"
+    assert await RaccoonProvider(
+        client=RichClient(user_info={})).resolve_default_nickname(
+        {"access_token": "tok", "uid": ""}) == ""
+    assert await RaccoonProvider(
+        client=RichClient(user_info=UpstreamHTTPError(500, b""))).resolve_default_nickname(
+        {**DATA, "uid": "pu-fallback"}) == "pu-fallback"
+    assert await RaccoonProvider(client=RichClient()).resolve_default_nickname(
+        {"access_token": "", "uid": "u-empty"}) == "u-empty"
