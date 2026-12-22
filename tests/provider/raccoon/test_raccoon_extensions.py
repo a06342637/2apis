@@ -359,6 +359,12 @@ async def test_raccoon_admin_endpoints_and_merge_preserves_login_secret():
                 )
                 assert invalid_target.status_code == 400
 
+                # 缺省 targets → 桌面+移动端全部领取
+                all_resp = await client.post(
+                    f"/api/credentials/{cid}/raccoon/claim-points", json={})
+                assert all_resp.status_code == 200
+                assert all_resp.json()["granted_points"] == 3000
+
                 desktop_resp = await client.post(
                     f"/api/credentials/{cid}/raccoon/claim-points",
                     json={"targets": ["desktop_login"]},
