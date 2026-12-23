@@ -9,6 +9,15 @@ export type ReleaseNote = {
 // Add one entry for every Neon2API release. Grouping and ordering are derived from the version.
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: "0.1.71", title: "P1 核心引擎、流式收尾、协议清洗与错误分类修复",
+    categories: ["稳定性", "协议兼容", "调度", "统计"],
+    changes: [
+      "流式未走到终态截断时改发出口 error 帧（truncated_stream）不再伪造 stop；修复保活心跳与上游帧同时就绪时吞心跳竞态；异常 finish_reason 按失败记账且零冷却；流内 retry_at 复用可注入时钟。",
+      "用量与响应防污染：usage/credit 拒绝负数与 NaN/Inf，Responses 用量排除 bool；非流式聚合用后续分片补齐工具名，Chat 出口 choice 补 logprobs: null；出站自动剥离 store/prompt_cache_retention 并清洗 tools 中非法正则/NUL；Gemini /v1beta 纳入访问日志。",
+      "新增 ErrKind.UPSTREAM_SERVER / ENDPOINT / IMAGE_FORMAT 零惩罚分类与图片 MIME 白名单拦截；冷却期重复 RESTRICTED 不再二次升级退避，渠道级整批暂停要求全池可用号全中招且小浣熊降为 1h；失败归因排除 client_disconnect、内容拒绝独立 content_rejected 不占成功率分母、非白名单 error_type 首次告警。",
+    ],
+  },
+  {
     version: "0.1.70", title: "P0 稳定性与安全修复：SQLite 只读池、FD 泄漏回收、跨 Context 崩溃与白名单越权修复",
     categories: ["稳定性", "安全", "数据库"],
     changes: [

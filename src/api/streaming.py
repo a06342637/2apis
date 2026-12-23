@@ -92,18 +92,20 @@ async def with_keepalive(frames: AsyncIterator[bytes],
             ticker = asyncio.ensure_future(asyncio.sleep(interval))
             done, _ = await asyncio.wait({pending, ticker},
                                          return_when=asyncio.FIRST_COMPLETED)
-            if pending in done:
+            pending_ready = pending in done
+            ticker_ready = ticker in done
+            # 两个任务同时就绪时先发心跳、再处理就绪的帧：避免上游憋满整个
+            # interval 恰好出帧时把这一拍心跳吞掉。
+            if ticker_ready:
                 ticker.cancel()
+                yield keepalive_frame
+            if pending_ready:
                 try:
                     frame = pending.result()
                 except StopAsyncIteration:
                     return
                 pending = None
                 yield frame
-                continue
-            # 定时器先到：上游暂无输出 → 发心跳，保留 pending 继续等
-            ticker.cancel()
-            yield keepalive_frame
     finally:
         # 客户端断开 / 生成器关闭：清掉在途任务，避免 "Task was destroyed"。
         # cancel() 只是「请求取消」，必须 await 到任务真正结束再退出——否则

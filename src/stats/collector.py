@@ -23,7 +23,7 @@ from typing import Any
 from ..pricing import PriceTable, estimate_cost_usd, to_cny
 from ..request_context import get_api_key_id, get_request_id
 from .groups import decode_group_attribution, event_group_attribution
-from .query import row_speed
+from .query import CONTENT_REJECTED_ERROR_TYPE, not_non_upstream_sql, row_speed
 
 logger = logging.getLogger(__name__)
 
@@ -92,14 +92,16 @@ CONTROLLED_ERROR_TYPES = frozenset({
     #   truncated_stream             — 流正常关闭但没走到终态（不冷却凭证，只留痕）
     "client_disconnect", "credential_unavailable",
     "account_restricted",
-    "invalid_request", "service_paused", "model_not_found", "no_healthy_credential",
-    "model_unavailable", "context_overflow", "model_capability",
+    "invalid_request", "service_paused", "model_not_found", "upstream_blocked",
+    "no_healthy_credential",
+    "model_unavailable", "context_overflow", "model_capability", "image_format",
     "rate_limit", "upstream_error", "upstream_protocol", "upstream_timeout",
-    "network_error",
+    "network_error", "endpoint_rate_limited",
     "upstream_upload_timeout", "upstream_first_event_timeout", "upstream_idle_timeout",
     "upstream_upload_repeat", "upstream_upload_too_large",
     "upstream_tool_blocked", "upstream_invalid_tool_response", "upstream_incomplete_response",
     "upstream_empty_response", "truncated_stream",
+    "unclassified_error", "content_rejected",
 })
 MAX_MODEL_LENGTH = 64
 
@@ -114,8 +116,23 @@ def _safe_model(model: Any) -> str:
     return model
 
 
-def _normalize_error_type(value: Any) -> str | None:
-    return value if isinstance(value, str) and value in CONTROLLED_ERROR_TYPES else None
+#: 非白名单 `error_type` 的告警去重集合，按 `(provider, value)` 每进程只告警一次（COD-106）。
+_UNCONTROLLED_ERROR_TYPE_WARNED: set[tuple[Any, Any]] = set()
+
+
+def _normalize_error_type(value: Any, *, provider: Any = None) -> str | None:
+    """白名单外的取值归一为 None（fail-open），并每进程告警一次。"""
+    if isinstance(value, str) and value in CONTROLLED_ERROR_TYPES:
+        return value
+    if value is not None:
+        key = (provider, value)
+        if key not in _UNCONTROLLED_ERROR_TYPE_WARNED:
+            _UNCONTROLLED_ERROR_TYPE_WARNED.add(key)
+            logger.warning(
+                "非白名单 error_type 已归一为 None（provider=%r, value=%r）；"
+                "调用点可能拼错了 CONTROLLED_ERROR_TYPES 里的枚举词",
+                provider, value)
+    return None
 
 
 @dataclass(slots=True)
@@ -285,7 +302,7 @@ class StatsCollector:
             credential_id=credential_id,
             model=safe_model,
             ok=bool(ok),
-            error_type=_normalize_error_type(error_type),
+            error_type=_normalize_error_type(error_type, provider=provider),
             input_tokens=_int_or_none(input_tokens),
             output_tokens=_int_or_none(output_tokens),
             reasoning_tokens=_int_or_none(reasoning_tokens),
@@ -475,6 +492,7 @@ class StatsCollector:
     @staticmethod
     def _bump_hourly(conn, event: UsageEvent) -> None:
         """把一条明细增量累加进所属小时行（同 key 则累加，不存在则插入）。"""
+        req_inc = 0 if event.error_type == CONTENT_REJECTED_ERROR_TYPE else 1
         conn.execute(
             """
             INSERT INTO usage_hourly (hour_utc, username, provider, model, requests, ok_count,
@@ -483,9 +501,9 @@ class StatsCollector:
                                       credit_sum, credit_known, credit_estimated_known,
                                       cost_usd_sum, cost_cny_sum, cost_known,
                                       latency_sum, ttfb_sum)
-            VALUES (?,?,?,?,1,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(hour_utc, username, provider, model) DO UPDATE SET
-                requests = requests + 1,
+                requests = requests + excluded.requests,
                 ok_count = ok_count + excluded.ok_count,
                 input_tokens = input_tokens + excluded.input_tokens,
                 output_tokens = output_tokens + excluded.output_tokens,
@@ -504,7 +522,7 @@ class StatsCollector:
             # NULL 一律折成 0 参与累加：列定义是 NOT NULL DEFAULT 0，
             # `x + NULL` 会交出 NULL，把整行污染掉
             ((event.ts // 3600) * 3600, event.username, event.provider, event.model,
-             int(event.ok),
+             req_inc, int(event.ok),
              event.input_tokens or 0, event.output_tokens or 0,
              event.reasoning_tokens or 0,
              event.cached_tokens or 0,
@@ -536,10 +554,10 @@ class StatsCollector:
         比例的请求因上游失败掉」，中断请求属于被观测的总体，把它从分母剔掉
         会让样本量凭空变小、更容易被少数上游错误顶过阈值。
         """
+        upstream_only = not_non_upstream_sql()
         row = self._db.connect().execute(
             "SELECT COUNT(*) AS requests, "
-            "COALESCE(SUM(CASE WHEN ok = 0 "
-            "AND COALESCE(error_type, '') <> 'client_disconnect' "
+            f"COALESCE(SUM(CASE WHEN ok = 0 AND {upstream_only} "
             "THEN 1 ELSE 0 END), 0) AS failed "
             "FROM usage_events WHERE ts >= ?", (since,)).fetchone()
         return int(row["requests"] or 0), int(row["failed"] or 0)
@@ -650,7 +668,8 @@ class StatsCollector:
                                           cost_usd_sum, cost_cny_sum, cost_known,
                                           latency_sum, ttfb_sum)
                 SELECT (ts / 3600) * 3600 AS hour_utc, username, provider, model,
-                       COUNT(*), SUM(ok),
+                       COUNT(*) - SUM(CASE WHEN error_type = 'content_rejected' THEN 1 ELSE 0 END),
+                       SUM(ok),
                        COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0),
                        COALESCE(SUM(reasoning_tokens), 0),
                        COALESCE(SUM(cached_tokens), 0),

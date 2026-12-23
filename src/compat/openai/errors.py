@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import time
+from collections.abc import Callable
 from typing import Any
 
 from ...engine.sse import SSE_DONE, format_openai_frame
@@ -45,12 +47,27 @@ class UpstreamStreamError(Exception):
     SSE 流里，走的正是这条路。
     """
 
-    def __init__(self, event: Event) -> None:
+    def __init__(self, event: Event, now: Callable[[], int | float] | None = None) -> None:
         super().__init__(event.error_message or "upstream stream error")
         self.event = event
+        # 时钟来源可注入，缺省走 time.time()，保证流内 retry_at 与 HTTP 路径同基准。
+        self._now = now
 
     def kind(self) -> ErrKind:
         return event_error_kind(self.event)
+
+    @property
+    def retry_at(self) -> int | None:
+        """把流内 error 事件携带的恢复提示换算为 epoch 秒（COD-315）。"""
+        if self.event.retry_at is not None:
+            return self.event.retry_at
+        seconds = self.event.retry_after_seconds
+        if not isinstance(seconds, (int, float)) or isinstance(seconds, bool):
+            return None
+        if seconds <= 0:
+            return None
+        base = self._now() if self._now is not None else time.time()
+        return int(base + seconds)
 
 
 def error_payload(message: str, code: str, status: int) -> dict[str, Any]:

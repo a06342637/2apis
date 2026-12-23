@@ -9,6 +9,7 @@ Zen / Kilo 是标准 OpenAI SSE；CodeBuddy 与 Qoder 的内层 chunk 也是 Ope
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Callable
 from typing import Any
 
@@ -55,8 +56,10 @@ def is_blank_tool_call(tc: dict[str, Any]) -> bool:
 
 
 def _opt_int(value: Any) -> int | None:
-    """整数取值：非 int / bool 一律 None（绝不把「未上报」量化成 0）。"""
-    return value if isinstance(value, int) and not isinstance(value, bool) else None
+    """整数取值：非 int / bool 或负数一律 None（绝不把「未上报」量化成 0）。"""
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return None
 
 
 def details_int(raw: dict[str, Any], details_key: str, key: str) -> int | None:
@@ -64,11 +67,11 @@ def details_int(raw: dict[str, Any], details_key: str, key: str) -> int | None:
 
     OpenAI 惯例把 `cached_tokens` / `reasoning_tokens` 放在 details 里（未命中时
     报 0，是有效值而非缺失），顶层只是兼容形状。details 值非法（非数值 /
-    bool）时回落顶层，仍缺则 None。
+    bool / 负数）时回落顶层，仍缺则 None。
     """
     details = raw.get(details_key)
-    value = details.get(key) if isinstance(details, dict) else None
-    if isinstance(value, int) and not isinstance(value, bool):
+    value = _opt_int(details.get(key)) if isinstance(details, dict) else None
+    if value is not None:
         return value
     return _opt_int(raw.get(key))
 
@@ -94,14 +97,19 @@ def usage_from_openai(
         if cached is None:
             cached = _opt_int(raw.get(key))
     credit_value = raw.get("credit") if credit else None
+    parsed_credit: float | None = None
+    if (isinstance(credit_value, (int, float))
+            and not isinstance(credit_value, bool)):
+        candidate = float(credit_value)
+        # 非有限（NaN / Infinity）或负值不可信，按未上报处理，不中断请求。
+        if math.isfinite(candidate) and candidate >= 0:
+            parsed_credit = candidate
     return Usage(
         input_tokens=_opt_int(raw.get("prompt_tokens")),
         output_tokens=_opt_int(raw.get("completion_tokens")),
         reasoning_tokens=details_int(raw, "completion_tokens_details", "reasoning_tokens"),
         cached_tokens=cached,
-        credit=(float(credit_value)
-                if isinstance(credit_value, (int, float))
-                and not isinstance(credit_value, bool) else None),
+        credit=parsed_credit,
     )
 
 

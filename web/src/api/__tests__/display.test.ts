@@ -555,4 +555,19 @@ describe("display helpers", () => {
     // 抓取失败不是「上游挂了」，不该抢真实故障的红色
     expect(upstreamLevelTone("unknown")).toBe("muted");
   });
+
+  it("失败归因枚举 USAGE_ERROR_LABEL 与后端 CONTROLLED_ERROR_TYPES 双向同步", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { resolve } = await import("node:path");
+    const { USAGE_ERROR_LABEL } = await import("../display");
+    const src = readFileSync(
+      resolve(__dirname, "../../../../src/stats/collector.py"),
+      "utf-8",
+    );
+    const block = src.match(/CONTROLLED_ERROR_TYPES\s*=\s*frozenset\(\{([\s\S]*?)\}\)/);
+    expect(block).not.toBeNull();
+    const backend = [...block![1].matchAll(/"([a-z0-9_]+)"/g)].map((m) => m[1]).sort();
+    const frontend = Object.keys(USAGE_ERROR_LABEL).sort();
+    expect(frontend).toEqual(backend);
+  });
 });

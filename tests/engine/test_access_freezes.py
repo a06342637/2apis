@@ -84,7 +84,7 @@ async def test_threshold_zero_only_records_and_does_not_rotate(tmp_path):
     assert provider.calls == 1                       # 没有换号重试
     assert freezes.count(subject="alice", provider="trae") == 1
     assert freezes.is_frozen(subject="alice", provider="trae", threshold=0) is False
-    assert tuple(_usage_row(db)) == (0, "invalid_request", "trae")
+    assert tuple(_usage_row(db)) == (0, "content_rejected", "trae")
     candidate = credentials.candidates(providers=["trae"])[0]
     assert candidate.cooling_until is None and candidate.err_count == 0
     db.close()
@@ -177,7 +177,7 @@ async def test_freeze_record_failure_does_not_break_response(tmp_path, monkeypat
     monkeypatch.setattr(freezes, "record_hit", _boom)
     with pytest.raises(ContentRejected):
         await executor.complete(_request(), username="alice")
-    assert tuple(_usage_row(db)) == (0, "invalid_request", "trae")
+    assert tuple(_usage_row(db)) == (0, "content_rejected", "trae")
     db.close()
 
 
@@ -191,7 +191,7 @@ async def test_content_rejection_without_freeze_repo(tmp_path):
         stats=StatsCollector(db)))
     with pytest.raises(ContentRejected):
         await executor.complete(_request(), username="alice")
-    assert tuple(_usage_row(db)) == (0, "invalid_request", "trae")
+    assert tuple(_usage_row(db)) == (0, "content_rejected", "trae")
     db.close()
 
 
