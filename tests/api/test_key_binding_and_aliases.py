@@ -19,6 +19,7 @@ from src.db.groups import CredentialGroupRepository
 from src.db.migrate import apply_schema
 from src.db.repo import CredentialRepository
 from src.engine.executor import Executor, ExecutorDeps
+from src.engine.model_resolver import ModelTarget
 from src.engine.scheduler import Candidate, Scheduler
 from src.main import build_app
 from src.provider.base import Model, Quota
@@ -405,3 +406,18 @@ async def test_preflight_miora_validate_only_runs_for_miora_only_model_under_mul
             provider_binding="miora" if miora_ids else "miora,codearts",
             validate_only=True,
         )
+
+
+def test_apply_binding_unknown_model_keeps_full_multiselect_binding():
+    """多选白名单 + 目录非空但模型未命中目录时，保留全部白名单渠道而非误拒。"""
+    executor = Executor(ExecutorDeps(
+        providers={},
+        credentials=SimpleNamespace(),
+        scheduler=Scheduler(),
+        default_model="glm-5.3",
+        model_aliases={"codearts": {"glm-5.3": "glm-5.3"}},
+    ))
+    target = ModelTarget(model="unlisted-model", providers=("codearts", "miora"), forced=False)
+    narrowed = executor._apply_binding(target, "codearts,miora")
+    assert narrowed == ModelTarget(
+        model="unlisted-model", providers=("codearts", "miora"), forced=True)

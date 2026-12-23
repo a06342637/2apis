@@ -319,8 +319,10 @@ def create_router(services: Services) -> APIRouter:
         binding = _parse_binding(payload.get("provider_binding"))
         allowed_ips = _parse_allowed_ips(payload.get("allowed_ips"))
         allowed_models = _parse_allowed_models(payload.get("allowed_models"))
+        raw_aliases = payload.get("model_aliases")
         model_aliases = _parse_model_aliases(
-            payload.get("model_aliases"), _known_model_keys(services))
+            raw_aliases,
+            _known_model_keys(services) if str(raw_aliases or "").strip() else None)
         expires_at = _parse_expires_at(payload.get("expires_at"))
         quota = _parse_quota(payload.get("quota"))
         account_ids = _parse_credential_ids(payload.get("credential_ids", []))
@@ -451,7 +453,8 @@ def create_router(services: Services) -> APIRouter:
                 f"不可编辑的字段: {', '.join(unknown)}"
                 f"（可编辑: {', '.join(EDITABLE_COLUMNS)}；"
                 "配额请用 PUT /api/api-keys/{key_id}/quota）")
-        known = _known_model_keys(services) if "model_aliases" in payload else None
+        known = (_known_model_keys(services)
+                 if str(payload.get("model_aliases") or "").strip() else None)
         changes = {
             field: (
                 _parse_model_aliases(payload[field], known)

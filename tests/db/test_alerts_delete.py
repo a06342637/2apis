@@ -2,7 +2,7 @@
 
 import pytest
 
-from src.db.migrate import apply_schema, schema_version
+from src.db.migrate import SCHEMA_VERSION, apply_schema, schema_version
 from src.db.repo import AlertRepository
 
 
@@ -49,7 +49,7 @@ def test_delete_column_legacy_migration_is_idempotent(memory_repo, version):
     conn.execute("INSERT INTO alert_events(id, ts, rule, severity, scope, message) "
                  "VALUES ('legacy', 100, 'pool_empty', 'critical', 'pool', 'old')")
     apply_schema(conn)
-    assert schema_version(conn) == 51
+    assert schema_version(conn) == SCHEMA_VERSION
     row = conn.execute("SELECT * FROM alert_events WHERE id='legacy'").fetchone()
     assert row["deleted_at"] is None and row["read_at"] is None
     conn.execute("UPDATE alert_events SET deleted_at=200, read_at=150 WHERE id='legacy'")
