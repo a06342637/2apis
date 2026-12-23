@@ -128,9 +128,15 @@ class CodeBuddyTools:
                                    timeout=SEARCH_TIMEOUT_SECONDS)
         data = _envelope(payload)
         results = data.get("results")
+        items: list[dict[str, Any]] = []
+        for item in results or []:
+            if not isinstance(item, dict):
+                continue
+            date = item.get("date")
+            items.append({**item, "date": date if isinstance(date, str) else None})
         return {
             "provider": data.get("provider") or "",
-            "results": [item for item in (results or []) if isinstance(item, dict)],
+            "results": items,
             "total_results": data.get("total_results") or 0,
             "response_time_ms": data.get("response_time_ms") or 0,
         }

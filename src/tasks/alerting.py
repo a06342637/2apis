@@ -262,6 +262,9 @@ def evaluate_alerts(
     dead_channels: list[dict[str, Any]] | None = None,
     checkin_failures: list[dict[str, Any]] | None = None,
     checkin_fail_min_streak: int = 0,
+    credit_expiries: list[dict[str, Any]] | None = None,
+    credit_expiry_window_seconds: int = 0,
+    now: int = 0,
 ) -> list[Alert]:
     """按四类规则把信号快照判成告警列表（纯函数，不碰 IO）。
 
@@ -427,6 +430,39 @@ def evaluate_alerts(
             pii=(nickname,) if nickname else (),
         ))
 
+    if credit_expiry_window_seconds > 0:
+        deadline = now + credit_expiry_window_seconds
+        for row in credit_expiries or ():
+            ladder = row.get("quota_expiry_ladder")
+            if not ladder:
+                continue
+            credential_id = str(row.get("id") or "")
+            nickname = str(row.get("nickname") or "")
+            provider = str(row.get("provider") or "")
+            tiers: dict[int, list[tuple[int, float]]] = {}
+            for expiring_at, amount in ladder:
+                if amount <= 0 or not (now < expiring_at <= deadline):
+                    continue
+                tiers.setdefault(int(expiring_at), []).append(
+                    (int(expiring_at), float(amount)))
+            for tier, entries in sorted(tiers.items()):
+                remaining = sum(amount for _at, amount in entries)
+                label = nickname or credential_id
+                when = time.strftime("%Y-%m-%d %H:%M", time.localtime(tier))
+                alerts.append(Alert(
+                    rule="credit_expiring", severity=SEVERITY_WARNING,
+                    scope=f"{credential_id}:{tier}",
+                    message=(f"凭证「{label}」有 {remaining:g} 积分/额度"
+                             f"将在 {when} 到期"),
+                    detail={"credential_id": credential_id,
+                            "provider": provider, "nickname": nickname,
+                            "expires_at": tier, "expiring_at": tier,
+                            "remaining": round(remaining, 6),
+                            "entries": [{"expires_at": at, "remaining": amount}
+                                        for at, amount in entries]},
+                    pii=(nickname,) if nickname else (),
+                ))
+
     return alerts
 
 
@@ -459,6 +495,7 @@ class AlertTask:
         pool_ready_min: Callable[[], int] = lambda: 1,
         task_failures: Callable[[], int] = lambda: 3,
         token_expiry_hours: Callable[[], int] = lambda: 1,
+        credit_expiry_window_seconds: Callable[[], int] = lambda: 36 * 3600,
         token_expiry_cooldown_hours: Callable[[], int] = lambda: 24,
         error_rate_threshold: Callable[[], float] = lambda: 0.5,
         error_rate_min_requests: Callable[[], int] = lambda: 20,
@@ -493,6 +530,7 @@ class AlertTask:
         self._pool_ready_min = pool_ready_min
         self._task_failures = task_failures
         self._token_expiry_hours = token_expiry_hours
+        self._credit_expiry_window_seconds = credit_expiry_window_seconds
         self._token_expiry_cooldown_hours = token_expiry_cooldown_hours
         self._error_rate_threshold = error_rate_threshold
         self._error_rate_min_requests = error_rate_min_requests
@@ -574,6 +612,9 @@ class AlertTask:
         budget_cny = max(0.0, self._budget_cny())
         budget_spent = (self._stats.window_cost(since=month_start(now))[0]
                         if budget_cny > 0 else 0.0)
+        credit_window = max(0, self._credit_expiry_window_seconds())
+        credit_expiries = (self._credentials.expiry_ladders()
+                           if credit_window > 0 else [])
         alerts = evaluate_alerts(
             pool=self._credentials.pool_counts(now),
             pool_ready_min=self._pool_ready_min(),
@@ -593,6 +634,9 @@ class AlertTask:
             dead_channels=dead_channels,
             checkin_failures=checkin_failures,
             checkin_fail_min_streak=fail_min_streak,
+            credit_expiries=credit_expiries,
+            credit_expiry_window_seconds=credit_window,
+            now=now,
         )
         return await self._dispatch(alerts, now)
 

@@ -515,7 +515,7 @@ describe("CredentialsPage", () => {
     mockFetch({
       "/checkin-events": { events: [] },
       "/api/credentials": listBody([
-        makeCredential({ id: "cred_1", provider: "codebuddy_intl" }),
+        makeCredential({ id: "cred_1", provider: "zen" }),
         makeCredential({ id: "cred_2", provider: "codebuddy" }),
       ]),
     });
@@ -523,7 +523,7 @@ describe("CredentialsPage", () => {
     await settle();
     await expandCredentialGroups();
 
-    // codebuddy_intl 渠道侧无签到活动 → 不提供入口
+    // zen 无签到接口 → 不提供入口
     await userEvent.click(screen.getByTestId("actions-cred_1"));
     expect(screen.queryByRole("menuitem", { name: "签到记录" })).not.toBeInTheDocument();
     await userEvent.keyboard("{Escape}");

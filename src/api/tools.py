@@ -108,6 +108,17 @@ def _admit_quota(services: Services, principal: ApiKeyPrincipal) -> Lease:
     return _CombinedLease(lease, user_lease)
 
 
+def _with_dates(result: dict[str, Any]) -> dict[str, Any]:
+    """搜索结果条目统一带 `date`（string | null），兼容 DSH 响应校验。"""
+    items: list[dict[str, Any]] = []
+    for item in result.get("results") or []:
+        if not isinstance(item, dict):
+            continue
+        date = item.get("date")
+        items.append({**item, "date": date if isinstance(date, str) else None})
+    return {**result, "results": items}
+
+
 def create_router(services: Services) -> APIRouter:
     router = APIRouter()
     executor = services.executor
@@ -163,17 +174,19 @@ def create_router(services: Services) -> APIRouter:
         except QuotaExceeded as error:
             return quota_exceeded_response(error)
         try:
-            return await _call(lambda provider, data: provider.search_web(
+            result = await _call(lambda provider, data: provider.search_web(
                 data, query=query, max_results=max_results,
                 allowed_domains=_optional_domains(body, "allowed_domains"),
                 blocked_domains=_optional_domains(body, "blocked_domains"),
                 freshness=freshness), principal)
+            return _with_dates(result)
         except ToolRejected as error:
             return _rejection(error)
         finally:
             lease.release()
 
     @router.post("/v1/fetch")
+    @router.post("/v1/tools/fetch")
     async def fetch_url(request: Request,
                         principal: ApiKeyPrincipal = Depends(api_key_user)):
         """网页抓取：`{url, prompt?, max_length?}` → `{url, content, content_type}`。"""

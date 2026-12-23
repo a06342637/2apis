@@ -158,6 +158,8 @@ class UsageEvent:
     request_id: str | None
     api_key_id: str | None
     group_attribution: str | None = None
+    #: 发出请求时的输入 token 估算（与上游真实 input_tokens 的比值做压缩校准）
+    input_tokens_estimate: float | None = None
 
 
 class StatsCollector:
@@ -245,6 +247,7 @@ class StatsCollector:
         credit_estimated: bool = False,
         latency_ms: int | None = None,
         ttfb_ms: int | None = None,
+        input_tokens_estimate: float | None = None,
         now: int | None = None,
     ) -> None:
         """写入单条脱敏明细。
@@ -262,7 +265,8 @@ class StatsCollector:
             input_tokens=input_tokens, output_tokens=output_tokens,
             reasoning_tokens=reasoning_tokens, cached_tokens=cached_tokens,
             credit=credit, credit_estimated=credit_estimated,
-            latency_ms=latency_ms, ttfb_ms=ttfb_ms, now=now,
+            latency_ms=latency_ms, ttfb_ms=ttfb_ms,
+            input_tokens_estimate=input_tokens_estimate, now=now,
         )
         if not event.ok and event.error_type is not None:
             key = (event.provider, event.error_type)
@@ -286,6 +290,7 @@ class StatsCollector:
         credit_estimated: bool = False,
         latency_ms: int | None = None,
         ttfb_ms: int | None = None,
+        input_tokens_estimate: float | None = None,
         now: int | None = None,
     ) -> UsageEvent:
         """把一次调用的入参规整成待写事件（脱敏/归一/定成本都在这里）。"""
@@ -322,6 +327,7 @@ class StatsCollector:
             # 无 Key 归属 → None（该列可空，语义=未归属）。
             api_key_id=get_api_key_id(),
             group_attribution=event_group_attribution(credential_id),
+            input_tokens_estimate=_float_or_none(input_tokens_estimate),
         )
 
     def _submit(self, event: UsageEvent) -> None:
@@ -389,14 +395,14 @@ class StatsCollector:
                     "INSERT INTO usage_events (id, ts, username, provider, credential_id, model, "
                     "ok, error_type, input_tokens, output_tokens, reasoning_tokens, cached_tokens, "
                     "credit, credit_estimated, cost_usd, cost_cny, latency_ms, ttfb_ms, "
-                    "request_id, api_key_id, group_attribution) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "request_id, api_key_id, group_attribution, input_tokens_estimate) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (event.id, event.ts, event.username, event.provider, event.credential_id,
                      event.model, int(event.ok), event.error_type, event.input_tokens,
                      event.output_tokens, event.reasoning_tokens, event.cached_tokens,
                      event.credit, int(event.credit_estimated), event.cost_usd, event.cost_cny,
                      event.latency_ms, event.ttfb_ms, event.request_id, event.api_key_id,
-                     event.group_attribution),
+                     event.group_attribution, event.input_tokens_estimate),
                 )
                 # 当前小时增量累加：总览/图表都读小时表，不能等 5 分钟一轮的
                 # retention rollup 才可见（否则刚发生的请求统计页面显示 0）。

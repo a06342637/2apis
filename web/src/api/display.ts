@@ -318,6 +318,7 @@ export const ALERT_RULE_LABEL: Record<string, string> = {
   budget: "当月成本预算",
   channel_dead: "渠道零成功",
   checkin_failing: "连续签到失败",
+  credit_expiring: "积分即将到期",
 };
 
 /** detail 是后端原样存储的 JSON 字符串；坏数据按空对象处理，别让一条脏记录崩整页。 */
@@ -378,7 +379,8 @@ export function alertScopeLabel(
     case "task_failed":
       return detailText(detail, "name") || alert.scope;
     case "token_expiring":
-    case "checkin_failing": {
+    case "checkin_failing":
+    case "credit_expiring": {
       const nickname = detailText(detail, "nickname");
       if (!nickname) return credentialFallbackLabel(alert.scope);
       const provider = detailText(detail, "provider");

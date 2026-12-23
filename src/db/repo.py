@@ -1489,6 +1489,16 @@ class CredentialRepository:
                             "token_expires_at": expires_at})
         return out
 
+    def expiry_ladders(self) -> list[dict[str, Any]]:
+        """列出未硬禁用凭证的到期阶梯（`credit_expiring` 告警数据源）。"""
+        rows = self._db.connect().execute(
+            "SELECT id, provider, nickname, quota_expiry_ladder FROM credentials "
+            "WHERE disabled = 0").fetchall()
+        return [{"id": row["id"], "provider": row["provider"],
+                 "nickname": row["nickname"] or "",
+                 "quota_expiry_ladder": _ladder_value(row["quota_expiry_ladder"])}
+                for row in rows]
+
 
 class ApiKeyRepository:
     def __init__(self, db, cipher: CredentialCipher | None = None) -> None:

@@ -69,6 +69,7 @@ from ..request_context import (
 from ..stats.query import CONTENT_REJECTED_ERROR_TYPE
 from . import privacy
 from .affinity import resolve_explicit
+from .compress import estimate_messages
 from .context_stream import ContextBoundIterator
 from .continuation import ContinuationStream
 from .model_resolver import (
@@ -428,6 +429,8 @@ class ExecutorDeps:
     # 流式空闲超时（秒）：**已出帧**后上游长时间不再吐数据，只能以错误帧收尾
     # （半截输出不可回滚）。≤0 关闭（默认）。标量或零参 callable（热更）
     stream_idle_timeout_seconds: Any = 0
+    # 按 model / model|effort 覆盖的流式空闲超时映射（标量或零参 callable）
+    model_idle_timeout_overrides: Any | None = None
     # 短冷却「等待续上」（秒）：全池都在短冷却、没有任何立即可用候选时，若
     # 最短的剩余冷却 ≤ 该值则等它到期后重取一次（而不是直接 503）。等待期间
     # 不占在途租约，也不消耗轮换预算。≤0 关闭（默认）。标量或零参 callable
@@ -1605,12 +1608,14 @@ class Executor:
             payload = self._redact_payload(payload, provider_id)
             payload = sanitize_tool_patterns(payload, channel=provider_id or "-")
             payload = strip_client_hint_fields(payload, channel=provider_id or "-")
+            outbound_effort = self._outbound_effort(provider_id, payload)
             image_error = self._unsupported_image_error(payload, provider_id)
             if image_error is not None:
                 raise _ModelExhausted(str(image_error), "invalid_request")
             # 前缀诊断报告压缩后的载荷（见 _debug_prefix）：压缩每轮裁一条
             # 就会让上游只能命中 system 段，这里记录的就是上游实际看到的前缀
             self._debug_prefix(credential_id, provider_id, target.model, payload)
+            state.input_estimate = _payload_input_estimate(payload)
             # 显式持有迭代器并在 finally 里关闭：下面两处 `break`（流内错误）
             # 只跳出 `async for`，不会关闭上游 async generator，provider 的
             # 节流名额归还（pacer.release 在其 finally 里）会推迟到 GC。
@@ -1634,7 +1639,9 @@ class Executor:
                 reader = _TimedReader(iterator)
             try:
                 while True:
-                    event = await self._next_event(reader, state, emitted)
+                    event = await self._next_event(
+                        reader, state, emitted, model=target.model,
+                        effort=outbound_effort)
                     if event is None:
                         break                       # 上游正常结束
                     if hide_reasoning and event.kind is EventKind.REASONING:
@@ -1980,8 +1987,19 @@ class Executor:
         if first > 0 and state.deadline is not None:
             state.deadline = self._clock() + first
 
+    def _outbound_effort(self, provider_id: str | None,
+                         payload: dict[str, Any]) -> str | None:
+        """出站实际档位：渠道 map 改写后的值，缺省用渠道声明的默认档（COD-287）。"""
+        effort = payload.get("reasoning_effort")
+        if isinstance(effort, str) and effort.strip():
+            return effort
+        provider = self._deps.providers.get(provider_id or "")
+        default = getattr(provider, "default_reasoning_effort", None)
+        return default if isinstance(default, str) and default.strip() else None
+
     async def _next_event(self, reader: _TimedReader, state: _StreamState,
-                          emitted: bool) -> Event | None:
+                          emitted: bool, model: str | None = None,
+                          effort: str | None = None) -> Event | None:
         """取下一个上游事件，按出帧状态施加首事件/空闲超时（A1）。
 
         返回 None 表示上游流正常结束；超时抛 `_StreamTimeout`，由外层
@@ -2003,6 +2021,12 @@ class Executor:
         state.in_first_event = not emitted
         first = float(live(self._deps.first_event_timeout_seconds)() or 0)
         idle = float(live(self._deps.stream_idle_timeout_seconds)() or 0)
+        if self._deps.model_idle_timeout_overrides is not None:
+            overrides = live(self._deps.model_idle_timeout_overrides)() or {}
+            if overrides:
+                from .idle_timeout import resolve_idle_timeout
+
+                idle = float(resolve_idle_timeout(overrides, model, effort, idle))
         timeout = idle if emitted else first
         phase = "idle" if emitted else "first_event"
         while True:
@@ -2193,6 +2217,7 @@ class Executor:
             cached_tokens=_usage_field(usage, "cached_tokens"),
             credit=_usage_field(usage, "credit"),
             credit_estimated=bool(_usage_field(usage, "credit_estimated")),
+            input_tokens_estimate=state.input_estimate,
             ttfb_ms=state.ttfb_ms(), latency_ms=_elapsed_ms(state.started))
         self._check_usage_consistency(
             provider_id=provider_id, credential_id=credential_id, model=target.model,
@@ -2256,6 +2281,7 @@ class Executor:
             cached_tokens=_usage_field(usage, "cached_tokens"),
             credit=_usage_field(usage, "credit"),
             credit_estimated=bool(_usage_field(usage, "credit_estimated")),
+            input_tokens_estimate=state.input_estimate,
             ttfb_ms=state.ttfb_ms(), latency_ms=_elapsed_ms(state.started))
 
     def _record_complete_disconnect(self, *, username: str, provider_id: str,
@@ -2419,6 +2445,7 @@ class Executor:
             if image_error is not None:
                 raise image_error
             self._debug_prefix(credential_id, provider_id, target.model, payload)
+            input_estimate = _payload_input_estimate(payload)
             events: list[Event] = []
             # 上游自报模型名（首个带 model 的事件）：只用于静默替换观测
             observed_model: str | None = None
@@ -2723,6 +2750,7 @@ class Executor:
                         credit=(usage_event.credit if usage_event else None),
                         credit_estimated=bool(usage_event.credit_estimated)
                         if usage_event else False,
+                        input_tokens_estimate=input_estimate,
                         ttfb_ms=(int((first_event_at - started) * 1000)
                                  if first_event_at is not None else None),
                         latency_ms=_elapsed_ms(started))
@@ -3684,6 +3712,8 @@ class _StreamState:
     finish_reason: str | None = None
     # 上游自报的模型名（首个带 model 的事件）：只用于「静默替换」观测
     observed_model: str | None = None
+    # 本次尝试发往上游的输入 token 估算（供 usage_events.input_tokens_estimate 校准）
+    input_estimate: float | None = None
 
     def mark_first_byte(self) -> None:
         if self._first_byte_at is None:
@@ -3697,6 +3727,17 @@ class _StreamState:
 
 def _elapsed_ms(started: float, end: float | None = None) -> int:
     return int(((end if end is not None else time.monotonic()) - started) * 1000)
+
+
+def _payload_input_estimate(payload: dict[str, Any] | None) -> float | None:
+    """出站 payload 的输入 token 估算（供 `usage_events.input_tokens_estimate`）。"""
+    if not isinstance(payload, dict):
+        return None
+    messages = payload.get("messages")
+    if not isinstance(messages, list) or not messages:
+        return None
+    value = estimate_messages(messages)
+    return value if value > 0 else None
 
 
 def _is_data_event(event: Event) -> bool:

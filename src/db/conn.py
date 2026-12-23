@@ -68,6 +68,10 @@ class Database:
         self._conns: list[tuple[weakref.ref[threading.Thread],
                                sqlite3.Connection]] = []
         self._lock = threading.Lock()
+        # 进程内写串行化锁（issue #305）：`transaction()` 最外层先拿它再
+        # `BEGIN IMMEDIATE`，让同进程所有写者排队而不是在 SQLite 层抢写锁
+        # 撞 `busy_timeout`。可重入：同线程嵌套 `transaction()` 复用外层。
+        self._write_lock = threading.RLock()
         # 连接「代」：`close()` 递增。各线程缓存的连接带着建立时的代号，代号
         # 落后即视为已失效并重连——这样 `close()` 关掉**所有**线程的连接之后，
         # 任何线程下次 `connect()` 都会自动拿到新连接，而不是踩到已关闭的旧句柄。
@@ -189,19 +193,27 @@ class Database:
         """
         conn = self.connect()
         depth = getattr(self._local, "tx_depth", 0)
-        if depth == 0 and not conn.in_transaction:
-            conn.execute("BEGIN IMMEDIATE")
-        self._local.tx_depth = depth + 1
-        try:
-            yield conn
-        except BaseException:
-            if depth == 0:
-                conn.rollback()
-            raise
-        finally:
-            self._local.tx_depth = depth
+        locked = False
         if depth == 0:
-            conn.commit()
+            self._write_lock.acquire()
+            locked = True
+        try:
+            if depth == 0 and not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            self._local.tx_depth = depth + 1
+            try:
+                yield conn
+            except BaseException:
+                if depth == 0:
+                    conn.rollback()
+                raise
+            finally:
+                self._local.tx_depth = depth
+            if depth == 0:
+                conn.commit()
+        finally:
+            if locked:
+                self._write_lock.release()
 
 
 #: 只读池容量默认值：日志/统计查询并发度有限，4 条连接足够错开长查询，

@@ -298,22 +298,11 @@ def test_intl_activity_scope_is_scoped_by_endpoint():
     assert intl.activity_scope({"bearer_token": "not-a-jwt"}) == ""
 
 
-def test_intl_has_no_checkin():
-    """国际站渠道侧就没有签到活动，三项能力一并关闭。
-
-    实测（2026-10-12 真实国际站凭证）：`/billing/meter/checkin-activity-status`
-    回 `code=0` 但 `active: false`，且 `season` / `theme_name` / `start_time` /
-    `end_time` / `activity_name` **全为空**（国内站同接口是 `season: 10` /
-    「Buddy加油站」/ 有起止时间），CLAIM 回 `{"code":10001,"msg":"签到活动未开启
-    或已过期"}`——是渠道级缺席而非账号级未开启。保留会让后台任务每 10 分钟失败
-    一次并触发 `task_failed` 噪音告警。
-
-    三个探测点都要关：后台任务探 `checkin_scope`（tasks/checkin.py），
-    管理台探 `checkin` / `checkin_status`（api/admin_credentials.py）。
-    """
+def test_intl_has_checkin():
+    """COD-269：国际站已恢复继承国内站三项签到能力。"""
     provider = CodeBuddyIntlProvider(client=CodeBuddyClient())
     for name in ("checkin", "checkin_scope", "checkin_status"):
-        assert getattr(provider, name, None) is None, name
+        assert callable(getattr(provider, name, None)), name
 
 
 def test_cn_provider_keeps_checkin():

@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -45,6 +46,9 @@ logger = logging.getLogger(__name__)
 #: 逐字符跑 `estimate_tokens` 在 16MB 请求体上是千万级 Python 迭代，会把事件
 #: 循环卡住（与 `engine/compress.py` 的图片 part 估算同一取舍）。
 _TOKENS_PER_CHAR = 0.25
+
+CALIBRATION_MIN = 0.8
+CALIBRATION_MAX = 2.0
 
 
 @dataclass
@@ -200,6 +204,7 @@ def _string_content_chars(messages: Any) -> int:
 # 我们自己也不再制造有损压缩。取值 1,048,576（2^20）与实测硬边界吻合，且经
 # `safety_ratio` 后实际预算约 992K，低于实测通过点。
 _CHANNEL_WINDOW_FLOOR: dict[str, int] = {"trae": 1_048_576}
+_CHANNEL_WINDOW_CEILING: dict[str, int] = {"lingxi": 100_000}
 
 
 def context_window_for(cache: dict[str, dict[str, Any]],
@@ -230,15 +235,36 @@ def context_window_for(cache: dict[str, dict[str, Any]],
         value = getattr(entry, "max_input_tokens", None)
         # bool 是 int 子类，显式排除；<=0 视为未上报
         if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            ceiling = _CHANNEL_WINDOW_CEILING.get(provider_id)
+            if ceiling is not None and value > ceiling:
+                value = ceiling
             return max(value, _CHANNEL_WINDOW_FLOOR.get(provider_id, 0))
     return None
+
+
+def _calibrated_scale(calibration: Callable[[str, str], float] | None,
+                      provider_id: str, model: str) -> float:
+    """取校准系数；未装配 / 异常 / 非法值一律回退 1.0。"""
+    if calibration is None:
+        return 1.0
+    try:
+        value = float(calibration(provider_id, model))
+    except Exception as error:  # noqa: BLE001 - 校准是增益，失败回退静态口径
+        logger.warning("token 校准系数读取失败（provider=%s model=%s）: %s",
+                       provider_id, model, error)
+        return 1.0
+    if not (value > 0.0) or not math.isfinite(value):
+        return 1.0
+    return min(max(value, CALIBRATION_MIN), CALIBRATION_MAX)
 
 
 def build_context_compressor(
         cache: dict[str, dict[str, Any]],
         aliases: dict[str, dict[str, str]],
         settings: Any,
-        stats: CompressStats | None = None) -> Callable[[str, str, dict], dict]:
+        stats: CompressStats | None = None,
+        calibration: Callable[[str, str], float] | None = None
+) -> Callable[[str, str, dict], dict]:
     """构造 `(provider_id, model, payload) → payload` 的压缩闭包。
 
     `settings` 传运行态覆盖层（`RuntimeSettings`）：开关与四个参数每轮
@@ -292,6 +318,7 @@ def build_context_compressor(
                 "reserve_for_output": int(settings.context_compress_reserve_tokens),
                 "min_keep_messages": int(settings.context_compress_min_keep_messages),
                 "safety_ratio": float(settings.context_compress_safety_ratio),
+                "estimate_scale": _calibrated_scale(calibration, provider_id, model),
             }
             if settings.context_compress_sticky_enabled:
                 # 粘性裁剪：裁剪边界跨轮保持，前缀不变 → 上游缓存能命中（见

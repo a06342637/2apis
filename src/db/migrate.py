@@ -122,7 +122,9 @@ SCHEMA_NAME = "schema.sql"
 # 50：alert_events 新增 read_at；阅读确认不改变恢复状态，老库 NULL=未读。
 # 51：alert_events 新增 deleted_at；隐藏通知并保留持续事件状态。
 # 52：api_keys 新增 model_aliases；Key 级模型别名（与全局 MODEL_ALIASES 同语法，''=未配置）。
-SCHEMA_VERSION = 52
+# 53：usage_events 新增 input_tokens_estimate（发出请求时的输入 token 估算，与
+# 上游真实 input_tokens 的比值用于按 (渠道, 模型) 校准上下文压缩预算）。
+SCHEMA_VERSION = 53
 
 # (表, 列定义)：历史库升级时逐条补列
 _MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -212,6 +214,8 @@ _MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
     # 账号级模型白名单（''=不限制）：老库补 '' 后所有凭证参与全部模型的选号，
     # 与补列前完全一致。
     ("credentials", "allowed_models TEXT NOT NULL DEFAULT ''"),
+    # 输入 token 估算（压缩预算 usage 校准的数据源）：老库补 NULL = 历史行未采集。
+    ("usage_events", "input_tokens_estimate REAL"),
 )
 
 # 已废弃的表：schema.sql 里已删定义，但老库里可能还留着，必须显式清理。

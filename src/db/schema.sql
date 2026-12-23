@@ -154,7 +154,10 @@ CREATE TABLE IF NOT EXISTS usage_events (
     -- 用量查询；`usage_hourly` 刻意不加该维度（会炸维度，聚合走明细表）。
     api_key_id       TEXT,
     -- 鉴权时的密钥组与实际凭证交集（id/name JSON 快照）；NULL=旧记录或未知。
-    group_attribution TEXT
+    group_attribution TEXT,
+    -- 发出该请求时的输入 token 估算（`engine/compress.estimate_messages` 口径）：
+    -- 与 `input_tokens`（上游真实值）的比值中位数用于按 (渠道, 模型) 校准压缩预算（#331）。
+    input_tokens_estimate REAL
 );
 
 CREATE INDEX IF NOT EXISTS idx_usage_ts ON usage_events(ts);

@@ -34,17 +34,17 @@ def _system(text: str) -> dict:
 
 def test_estimate_tokens_weights_by_character_class():
     assert estimate_tokens("") == 0
-    # 中文 0.55 / 数字 0.33 / 其他 0.25
-    assert estimate_tokens("中") == 0.55
+    # 中文 1.0 / 数字 0.33 / 其他 0.25
+    assert estimate_tokens("中") == 1.0
     assert estimate_tokens("1") == 0.33
     assert estimate_tokens("a") == 0.25
-    assert estimate_tokens("中1a") == 0.55 + 0.33 + 0.25
+    assert estimate_tokens("中1a") == 1.0 + 0.33 + 0.25
 
 
 def test_estimate_tokens_covers_fullwidth_and_cjk_punctuation():
     # 3000 段（CJK 标点）与 FF00 段（全角）同样按中文计权
-    assert estimate_tokens("、") == 0.55
-    assert estimate_tokens("Ａ") == 0.55
+    assert estimate_tokens("、") == 1.0
+    assert estimate_tokens("Ａ") == 1.0
 
 
 def test_content_text_handles_parts_and_placeholders():
