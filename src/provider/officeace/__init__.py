@@ -113,6 +113,10 @@ class OfficeAceProvider:
     def classify(self, status: int, body: bytes) -> ErrKind:
         return officeace_events.classify_status(status, body)
 
+    def disabled_reason(self, body: bytes) -> str:
+        """APIG.1009 账号级可操作原因（重登无效提示）。"""
+        return officeace_events.disabled_reason(body)
+
     # ------------------------------------------------------------ 登录
     #
     # 登录**不**经 provider 方法：`api/admin_auth` 对 poll 轨道的渠道直接调用

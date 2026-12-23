@@ -13,27 +13,34 @@ from ...engine.sse import SSEFrame
 from ...provider.base import (
     ErrKind,
     Event,
+    EventKind,
     UpstreamProtocolViolation,  # noqa: F401 - credential/client 经本模块导入
     Usage,
     body_hint,
     business_codes,
 )
 from ..openai_chunk import openai_event, openai_events, payload_of, usage_from_openai
+from .after_tools import is_after_tools_refusal
 
 
 def parse_frame(frame: SSEFrame) -> Event | None:
     """单帧 → 中立事件；[DONE] 与无 delta 的帧返回 None。"""
     payload = payload_of(frame, "CodeBuddy")
-    return None if payload is None else openai_event(payload, usage=_usage)
+    if payload is None:
+        return None
+    return openai_event(payload, error_event=_error_event, usage=_usage)
 
 
 def parse_all_events(frame: SSEFrame) -> list[Event]:
     """一帧拆成多个事件：带 usage 的收尾帧同时给出 finish_reason 与 usage。"""
-    return openai_events(frame, "CodeBuddy", usage=_usage)
+    return openai_events(frame, "CodeBuddy", error_event=_error_event, usage=_usage)
 
 
 def _usage(raw: dict[str, Any]) -> Usage:
-    return usage_from_openai(raw, credit=True)
+    return usage_from_openai(
+        raw, credit=True,
+        cached_fallbacks=("prompt_cache_hit_tokens",
+                          "cache_read_input_tokens", "cached_tokens"))
 
 
 _MODEL_RATE_LIMIT_CODE = 6004       # 该模型用量超限 → 模型级软冷却
@@ -52,15 +59,14 @@ _MODEL_SATURATED_CODE = 14003
 # 被归成 `invalid_request`，归因面板显示「请求无效」，读起来像客户端参数
 # 写错了（与 2026-10-26 officeAce 81009 同一类误判）。
 # 列表探活（client.filter_available_models）共用本集合，口径不会再漂。
-MODEL_BLOCKED_CODES = frozenset({11102, 11158})
+MODEL_BLOCKED_CODES = frozenset({11102, 11158, 14401})
 _CREDITS_EXHAUSTED_CODE = 14018     # 积分耗尽 → 冷却到次日签到
 _PLAN_EXHAUSTED_CODE = 1005         # 权益/套餐耗尽
-# 请求级错误（不是账号的问题）：请求体坏 / 上下文超限 / 图片无效 / 渠道风控。
-# 11128「Illegal API invocation from an unapproved channel」实测是窗口型瞬时
-# 拦截：同凭证同时刻换模型即可成功、同 (凭证, 模型) 秒级交替成功/失败、窗口
-# 内自愈，绝不是凭证或模型的问题。归请求级 → 零动作、仅换号重试。
-# （若归 INVALID，executor 会跳过该上游全部凭证、零重试直接 400）
 _REQUEST_LEVEL_CODES = frozenset({11101, 11128, 11135})
+_IMAGE_FORMAT_CODE = 11133
+_UNSUPPORTED_CONTENT_CODE = 11101
+_UNSUPPORTED_CONTENT_PHRASE = "unsupported content type"
+IMAGE_MIME_WHITELIST = frozenset({"image/png", "image/jpeg", "image/jpg", "image/webp"})
 # 11129「工具 schema 不合规」：上游拒收的是**客户端带来的 JSON Schema**，
 # 与凭证/模型无关。400 形态落 INVALID（跳过整家上游、对外 400、绝不冷却），
 # 403 形态也必须拦在 DEAD 之前——一次 schema 错误不该把整池号硬禁用。
@@ -120,7 +126,8 @@ def classify_status(status: int, body: bytes = b"") -> ErrKind:
     * 400 + 11101/11115/11128/11135 → 请求级错误：不罚号，但仍换号
     * 400 其他 → 请求无效（模型不存在等），不冷却凭证
     """
-    codes = business_codes(body.decode("utf-8", errors="replace"))
+    text = body.decode("utf-8", errors="replace")
+    codes = business_codes(text)
     if status == 402 or _CREDITS_EXHAUSTED_CODE in codes:
         return ErrKind.CREDIT
     if _PLAN_EXHAUSTED_CODE in codes:
@@ -155,17 +162,53 @@ def classify_status(status: int, body: bytes = b"") -> ErrKind:
                 if _MODEL_RATE_LIMIT_CODE in codes or _MODEL_SATURATED_CODE in codes
                 else ErrKind.SOFT)
     if status == 400:
+        if _IMAGE_FORMAT_CODE in codes:
+            return ErrKind.IMAGE_FORMAT
         if _CONTEXT_OVERFLOW_CODE in codes:
-            # 上下文超限：处置同请求级错误（不罚号、仍换号），统计单独成类
-            # （见 `_CONTEXT_OVERFLOW_CODE`）。
             return ErrKind.CONTEXT
+        if (_UNSUPPORTED_CONTENT_CODE in codes
+                and _UNSUPPORTED_CONTENT_PHRASE in text.lower()):
+            return ErrKind.INVALID
+        if is_after_tools_refusal(body):
+            return ErrKind.INVALID
         if (codes & _REQUEST_LEVEL_CODES
                 or _BAD_PARAMS_PHRASE in body_hint(body).lower()):
-            # 发给上游的 body 有问题：换号也大概率一样，但不罚号（仍轮转试一次）
             return ErrKind.REQUEST
-        # 请求无效（如模型不存在）是客户端错误，冷却凭证只会误伤健康凭证
         return ErrKind.INVALID
+    if status in (500, 502, 503) and not codes:
+        return ErrKind.UPSTREAM_SERVER
     return ErrKind.OTHER
+
+
+def classify_error_code(code: int | None, message: str = "") -> ErrKind:
+    """流内错误信封的码 + 文案分类（与 HTTP 400 路径同口径）。"""
+    if code == _UNSUPPORTED_CONTENT_CODE and _UNSUPPORTED_CONTENT_PHRASE in message.lower():
+        return ErrKind.INVALID
+    if is_after_tools_refusal(Event(kind=EventKind.ERROR, error_code=code,
+                                     error_message=message)):
+        return ErrKind.INVALID
+    if code is None:
+        return ErrKind.OTHER
+    if code in MODEL_BLOCKED_CODES:
+        return ErrKind.BLOCKED
+    if code in _REQUEST_LEVEL_CODES:
+        return ErrKind.REQUEST
+    if code == _IMAGE_FORMAT_CODE:
+        return ErrKind.IMAGE_FORMAT
+    if code == _CONTEXT_OVERFLOW_CODE:
+        return ErrKind.CONTEXT
+    return ErrKind.OTHER
+
+
+def _error_event(error: dict[str, Any]) -> Event:
+    raw_code = error.get("code")
+    code = (raw_code if isinstance(raw_code, int) and not isinstance(raw_code, bool)
+            else None)
+    message = " ".join(
+        str(error.get(key)) for key in ("message", "msg")
+        if isinstance(error.get(key), str) and error.get(key)).strip()
+    return Event(kind=EventKind.ERROR, error_code=code, error_message=message,
+                 error_kind=classify_error_code(code, message))
 
 
 def _is_account_restricted(body: bytes) -> bool:

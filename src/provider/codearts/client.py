@@ -35,6 +35,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from ...compat.openai.request import InvalidRequest
 from ...provider import base
 from ...provider.base import (
     ErrKind,
@@ -47,6 +48,7 @@ from ...provider.base import (
     matching_amounts,
 )
 from ...request_context import get_api_key_id
+from .. import naming
 from ..http_json import json_or_raise
 from ..lazy_clients import LazyClients
 from . import auth as codearts_auth
@@ -137,6 +139,75 @@ def request_path(url: str) -> tuple[str, str]:
 # 客户端以为整条渠道不可用（判「参数无效」跳过）。取不到目录时也用这个值：
 # 它同时是全量内置模型的最小与最大值。
 MAX_OUTPUT_TOKENS = 65536
+# 上游请求体上限约 10MB，预留 0.5MB 给信封，图片 base64 超 9.5 MiB 本地 400。
+MAX_IMAGE_BASE64_BYTES = int(9.5 * 1024 * 1024)
+
+
+def _image_url_of(part: dict[str, Any]) -> str | None:
+    kind = part.get("type")
+    raw = part.get("image_url")
+    if kind == "image_url":
+        if not isinstance(raw, dict):
+            return None
+        url = raw.get("url")
+        return url if isinstance(url, str) else None
+    if kind == "input_image":
+        return raw if isinstance(raw, str) else None
+    return None
+
+
+def _base64_data_bytes(url: str) -> int:
+    header, sep, data = url.partition(",")
+    if not sep:
+        return 0
+    lowered = header.lower()
+    if not lowered.startswith("data:") or ";base64" not in lowered:
+        return 0
+    return len(data.encode("utf-8"))
+
+
+def image_base64_bytes(payload: dict[str, Any]) -> int:
+    """统计载荷中所有图片 data URL 的 base64 文本字节总量。"""
+    messages = payload.get("messages")
+    if not isinstance(messages, list):
+        return 0
+    total = 0
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            url = _image_url_of(part)
+            if url is not None:
+                total += _base64_data_bytes(url)
+    return total
+
+
+def validate_image_size(payload: dict[str, Any]) -> None:
+    """图片 base64 总量超 9.5 MiB 时本地 400（不发上游、不冷却账号）。"""
+    total = image_base64_bytes(payload)
+    if total > MAX_IMAGE_BASE64_BYTES:
+        raise InvalidRequest(
+            f"image payload too large for CodeArts: {total} base64 bytes exceeds "
+            f"{MAX_IMAGE_BASE64_BYTES} bytes (9.5 MiB); compress images or "
+            "reduce the number of images（请压缩图片或减少图片数量）")
+
+
+def _validate_top_p(body: dict[str, Any]) -> None:
+    """`top_p` 本地校验：非 None 时必须是 (0, 1] 数值，否则本地 400。"""
+    if "top_p" not in body or body["top_p"] is None:
+        return
+    value = body["top_p"]
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise InvalidRequest(
+            "top_p must be a number in (0, 1]（top_p 必须是 0 到 1 之间的数值）")
+    if not 0 < value <= 1:
+        raise InvalidRequest(
+            "top_p must be > 0 and <= 1（top_p 必须大于 0 且不超过 1）")
 
 
 def prepare_body(payload: dict[str, Any], model: str, *,
@@ -204,6 +275,8 @@ def prepare_body(payload: dict[str, Any], model: str, *,
         value = body.get(key)
         if isinstance(value, int) and not isinstance(value, bool):
             body[key] = min(value, MAX_OUTPUT_TOKENS)
+    _validate_top_p(body)
+    validate_image_size(body)
     return body
 
 
@@ -752,6 +825,16 @@ class CodeArtsClient(LazyClients):
         return data
 
 
+# 只改展示名、不改 raw id：CodeArts 内置目录挂快照日时跨渠道收敛到通用名。
+_DISPLAY_NAME_ALIASES: dict[str, str] = {
+    "deepseek-v4.1-flash-1017": "deepseek-v4.1-flash",
+}
+_DISPLAY_NAME_ALIAS_INDEX: dict[str, str] = {
+    naming.separator_free(alias): canonical
+    for alias, canonical in _DISPLAY_NAME_ALIASES.items()
+}
+
+
 def _models_from_items(items: Any) -> list[Model]:
     """内置模型条目 → 中立 Model；畸形条目跳过。
 
@@ -768,10 +851,13 @@ def _models_from_items(items: Any) -> list[Model]:
         model_id = _first_str(item, ("model_id", "modelId", "id", "model_name", "name"))
         if not model_id:
             continue
+        canonical = _DISPLAY_NAME_ALIAS_INDEX.get(
+            naming.separator_free(model_id.strip()))
         models.append(Model(
             id=model_id,
-            name=_first_str(item, ("model_name", "modelName", "name", "display_name"))
-            or model_id,
+            name=(naming.display_model_name(canonical) if canonical else
+                  _first_str(item, ("model_name", "modelName", "name", "display_name"))
+                  or model_id),
             credit_rate=_credit_rate(item.get("credit")),
             max_input_tokens=_first_int(item, ("context_window", "contextWindow",
                                                "max_input_tokens")),

@@ -110,6 +110,13 @@ DONE_TEXT = "[DONE]"
 # benefit not found` 均来自逆向记录 §7 实测原文；后者是上游「权益未领取」
 # 文案（福利链路已下线，仍保留：命中即模型确实拿不到，值得负缓存）。
 _MODEL_ABSENT_MARKERS = ("002002009", "not registered", "4004.200", "benefit not found")
+# 无权调用该模型（TM.000010051）：排在 "1005" 之前归 BLOCKED，不再误冻结整号 12h。
+_MODEL_FORBIDDEN_MARKERS = ("TM.000010051", "无权调用该模型",
+                            "no right to call", "no permission to call")
+# 内容安全拒答（InferHub.ModelArts.81011.403）：不罚号、不判 DEAD。
+_CONTENT_REJECTION_CODE = "81011"
+_QUOTA_FALSE_POSITIVE_MARKERS = ("000010051", "001001005")
+_QUOTA_CODE_RE = re.compile(r"1005")
 # 并发会话打满：上游点名「在途满了」（`TM.00001041`、并发），排空即恢复，
 # 走 CONCURRENCY 的 60s 首枪冷却，不套 MODEL 的翻倍退避（一次打满锁 10min 太久）。
 _CONCURRENCY_MARKERS = ("00001041", "并发")
@@ -130,6 +137,16 @@ _MODEL_THROTTLE_MARKERS = ("tpm", "429", "rate limit", "throttl")
 # 落到 `supports_images=True` 的 codebuddy，最终 400 收尾（4 条未救回失败）。
 # 与 `classify_status` 一致：同样的错误走 HTTP 400 时本来就走 INVALID。
 _MODEL_CAPABILITY_MARKERS = ("001001020", "not multimodal")
+# CloudWAF 拦截：归 UPSTREAM_SERVER（零冷却、仅换号），防止 403 误杀整池号。
+_WAF_BLOCK_CODE = "inferhub.maas.003002002.502"
+_WAF_BLOCK_MARKERS = ("cloudwaf", "访问被拦截")
+
+
+def _is_waf_block_message(text: str | None) -> bool:
+    """CloudWAF 拦截报文（大小写不敏感）；HTTP 与流内信封共用此判据。"""
+    lowered = (text or "").lower()
+    return _WAF_BLOCK_CODE in lowered and any(
+        marker in lowered for marker in _WAF_BLOCK_MARKERS)
 # 请求参数本身不合法：`InferHub.001001005.400 The request param is invalid,
 # Please check it`（实测原文，2026-11-03 14:41 三条 codearts 凭证相继命中）。
 #
@@ -142,7 +159,12 @@ _MODEL_CAPABILITY_MARKERS = ("001001020", "not multimodal")
 # 与 `001001020`（能力不匹配）同一手法：都用错误码前缀做前置 marker，不靠
 # 业务码数字匹配——`CODE.001001005.400` 这种「点分前缀 + 子码」形态里，任何
 # 裸子串判据都会误伤。
-_PARAM_INVALID_MARKERS = ("001001005", "param is invalid", "modelarts.81001.400")
+_PARAM_INVALID_MARKERS = (
+    "001001005", "param is invalid", "modelarts.81001.400",
+    "001001028", "top_p cannot be zero",
+    "001001014", "tool type is invalid",
+    "001001017", "length over limit",
+)
 # 消息角色不合法：`InferHub.001001044.400 Message role cannot empty`（实测
 # 2026-11-17 20:00–20:51 同一报文在 codearts 三条凭证上相继命中）。触发源是
 # OpenAI 的 `developer` 角色变体：上游只认 system/user/assistant/tool（v2 现已
@@ -268,7 +290,7 @@ def _events_from_payload_raw(payload: dict[str, Any],
         message = payload.get("error_msg")
         detail = f"{error_code} {message}".strip() if isinstance(message, str) else error_code
         return [Event(kind=EventKind.ERROR, error_code=None, error_message=detail,
-                      error_kind=classify_error_code(error_code))]
+                      error_kind=classify_error_code(detail))]
 
     events: list[Event] = []
     choices = payload.get("choices")
@@ -377,30 +399,29 @@ def classify_error_code(code: str | None) -> ErrKind:
     text = (code or "").strip().lower()
     if not text or text == "0":
         return ErrKind.OTHER
-    if text == _CREDIT_EXHAUSTED_CODE:
+    if _is_waf_block_message(text):
+        return ErrKind.UPSTREAM_SERVER
+    if text == _CREDIT_EXHAUSTED_CODE or text.startswith(_CREDIT_EXHAUSTED_CODE + " "):
         return ErrKind.CREDIT
     if any(marker in text for marker in _MODEL_ABSENT_MARKERS):
+        return ErrKind.BLOCKED
+    if any(marker.lower() in text for marker in _MODEL_FORBIDDEN_MARKERS):
         return ErrKind.BLOCKED
     if any(marker in text for marker in _CONCURRENCY_MARKERS):
         return ErrKind.CONCURRENCY
     if any(marker in text for marker in _MODEL_THROTTLE_MARKERS):
         return ErrKind.MODEL
+    if _CONTENT_REJECTION_CODE in text:
+        return ErrKind.INVALID
     if any(marker in text for marker in _MODEL_CAPABILITY_MARKERS):
-        # 模型能力不匹配（带图请求打到非多模态模型）：换同渠道任何一个号
-        # 都会回同一条错误，必须跳过整个上游。判 REQUEST 会逐个号去撞，
-        # 3 条凭证正好吃满 max_rotate（见 _MODEL_CAPABILITY_MARKERS 注释）。
-        # 统计口径独立成 `model_capability`：处置同 INVALID（跳过上游 + 400），
-        # 但归因面板要说「这个模型不支持这次请求形态」而不是「请求写错了」。
         return ErrKind.CAPABILITY
     if any(marker in text for marker in _PARAM_INVALID_MARKERS):
-        # 请求参数不合法（001001005、ModelArts.81001.400）。必须排在
-        # `"1005" in text` 之前，否则子串 `1005` 会把「参数无效」判成「权益耗尽」。
         return ErrKind.INVALID
     if any(marker in text for marker in _ROLE_INVALID_MARKERS):
-        # 消息角色不合法（001001044）：见 _ROLE_INVALID_MARKERS 注释。请求侧
-        # 问题，判 INVALID 跳过上游；判 OTHER 会累计成整渠道 10min 冷却。
         return ErrKind.INVALID
-    if "1005" in text or "quota" in text or "insufficient" in text:
+    if (_QUOTA_CODE_RE.search(text)
+            and not any(m in text for m in _QUOTA_FALSE_POSITIVE_MARKERS)) \
+            or "quota" in text or "insufficient" in text:
         return ErrKind.PLAN
     if "apig.0301" in text or "decrypt token" in text:
         return ErrKind.DEAD
@@ -437,10 +458,16 @@ def classify_status(status: int, body: bytes = b"") -> ErrKind:
     text = body.decode("utf-8", errors="replace")
     lowered = text.lower()
     codes = business_codes(text)
+    if _is_waf_block_message(text):
+        return ErrKind.UPSTREAM_SERVER
     if status == 402 or 14018 in codes or has_credit_exhausted_code(body):
         return ErrKind.CREDIT
     if 1005 in codes:
         return ErrKind.PLAN
+    if any(m.lower() in lowered for m in _MODEL_FORBIDDEN_MARKERS):
+        return ErrKind.BLOCKED
+    if _CONTENT_REJECTION_CODE in lowered:
+        return ErrKind.INVALID
     if any(m in lowered for m in _MODEL_CAPABILITY_MARKERS):
         # 与流内 `classify_error_code` 同判据：模型能力不匹配（带图请求打到
         # 非多模态模型）换号无用，跳过整个上游；统计记 `model_capability`。
@@ -448,6 +475,8 @@ def classify_status(status: int, body: bytes = b"") -> ErrKind:
     if status in (400, 404) and (
            11102 in codes or any(m in lowered for m in _MODEL_ABSENT_MARKERS)):
         return ErrKind.BLOCKED
+    if status == 400 and any(m in lowered for m in _PARAM_INVALID_MARKERS):
+        return ErrKind.INVALID
     # 临时凭证过期（`APIG.0602`，实测走 HTTP 400）：账号级的**可恢复**故障——
     # 预刷新任务下一轮就会换上新 STS 凭证。必须排在下面的 `400 → INVALID` 之前：
     # INVALID 的语义是「请求本身无效」，换 provider 也没用且不冷却，客户端只会

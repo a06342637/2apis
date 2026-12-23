@@ -9,6 +9,16 @@ export type ReleaseNote = {
 // Add one entry for every Neon2API release. Grouping and ordering are derived from the version.
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: "0.1.72", title: "P1 全渠道上游 Bug 修复与防误杀（小浣熊 / CodeArts / CodeBuddy / TRAE / Qoder / OfficeAce / 灵犀 / Zen）",
+    categories: ["小浣熊", "渠道兼容", "稳定性"],
+    changes: [
+      "小浣熊：修复 bind_device 契约（client_device_id_source=web、push_permission=denied）与聊天浏览器设备指纹头、按凭证加锁防并发重复绑定、200108/200109 抢先归 RESTRICTED（3h/12h）、200009 与收窄中文判据归 DEAD、1000007 归 CREDIT、Kimi-K3 精确匹配采样约束（完整保留 v0.1.68 三端领分/F12/双轨续签）。",
+      "CodeArts：TM.000010051 归模型级负缓存不再误冻整号 12h；CloudWAF 归 UPSTREAM_SERVER；81011 归内容安全拒答；新增 top_p (0, 1] 与图片 base64 9.5 MiB 本地 400 护栏；日期后缀模型按展示名收敛。",
+      "CodeBuddy：11133 归 IMAGE_FORMAT 与图片 MIME 白名单；11101 不支持内容归 INVALID；中和 DSH 11128 指纹；14401 并入模型负缓存；裸 5xx 归 UPSTREAM_SERVER；新增 11153 有界按凭证 LRU 同号抢救（单次 paced 不重复产出）与动态模型旧快照回落。",
+      "TRAE / Qoder / OfficeAce / 灵犀 / Zen：TRAE X-Device-Id 归一 ASCII 十进制根治 4011 + 4011 归 ENDPOINT + OAUTH_CALLBACK_BASE；Qoder 业务/登录端点按凭证 realm 选主机 + insufficient_quota 30min 模型冷却；凭证 set_enabled(True) 同步解除硬禁用僵尸态 + OfficeAce APIG.1009 提示与后台 5s 校验；灵犀 403 PermissionDenied 归 RESTRICTED（6h/3d）；Zen 免费档探活默认关闭。",
+    ],
+  },
+  {
     version: "0.1.71", title: "P1 核心引擎、流式收尾、协议清洗与错误分类修复",
     categories: ["稳定性", "协议兼容", "调度", "统计"],
     changes: [

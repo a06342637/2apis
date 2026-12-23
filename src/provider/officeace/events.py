@@ -111,6 +111,10 @@ _AUTH_DEAD_MARKERS: tuple[str, ...] = (
     "appkey or appsecret is invalid",
     "apig.0303",
 )
+_APP_KEY_DEAD_MARKERS: tuple[str, ...] = (
+    "apig.1009",
+    "appkey or appsecret is invalid",
+)
 #: 请求体过大（81113 带 `^C` 前缀）。
 _REQUEST_TOO_LARGE_MARKERS: tuple[str, ...] = ("81113",)
 #: 参数非法（81001：max_tokens 越界等）→ 请求问题，换号也没用。
@@ -205,6 +209,18 @@ def classify_error_code(code: int | None, message: str = "") -> ErrKind:
     if code in (400, 404, 422):
         return ErrKind.INVALID
     return ErrKind.OTHER
+
+
+def disabled_reason(body: bytes = b"") -> str:
+    """401/403 响应体 → 硬禁用时展示的可操作原因（APIG.1009 明确告知重登无效）。"""
+    text = body.decode("utf-8", errors="replace").lower()
+    if any(marker in text for marker in _APP_KEY_DEAD_MARKERS):
+        return (
+            "上游模型网关拒绝该凭据（APIG.1009：AppKey/AppSecret 无效或积分耗尽）；"
+            "OAuth 重新登录从控制面拿回的是同一把 key，重登无效，"
+            "请到 OfficeAce 客户端「模型 → 接入模型」重新接入，或核对积分/套餐状态"
+        )
+    return ""
 
 
 # ---------------------------------------------------------------- SSE 解析

@@ -34,17 +34,26 @@ from ...provider.base import (
     UpstreamProtocolViolation,  # noqa: F401 - 测试经本模块访问
     Usage,
     body_text,
+    business_codes,
 )
 from ..openai_chunk import openai_events, usage_from_openai
 
-#: 429 的频率限流标记（实测 `{"error":{"code":"user_model_rate_limited"}}`）：
-#: 这是账号×模型的**分钟级窗口**，不是 CodeArts 那种「在途满了」，冷却封顶
-#: 30min（见 scheduler.CONCURRENCY_LONG_WINDOW_PROVIDERS）。
-_RATE_LIMIT_MARKERS = ("user_model_rate_limited", "请求频率超限", "rate_limit")
-#: 身份校验失败标记：会话 JWT 不可用
+#: 账号级风控业务码（只认 `"code": N` 键值形态，避免正文回显误判）：200108 / 200109。
+_RISK_CONTROL_CODES = frozenset({200108, 200109})
+_RISK_CONTROL_PHRASES = ("存在异常调用", "检测到异常调用", "非官方客户端")
+#: 200108 实测恢复中位 6.5h，raise 时附 12h retry_at（200109 走调度器 3h 下界）。
+RISK_CONTROL_RETRY_HINT_SECONDS = 12 * 3600
+#: 429 频率限流标记（不含宽泛 "rate_limit"，防止误吞带 type=rate_limit_error 的风控码）。
+_RATE_LIMIT_MARKERS = ("user_model_rate_limited", "请求频率超限")
+#: 身份校验失败强英文标记：命中即 DEAD。
 _IDENTITY_MARKERS = ("identity could not be verified", "invalid token",
                      "unauthorized", "token authentication failed")
-#: 余额/积分不足标记
+#: 中文身份失效文案：语义较宽，仅叠加 HTTP 401/403 鉴权上下文才判 DEAD（COD-312）。
+_IDENTITY_PHRASES = ("登录态已失效", "凭证已失效", "请重新登录")
+#: 登录态/凭证失效业务码（只认 `"code": N` 键值形态）。
+_SESSION_DEAD_CODES = frozenset({200009})
+#: 额度/积分耗尽业务码与文案。
+_CREDIT_CODES = frozenset({1000007})
 _CREDIT_MARKERS = ("insufficient", "balance", "points", "积分", "余额")
 
 
@@ -55,13 +64,22 @@ def parse_frame(frame: SSEFrame) -> list[Event]:
                          error_event=_error_event, usage=_usage)
 
 
+def error_body(code: str, message: Any) -> str:
+    """流内信封 → 分类用的文本：数字业务码包成 `{"code": N}` 供 business_codes 识别。"""
+    literal = str(code or "").strip()
+    if literal.isdigit():
+        return f'{{"code": {literal}}} ' + (
+            str(message) if message is not None else "")
+    return literal + " " + (str(message) if message is not None else "")
+
+
 def _error_event(error: dict[str, Any]) -> Event:
     code = error.get("code")
     message = error.get("message")
     return Event(
         kind=EventKind.ERROR,
         error_message=str(message) if message is not None else "",
-        error_kind=classify_error(body=str(code or "") + " " + str(message or "")),
+        error_kind=classify_error(body=error_body(str(code or ""), message)),
     )
 
 
@@ -75,34 +93,60 @@ def _lower(body: bytes | str) -> str:
     return body.lower()
 
 
-def classify_error(body: bytes | str) -> ErrKind:
-    """流内错误信封 → 分类（按文本判据，`code` 是字符串）。"""
-    text = _lower(body)
+def _is_identity_failure(text: str, status: int | None = None) -> bool:
+    """身份/凭证失效判定：英文强标记直接命中；中文文案仅在 401/403 鉴权路径命中。"""
     if any(marker in text for marker in _IDENTITY_MARKERS):
+        return True
+    return status in (401, 403) and any(phrase in text for phrase in _IDENTITY_PHRASES)
+
+
+def _is_risk_control(text: str, status: int | None = None) -> bool:
+    """账号级风控：200108 / 200109 业务码，或 200/403/429 上的风控文案。"""
+    if business_codes(text) & _RISK_CONTROL_CODES:
+        return True
+    if status is not None and status not in (200, 403, 429):
+        return False
+    return any(phrase in text for phrase in _RISK_CONTROL_PHRASES)
+
+
+def risk_control_retry_at(body: bytes | str, now: int) -> int | None:
+    """200108 补 12h 恢复时刻；200109 与其余返回 None（由调度器 3h 下界兜底）。"""
+    if 200108 not in business_codes(_lower(body)):
+        return None
+    return now + RISK_CONTROL_RETRY_HINT_SECONDS
+
+
+def classify_error(body: bytes | str) -> ErrKind:
+    """流内错误信封 → 分类。"""
+    text = _lower(body)
+    codes = business_codes(text)
+    if codes & _SESSION_DEAD_CODES or _is_identity_failure(text):
         return ErrKind.DEAD
+    if _is_risk_control(text):
+        return ErrKind.RESTRICTED
     if any(marker in text for marker in _RATE_LIMIT_MARKERS):
         return ErrKind.CONCURRENCY
-    if any(marker in text for marker in _CREDIT_MARKERS):
+    if codes & _CREDIT_CODES or any(marker in text for marker in _CREDIT_MARKERS):
         return ErrKind.CREDIT
     return ErrKind.OTHER
 
 
 def classify_status(status: int, body: bytes = b"") -> ErrKind:
-    """HTTP 状态码 + 响应体 → 分类。
-
-    先按语义标记判（429 的并发限流、403 的身份失败、余额不足三类都在正常
-    状态码里出现），再按裸状态码兜底。
-    """
+    """HTTP 状态码 + 响应体 → 分类（风控先于 429，200009/1000007 精准归类）。"""
+    text = _lower(body)
+    codes = business_codes(text)
+    if codes & _SESSION_DEAD_CODES:
+        return ErrKind.DEAD
+    if _is_risk_control(text, status):
+        return ErrKind.RESTRICTED
     if status in (401, 403):
-        # 401 一定是凭据问题；403 只有点到「身份校验」才算凭据问题（否则可能是
-        # 风控/权限，按请求级处理，不硬禁用一条好凭证）
-        if status == 401 or any(m in _lower(body) for m in _IDENTITY_MARKERS):
+        if status == 401 or _is_identity_failure(text, status):
             return ErrKind.DEAD
         return ErrKind.REQUEST
-    if status == 402:
+    if status == 402 or codes & _CREDIT_CODES:
         return ErrKind.CREDIT
     if status == 429:
-        if any(marker in _lower(body) for marker in _RATE_LIMIT_MARKERS):
+        if any(marker in text for marker in _RATE_LIMIT_MARKERS):
             return ErrKind.CONCURRENCY
         return ErrKind.SOFT
     if status in (400, 404, 422):

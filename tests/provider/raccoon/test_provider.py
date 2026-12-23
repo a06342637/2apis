@@ -47,7 +47,8 @@ class FakeClient:
         return {}
 
     async def stream_chat(self, payload: dict, model: str,
-                          token: str) -> AsyncIterator[Event]:
+                          token: str, device_id: str = "") -> AsyncIterator[Event]:
+        del device_id
         self.calls.append(("chat", model, token, payload))
         for event in self.events:
             yield event
@@ -628,7 +629,7 @@ async def test_activity_binds_only_first_session_then_uses_authoritative_device(
     fake = BindableClient(recheck_error=error)
     result = await RaccoonProvider(client=fake).activity(DATA)
     assert result.ok is (error is None)
-    expected = ["visit", "bind", "visit"] + (["heartbeat"] if error is None else [])
+    expected = ["visit", "visit", "bind", "visit"] + (["heartbeat"] if error is None else [])
     assert [call[0] for call in fake.calls] == expected
     if error is None:
         assert fake.calls[-1] == ("heartbeat", TOKEN, "upstream-device")
@@ -639,7 +640,7 @@ async def test_activity_does_not_report_success_when_binding_is_rejected(uid):
     fake = BindableClient(binds=False)
     result = await RaccoonProvider(client=fake).activity({**DATA, "uid": uid})
     assert not result.ok and "重新登录" in result.message
-    assert [call[0] for call in fake.calls] == (["visit", "bind"] if uid else ["visit"])
+    assert [call[0] for call in fake.calls] == (["visit", "visit", "bind"] if uid else ["visit"])
 
 
 async def test_checkin_recovers_unbound_session_then_uses_grant_ledger(frozen_now):
@@ -647,8 +648,8 @@ async def test_checkin_recovers_unbound_session_then_uses_grant_ledger(frozen_no
     result = await RaccoonProvider(client=fake).checkin(DATA)
     assert result.ok and result.credit == 300
     assert [call[0] for call in fake.calls] == [
-        "visit", "bills", "bind", "visit", "page_boot", "quota", "bills"]
-    assert fake.calls[4] == ("page_boot", TOKEN, "upstream-device")
+        "visit", "bills", "visit", "bind", "visit", "page_boot", "quota", "bills"]
+    assert fake.calls[5] == ("page_boot", TOKEN, "upstream-device")
 
 
 async def test_checkin_uses_grant_even_when_balance_probe_fails(frozen_now):

@@ -14,14 +14,22 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
+import logging
 from collections.abc import Callable
 from typing import Any
 
 from ..compat.openai.request import InvalidRequest
 from ..provider.login_identity import login_identities_for
+from ..provider.probe_failure import relogin_reason
+from ..request_context import credential_scope
 from .deps import Services
+
+logger = logging.getLogger(__name__)
+_CHAT_CREDENTIAL_PROBES = frozenset({"officeace"})
+LOGIN_VALIDATION_TIMEOUT_SECONDS = 5.0
 
 #: 登录落库的渠道锁：单进程内同一渠道的「查 → 合并 → 新增」串行化。
 #:
@@ -160,3 +168,53 @@ async def save_login_credential(
             provider=provider_id, credential_data=credential_data,
             nickname=nickname_for_new(), added_by=added_by, tags=tags)
         return credential_id, False
+
+
+def _forget_pending(task: asyncio.Task, pending: list) -> None:
+    with contextlib.suppress(ValueError):
+        pending.remove(task)
+
+
+def schedule_login_validation(services: Services, credential_id: str,
+                              provider_id: str, pending: list) -> bool:
+    """把登录后聊天凭据校验交给后台任务（COD-37，仅 officeace）。"""
+    if provider_id not in _CHAT_CREDENTIAL_PROBES:
+        return False
+    task = asyncio.create_task(
+        validate_login_credential(services, credential_id, provider_id))
+    pending.append(task)
+    task.add_done_callback(lambda done: _forget_pending(done, pending))
+    return True
+
+
+async def validate_login_credential(services: Services, credential_id: str,
+                                    provider_id: str) -> str:
+    """登录落库后只读校验聊天凭据（5s 上限）；仅 DEAD 写回需重新登录。"""
+    if provider_id not in _CHAT_CREDENTIAL_PROBES:
+        return ""
+    provider = services.registry.get(provider_id)
+    lister = getattr(provider, "list_models", None)
+    if not callable(lister):
+        return ""
+    try:
+        data = services.credentials.credential_data(credential_id)
+    except Exception:  # noqa: BLE001 - 解密失败等不阻断登录
+        logger.warning("登录后校验跳过 %s：取不到凭证明文", credential_id)
+        return ""
+    if data is None:
+        return ""
+    try:
+        with credential_scope(credential_id):
+            await asyncio.wait_for(lister(data),
+                                   timeout=LOGIN_VALIDATION_TIMEOUT_SECONDS)
+    except TimeoutError:
+        logger.warning("登录后校验未完成 %s：上游 %.0fs 内没有响应",
+                       credential_id, LOGIN_VALIDATION_TIMEOUT_SECONDS)
+        return ""
+    except Exception as error:  # noqa: BLE001 - 校验失败不影响登录结果
+        reason = relogin_reason(provider_id, error, provider)
+        if reason:
+            services.credentials.mark_relogin_required(credential_id, reason)
+            logger.warning("登录后校验失败 %s：%s", credential_id, reason)
+            return reason
+    return ""

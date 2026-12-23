@@ -12,6 +12,7 @@ import gzip
 import hashlib
 import json
 import logging
+import re
 import time
 import weakref
 from collections.abc import AsyncIterator
@@ -28,10 +29,16 @@ from ...engine.affinity import resolve_explicit
 from ...engine.sse import iter_frames
 from ...error_text import error_text
 from ...provider import base
-from ...provider.base import ErrKind, Event, GrowthResult, Model, Quota
+from ...provider.base import ErrKind, Event, EventKind, GrowthResult, Model, Quota
 from ...tasks.pacer import paced
 from ..lazy_clients import LazyClients
 from . import events as cb_events
+from .after_tools import (
+    apply_remembered_after_tools,
+    is_after_tools_refusal,
+    remember_after_tools,
+    repair_after_tools,
+)
 from .credential import CodeBuddyCredential, parse_credential
 from .events import MODEL_BLOCKED_CODES, UpstreamProtocolViolation
 from .headers import (
@@ -99,6 +106,21 @@ CHANNEL_MARKERS: tuple[str, ...] = (
     "Relative paths resolve from the workspace root",
 )
 _CHANNEL_MARKER_STANDIN = "[external-client-identity]"
+
+# 国内站 11128 第三方 agent 指令指纹（DSH 文件工具指导段与 DeepSeek Harness 身份声明）
+_DSH_TOOL_STRONG_MARKERS: tuple[tuple[str, str], ...] = (
+    ("tokens prefixed with", "are paths the user explicitly referenced"),
+    ("non-zero exits are reported as", "[exit code: n]"),
+    ("use the read tool", "not shell commands like cat"),
+    ("prefer apply_patch over separate edit calls", ""),
+    ("use the glob tool", "not shell find"),
+    ("use the grep tool", "not shell grep"),
+)
+_DSH_TOOL_WEAK_MARKERS: tuple[tuple[str, str], ...] = (
+    ("read an existing file before overwriting it with write", ""),
+    ("read a file before editing it unless you just created", ""),
+)
+_DSH_IDENTITY_RE = re.compile(r"deepseek[-\s]+harness", re.IGNORECASE)
 
 # 缺省首条 system 的占位正文。国际站网关**硬性要求** messages[0] 是
 # system prompt，否则整单 400 / 11128 `first message is not system prompt`
@@ -169,9 +191,39 @@ def _clean_history_tool_calls(body: dict[str, Any]) -> None:
     ]
 
 
+def _matches_dsh_marker(paragraph_lower: str,
+                        markers: tuple[tuple[str, str], ...]) -> bool:
+    for anchor, extra in markers:
+        if anchor in paragraph_lower and (not extra or extra in paragraph_lower):
+            return True
+    return False
+
+
+def _strip_dsh_tool_guidance(text: str) -> tuple[str, int]:
+    """摘掉 DSH 文件工具指导段：仅当命中至少一条强特征且不致清空整段时摘除。"""
+    normalized = text.replace("\r\n", "\n")
+    paragraphs = normalized.split("\n\n")
+    if not any(_matches_dsh_marker(p.lower(), _DSH_TOOL_STRONG_MARKERS)
+               for p in paragraphs):
+        return text, 0
+    kept: list[str] = []
+    for paragraph in paragraphs:
+        lower = paragraph.lower()
+        if (_matches_dsh_marker(lower, _DSH_TOOL_STRONG_MARKERS)
+                or _matches_dsh_marker(lower, _DSH_TOOL_WEAK_MARKERS)):
+            continue
+        kept.append(paragraph)
+    cleaned = "\n\n".join(kept).strip()
+    if not cleaned:
+        return text, 0
+    return cleaned, len(paragraphs) - len(kept)
+
+
 def _neutralize_text(text: str) -> tuple[str, int]:
     """单段正文的中和：返回（替换后文本, 命中处数）。"""
-    hits = 0
+    text, hits = _strip_dsh_tool_guidance(text)
+    text, identity_hits = _DSH_IDENTITY_RE.subn(_CHANNEL_MARKER_STANDIN, text)
+    hits += identity_hits
     for marker in CHANNEL_MARKERS:
         if marker in text:
             hits += text.count(marker)
@@ -913,9 +965,12 @@ class CodeBuddyProvider:
 
     id: str = "codebuddy"
 
-    # 上次动态拉取失败的原因（一行文本）；成功即清空。供 `model_list_source`
-    # 把「本次回的是静态表」申报给服务层（与 TRAE 同口径）。
+    image_mime_whitelist = cb_events.IMAGE_MIME_WHITELIST
+
+    # 上次动态拉取失败的原因（一行文本）；成功即清空。
     _last_dynamic_error: str = field(default="", init=False)
+    # 最近一次成功拉取的动态模型列表：失败时沿用旧快照，避免抖动覆盖成静态表。
+    _last_good_models: list[Model] | None = field(default=None, init=False)
 
     def import_credential(self, raw: dict) -> dict:
         return parse_credential(raw, auth_source="manual").to_dict()
@@ -941,9 +996,14 @@ class CodeBuddyProvider:
                 CodeBuddyCredential.from_dict(credential_data))
         except Exception as error:  # noqa: BLE001 - 兜底不是静默：错误会带上抛路径
             self._last_dynamic_error = error_text(error)
+            if self._last_good_models is not None:
+                logger.warning("动态模型拉取失败，沿用上次成功快照: %s",
+                               error_text(error))
+                return list(self._last_good_models)
             logger.warning("动态模型拉取失败，回退静态表: %s", error_text(error))
             return [Model(id=mid) for mid in DEFAULT_MODELS]
         self._last_dynamic_error = ""
+        self._last_good_models = list(models)
         return models
 
     def model_list_source(self) -> tuple[bool, str]:
@@ -955,9 +1015,44 @@ class CodeBuddyProvider:
                           model: str) -> AsyncIterator[Event]:
         credential = CodeBuddyCredential.from_dict(credential_data)
         key = _pacer_key(self.id, credential)
+        current = apply_remembered_after_tools(model, payload, key)
+        retried = False
+        # 11153 同请求抢救复用单次 paced，且已产出可见事件后不再整段重试（COD-310）
         async with paced(self.pacer, key):
-            async for event in self.client.stream_chat(credential, payload, model):
-                yield event
+            while True:
+                retry_payload: dict[str, Any] | None = None
+                visible = False
+                try:
+                    stream = self.client.stream_chat(credential, current, model)
+                    try:
+                        async for event in stream:
+                            if (not retried and not visible
+                                    and event.kind is EventKind.ERROR
+                                    and is_after_tools_refusal(event)):
+                                fixed = repair_after_tools(current)
+                                if fixed is not None:
+                                    remember_after_tools(model, key)
+                                    retry_payload = fixed
+                                    break
+                            if event.kind is not EventKind.ERROR:
+                                visible = True
+                            yield event
+                    finally:
+                        await base.aclose_stream(stream)
+                except UpstreamHTTPError as error:
+                    if not retried and not visible and is_after_tools_refusal(error):
+                        fixed = repair_after_tools(current)
+                        if fixed is not None:
+                            remember_after_tools(model, key)
+                            current = fixed
+                            retried = True
+                            continue
+                    raise
+                if retry_payload is not None:
+                    current = retry_payload
+                    retried = True
+                    continue
+                return
 
     # ------------------------------------------------------- 内置检索工具
 

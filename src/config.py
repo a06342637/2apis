@@ -93,6 +93,8 @@ class Settings(BaseSettings):
 
     # 服务
     public_base_url: str = "http://127.0.0.1:8000"
+    # OAuth 回调基址强制覆盖（如 http://127.0.0.1:8000，远程部署 TRAE 回调固定回环用）
+    oauth_callback_base: str = ""
     host: str = "127.0.0.1"
     port: int = 8000
     data_dir: str = "./data"
@@ -191,6 +193,8 @@ class Settings(BaseSettings):
     zen_client_profile: str = "legacy"
     zen_gate_tools: str = "bash,read"
     zen_user_agent: str = ""
+    # Zen 免费档模型探活开关（默认关闭，避免每次刷新清单真发推理消耗免费额度）
+    zen_probe_enabled: bool = False
     # Kilo Gateway 免费层：标准 OpenAI 协议、无门禁、无凭证，端点白名单同样
     # 只为防误配。免费模型由上游 `isFree` 标记识别（见 provider/kilo/client.py）。
     kilo_api_endpoint: str = "https://api.kilo.ai/api/gateway"
@@ -781,6 +785,16 @@ class Settings(BaseSettings):
     def trae_identities(self) -> frozenset[int] | None:
         """TRAE 本账号身份集合；留空 = None（不做身份过滤，老行为）。"""
         return parse_identity_set(self.trae_account_identities)
+
+    @field_validator("oauth_callback_base")
+    @classmethod
+    def _validate_oauth_callback_base(cls, value: str) -> str:
+        if not value.strip():
+            return value
+        problem = public_base_url_problem(value)
+        if problem is not None:
+            raise ValueError(problem.replace("PUBLIC_BASE_URL", "OAUTH_CALLBACK_BASE"))
+        return value
 
     def is_admin(self, username: str) -> bool:
         return username in self.admin_set

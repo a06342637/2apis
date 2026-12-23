@@ -35,6 +35,12 @@ RESTRICTED_COOLDOWN_SECONDS = 2 * 3600
 # 每次到期原样再撞正是上游点名的自动化重试模式（2026-10-27 实测一天撞了 4 轮）。
 # 按命中次数指数退避，封顶 7 天；上游真的给了更晚的 Retry-After 仍按 24h 上限采纳。
 RESTRICTED_COOLDOWN_MAX_SECONDS = 7 * 86400
+# 小浣熊账号级风控（200108/200109）：3h 起步（200108 经 retry_at 抬到 12h），封顶 24h。
+RACCOON_CLIENT_BLOCKED_COOLDOWN_SECONDS = 3 * 3600
+RACCOON_RESTRICTED_COOLDOWN_MAX_SECONDS = 24 * 3600
+# 灵犀账号对话通路权限被收回（PermissionDenied）：6h 起步、封顶 3 天。
+LINGXI_PERMISSION_DENIED_COOLDOWN_SECONDS = 6 * 3600
+LINGXI_PERMISSION_DENIED_MAX_SECONDS = 3 * 86400
 ERR_THRESHOLD = 3
 MAX_ROTATE = 3
 MAX_ROUND_ROBIN_RECORDS = 4096
@@ -182,6 +188,17 @@ def blocked_backoff_duration(hits: int) -> int:
     """负缓存 TTL：BLOCKED_BASE 起按 `1 << min(hits-1, BLOCKED_SHIFT_MAX)` 放大，封顶。"""
     shift = min(max(hits - 1, 0), BLOCKED_SHIFT_MAX)
     return min(BLOCKED_BASE_SECONDS << shift, BLOCKED_MAX_SECONDS)
+
+
+def restricted_backoff(provider: str | None = None) -> tuple[int, int]:
+    """账号级风控的 (首枪时长, 天花板)：按渠道分档。"""
+    if provider == "raccoon":
+        return (RACCOON_CLIENT_BLOCKED_COOLDOWN_SECONDS,
+                RACCOON_RESTRICTED_COOLDOWN_MAX_SECONDS)
+    if provider == "lingxi":
+        return (LINGXI_PERMISSION_DENIED_COOLDOWN_SECONDS,
+                LINGXI_PERMISSION_DENIED_MAX_SECONDS)
+    return RESTRICTED_COOLDOWN_SECONDS, RESTRICTED_COOLDOWN_MAX_SECONDS
 
 
 def concurrency_cooldown_cap(provider: str | None = None) -> int:
@@ -632,8 +649,8 @@ class Scheduler:
             # 而重复撞击已经被封的账号正是上游判「自动化」的证据。
             # 上游提示最多延长到24h；本次本地退避更长时保持本地时长。
             level = max(candidate.err_count, 0)
-            duration = min(RESTRICTED_COOLDOWN_SECONDS * (2 ** min(level, 8)),
-                           RESTRICTED_COOLDOWN_MAX_SECONDS)
+            base, ceiling = restricted_backoff(candidate.provider)
+            duration = min(base * (2 ** min(level, 8)), ceiling)
             if (candidate.cooling_until is not None
                     and candidate.cooling_until > now):
                 # 冷却期内的重复命中（在途并发迟到响应等）不再抬高 err_count / 翻倍退避；

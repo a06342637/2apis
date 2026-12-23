@@ -30,7 +30,11 @@ from ..provider.base import AuthResult
 from ..provider.trae.callback import login_trace_id
 from ..webapp.security import session_cookie_secure
 from .authorize import PENDING_CALLBACK_TTL_SECONDS, CallbackReplacement
-from .credential_login import replace_credential, save_login_credential
+from .credential_login import (
+    replace_credential,
+    save_login_credential,
+    schedule_login_validation,
+)
 from .deps import (
     SESSION_COOKIE,
     Principal,
@@ -115,6 +119,9 @@ def resolve_public_callback_url(settings: Settings,
     origin：能打到本服务的那个地址，浏览器同样能打到。请求已通过
     `host_allowed` 白名单，故这里采信 Host 头不会放大攻击面。
     """
+    forced = (settings.oauth_callback_base or "").strip().rstrip("/")
+    if forced:
+        return forced + "/authorize"
     base = settings.public_base_url.rstrip("/")
     if request is not None and _browser_cannot_reach(_host_of(base)):
         request_host = _host_of(request.headers.get("host", "") or request.url.netloc)
@@ -205,7 +212,7 @@ def _callback_replacement(request: Request, username: str, provider_id: str,
 def create_router(services: Services) -> APIRouter:
     router = APIRouter()
 
-    async def finish_upstream_login(principal: Principal, provider_id: str,
+    async def finish_upstream_login(request: Request, principal: Principal, provider_id: str,
                                     result: AuthResult, target: str) -> dict:
         if target:
             await replace_credential(services, target, provider_id,
@@ -217,7 +224,13 @@ def create_router(services: Services) -> APIRouter:
                 nickname=result.nickname, added_by=principal.username)
         _record_oauth_import(services, principal, provider_id, credential_id, merged=merged)
         services.schedule_probe(credential_id)
-        return {"status": "success", "credential_id": credential_id, "merged": merged}
+        pending = getattr(request.app.state, "pending_probes", None)
+        queued = (schedule_login_validation(services, credential_id, provider_id, pending)
+                  if isinstance(pending, list) else False)
+        body: dict = {"status": "success", "credential_id": credential_id, "merged": merged}
+        if queued:
+            body["validation"] = "pending"
+        return body
 
     @router.post("/api/auth/login")
     async def login(request: Request, payload: dict,
@@ -345,16 +358,17 @@ def create_router(services: Services) -> APIRouter:
         target = str(payload.get("credential_id") or "")
         if target and services.credentials.provider_of(target) != provider_id:
             raise InvalidRequest("当前账号已不存在或渠道不匹配。")
+        realm = str(payload.get("realm") or payload.get("domain") or "") or None
         if provider_id in services.upstream_auth:
             oauth = services.upstream_auth[provider_id]
             owner = _oauth_owner(principal.username, target)
-            # `force_login`（换账号）只有支持它的渠道认：浏览器里还留着上一个
-            # 账号的上游会话时，不先登出就会被云端直接放行成「同一个账号再登
-            # 一遍」，用户点了「新增账号」却始终拿不到另一条凭证。
-            session = (await oauth.start(owner,
-                                         force_login=bool(payload.get("force_login")))
-                       if "force_login" in inspect.signature(oauth.start).parameters
-                       else await oauth.start(owner))
+            extra: dict = {}
+            params = inspect.signature(oauth.start).parameters
+            if "force_login" in params:
+                extra["force_login"] = bool(payload.get("force_login"))
+            if "realm" in params and realm:
+                extra["realm"] = realm
+            session = await oauth.start(owner, **extra)
         else:
             provider = services.registry.get(provider_id)
             builder = getattr(provider, "start_auth", None)
@@ -401,7 +415,7 @@ def create_router(services: Services) -> APIRouter:
             return {"status": "pending"}
         # 登录成功：直接落库，绝不在响应里回传 token。
         # 同一上游账号再次登录 = 更新既有凭证，避免池子里出现重复账号。
-        return await finish_upstream_login(principal, provider_id, result, target)
+        return await finish_upstream_login(request, principal, provider_id, result, target)
 
     @router.post("/api/auth/upstream/cancel")
     async def upstream_auth_cancel(request: Request, payload: dict,
@@ -463,9 +477,9 @@ def create_router(services: Services) -> APIRouter:
                 services, request.app.state.pending_callbacks,
                 principal.username, provider_id, raw_url, state)
         if replacement is None:
-            return await finish_upstream_login(principal, provider_id, result, target)
+            return await finish_upstream_login(request, principal, provider_id, result, target)
         try:
-            response = await finish_upstream_login(principal, provider_id, result, target)
+            response = await finish_upstream_login(request, principal, provider_id, result, target)
         except InvalidRequest as error:
             replacement.outcome = str(error)
             raise

@@ -68,7 +68,7 @@ def _classify_code(code: Any) -> int:
         value = int(code)
     except (TypeError, ValueError):
         return 502
-    if value in (11101, 11128, 11135):
+    if value in (11101, 11128, 11133, 11135):
         return 400
     if value in (14018, 1005):
         return 429
