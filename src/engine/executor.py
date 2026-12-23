@@ -1806,8 +1806,14 @@ class Executor:
                 last_error, last_kind = turn_error, turn_kind
             except Exception as error:  # noqa: BLE001 - 统一转为冷却或上抛
                 if isinstance(error, InvalidRequest):
-                    # 渠道出站组装阶段的本地请求校验（如 CodeArts 图片超限 / top_p）：
-                    # 未发上游、不冷却，直接以原可行动文案 400 收尾。
+                    # 渠道出站组装/预检阶段的本地请求校验（如 CodeArts 图片超限 / Miora 暂停）：
+                    # 未发上游、不冷却，留痕 invalid_request 后以原可行动文案 400 收尾。
+                    if emitted or not attributed:
+                        self._record_unclassified_failure(
+                            username=state.username, provider_id=provider_id,
+                            credential_id=credential_id, model=target.model,
+                            started=state.started, error=error,
+                            usage=state.translator.usage)
                     raise _ModelExhausted(str(error), "invalid_request") from None
                 reason = _content_rejection_reason(error)
                 if reason is not None:
@@ -2560,6 +2566,11 @@ class Executor:
                                    f"{overflow.limit} events")))
             except Exception as error:  # noqa: BLE001
                 if isinstance(error, InvalidRequest):
+                    if not attributed:
+                        self._record_unclassified_failure(
+                            username=username, provider_id=provider_id,
+                            credential_id=credential_id, model=target.model,
+                            started=started, error=error)
                     raise
                 reason = _content_rejection_reason(error)
                 if reason is not None:

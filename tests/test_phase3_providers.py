@@ -73,6 +73,7 @@ def test_raccoon_events_client_sampling_and_bind_contract():
     assert raccoon_events.risk_control_retry_at(b200109, 1000) is None
     err = raccoon_client.UpstreamHTTPError(429, b200108)
     assert err.retry_at is not None and err.retry_after_seconds == pytest.approx(12 * 3600)
+    assert raccoon_client.UpstreamHTTPError(429, b200108, retry_at=9999).retry_at == 9999
     assert raccoon_client.UpstreamHTTPError(429, b200109).retry_at is None
 
     # 200009 / 1000007 与 COD-312 收窄中文判据
@@ -457,7 +458,23 @@ async def test_codebuddy_events_dsh_snapshot_and_after_tools_rescue():
     got3 = [e async for e in prov.stream_chat(cred_data, payload, "m-vis")]
     assert len(got3) == 2 and got3[1].kind is EventKind.ERROR
 
-    # 无法修复的形态直接透传错误
+    # 无法修复的形态（HTTP 与流内）直接透传错误
+    fc.outcomes = [
+        [
+            Event(
+                kind=EventKind.ERROR,
+                error_code=11153,
+                error_message="must end with a user message",
+            )
+        ]
+    ]
+    got4 = [
+        e
+        async for e in prov.stream_chat(
+            cred_data, {"messages": [{"role": "user", "content": "x"}]}, "m-no-stream"
+        )
+    ]
+    assert len(got4) == 1 and got4[0].error_code == 11153
     fc.outcomes = [cb_client.UpstreamHTTPError(400, b'{"code":11153}')]
     with pytest.raises(cb_client.UpstreamHTTPError):
         [
@@ -482,6 +499,10 @@ async def test_trae_qoder_officeace_lingxi_zen_and_set_enabled():
             trae_cred.TraeCredential(access_token="", device_id="")
         )
         == ""
+    )
+    assert (
+        "X-Device-Id"
+        not in trae_client.solo_headers(trae_cred.TraeCredential(access_token="", device_id=""))
     )
     c_hex = trae_cred.TraeCredential(access_token="tok", uid="u1", device_id="abcdef" * 5)
     norm = trae_client._normalized_device_id(c_hex)
@@ -538,6 +559,7 @@ async def test_trae_qoder_officeace_lingxi_zen_and_set_enabled():
         qoder_events.is_disabled_quota("Qoder credits are used up and model is disabled")
         is True
     )
+    assert qoder_events.is_disabled_quota('{"error":"plain"}') is False
     assert qoder_events.is_disabled_quota("normal rate limit") is False
     hints = qoder_client._disabled_quota_retry_hints(
         429, b'{"error":{"code":"insufficient_quota"}}', {}, 1000
@@ -560,6 +582,7 @@ async def test_trae_qoder_officeace_lingxi_zen_and_set_enabled():
 
     assert "APIG.1009" in relogin_reason("officeace", _DeadErr(401, b"APIG.1009"), oa_prov)
     assert relogin_reason("officeace", _DeadErr(401, b"APIG.0303"), oa_prov) != ""
+    assert relogin_reason("officeace", _DeadErr(401, b"APIG.1009"), object()) != ""
 
     pending: list = []
     assert schedule_login_validation(SimpleNamespace(), "c1", "codearts", pending) is False
@@ -632,6 +655,82 @@ async def test_trae_qoder_officeace_lingxi_zen_and_set_enabled():
     assert schedule_login_validation(svc_dead, "c1", "officeace", pending) is True
     await asyncio.gather(*list(pending))
     assert pending == []
+
+    async def _ok_list(_d):
+        return []
+
+    svc_ok = SimpleNamespace(
+        registry={"officeace": SimpleNamespace(list_models=_ok_list)},
+        credentials=SimpleNamespace(credential_data=lambda _cid: {"k": 1}),
+    )
+    assert await validate_login_credential(svc_ok, "c1", "officeace") == ""
+
+    # admin_auth 路由覆盖：qoder start 传 realm=intl，officeace poll 返回 validation="pending"
+    from fastapi import FastAPI
+
+    from src.api.admin_auth import create_router as create_auth_router
+    from src.auth.session import SESSION_COOKIE, create_session_token
+    from src.provider.base import AuthResult
+
+    db_auth = Database(":memory:")
+    apply_schema(db_auth.connect())
+    try:
+        creds_auth = CredentialRepository(db_auth, CredentialCipher(SECRET))
+        seen_realms: list[str | None] = []
+
+        class _FakeQoderOAuth:
+            async def start(self, _user: str, *, realm: str | None = None):
+                seen_realms.append(realm)
+                return SimpleNamespace(
+                    flow="poll", state="st1", auth_url="https://qoder.sh", interval=5,
+                    callback_url=None,
+                )
+
+        class _FakeOAOAuth:
+            async def poll(self, _state: str, _user: str):
+                return AuthResult(credential_data={"model_app_key": "k"}, nickname="oa1")
+
+        from src.auth.users import DbUserStore, create_password_hash
+        from src.db.repo import AuditRepository, UserRepository
+
+        u_repo = UserRepository(db_auth)
+        u_repo.create("root", create_password_hash("pw12345678"), role="admin")
+        svc_auth = SimpleNamespace(
+            settings=Settings(_env_file=None, APP_SECRET=SECRET),
+            users=DbUserStore(u_repo),
+            user_repo=u_repo,
+            credentials=creds_auth,
+            audit=AuditRepository(db_auth),
+            registry={"officeace": SimpleNamespace(list_models=_ok_list)},
+            upstream_auth={"qoder": _FakeQoderOAuth(), "officeace": _FakeOAOAuth()},
+            schedule_probe=lambda _cid: None,
+        )
+        app_auth = FastAPI()
+        app_auth.state.services = svc_auth
+        app_auth.state.pending_probes = []
+        app_auth.include_router(create_auth_router(svc_auth))
+        hdr = {
+            "Cookie": f"{SESSION_COOKIE}={create_session_token('root', SECRET)}",
+            "X-Requested-With": "XMLHttpRequest",
+        }
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app_auth), base_url="http://testserver"
+        ) as c_auth:
+            r_start = await c_auth.post(
+                "/api/auth/upstream/start",
+                headers=hdr,
+                json={"provider": "qoder", "realm": "intl"},
+            )
+            assert r_start.status_code == 200 and seen_realms == ["intl"]
+            r_poll = await c_auth.post(
+                "/api/auth/upstream/poll",
+                headers=hdr,
+                json={"provider": "officeace", "state": "s1"},
+            )
+            assert r_poll.status_code == 200 and r_poll.json().get("validation") == "pending"
+            await asyncio.gather(*list(app_auth.state.pending_probes))
+    finally:
+        db_auth.close()
 
     # set_enabled(True) 同步解除硬禁用（不动冷却）
     db = Database(":memory:")

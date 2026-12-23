@@ -26,8 +26,9 @@ def test_prepare_body_function_choice_without_name_is_dropped():
 def test_solo_headers_include_device_and_auth():
     from src.provider.trae.client import solo_headers
 
-    headers = solo_headers(TraeCredential(access_token="a", machine_id="m", device_id="d"))
-    assert headers["X-Machine-Id"] == "m" and headers["X-Device-Id"] == "d"
+    headers = solo_headers(
+        TraeCredential(access_token="a", machine_id="m", device_id="1234567890123456"))
+    assert headers["X-Machine-Id"] == "m" and headers["X-Device-Id"] == "1234567890123456"
     # 原 SOLOHeaders 实测必须的头：Authorization 与 X-Cloudide-Token 并存
     assert headers["Authorization"] == "Cloud-IDE-JWT a"
     assert headers["X-Cloudide-Token"] == "a"
