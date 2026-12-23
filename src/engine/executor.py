@@ -2565,13 +2565,6 @@ class Executor:
                     error_message=(f"upstream complete exceeded "
                                    f"{overflow.limit} events")))
             except Exception as error:  # noqa: BLE001
-                if isinstance(error, InvalidRequest):
-                    if not attributed:
-                        self._record_unclassified_failure(
-                            username=username, provider_id=provider_id,
-                            credential_id=credential_id, model=target.model,
-                            started=started, error=error)
-                    raise
                 reason = _content_rejection_reason(error)
                 if reason is not None:
                     # 内容拒绝：不换号、不冷却、不转回退模型（见 `_record_content_rejection`）。
