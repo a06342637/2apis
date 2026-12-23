@@ -859,6 +859,8 @@ def test_migrate_adds_log_attribution_columns_to_legacy_db(tmp_path):
     try:
         conn = db.connect()
         apply_schema(conn)
+        conn.execute("DROP INDEX IF EXISTS idx_log_events_provider")
+        conn.execute("DROP INDEX IF EXISTS idx_log_events_credential")
         conn.execute("ALTER TABLE log_events DROP COLUMN provider")
         conn.execute("ALTER TABLE log_events DROP COLUMN credential_id")
         conn.execute("PRAGMA user_version = 46")
