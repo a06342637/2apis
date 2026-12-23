@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+from ..auth.access import binding_allows, parse_provider_bindings
 from ..compat.openai.request import ChatRequest, InvalidRequest
 from ..engine.model_resolver import resolve
 from ..model_alias import parse_model_aliases
@@ -19,7 +20,7 @@ def force_image_request(services: Services, request: ChatRequest,
     """显式 image_generation 选择只进入 Miora，先拒绝渠道/开关/账号冲突。"""
     if request.raw.get("miora_image_generation_forced") is not True:
         return request, principal.provider_binding
-    if principal.provider_binding not in ("", "miora"):
+    if not binding_allows(principal.provider_binding, "miora"):
         raise InvalidRequest("forced image_generation requires a Miora API key binding")
     target = resolve(request.model, services.settings.default_model)
     if request.model and target.forced and target.providers != ("miora",):
@@ -62,9 +63,14 @@ def ensure_chat_endpoint(services: Services, request: ChatRequest, principal: Ap
         return
     target = resolve(request.model, services.settings.default_model)
     binding = principal.provider_binding
-    if binding and target.forced and target.providers != (binding,):
+    allowed = parse_provider_bindings(binding)
+    if allowed and target.forced and target.providers[0] not in allowed:
         return
-    providers = {binding} if binding else set(target.providers)
+    providers = (
+        set(target.providers)
+        if target.forced
+        else (set(allowed) if allowed else set(target.providers))
+    )
     rows = services.credentials.candidates(providers, selectable_only=True, model=target.model)
     matches: list[Model] = []
     unknown = False
@@ -79,7 +85,7 @@ def ensure_chat_endpoint(services: Services, request: ChatRequest, principal: Ap
                 matches.append(entry)
     else:
         active = {row.provider for row in rows if row.provider in services.registry}
-        if not target.forced and not binding:
+        if not target.forced and (not allowed or len(allowed) > 1):
             known = {provider for provider, aliases in services.model_aliases.items()
                      if target.model.lower() in aliases}
             if known:

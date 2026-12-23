@@ -14,7 +14,7 @@ from typing import Any
 
 import httpx
 
-from ..auth.access import model_allowed
+from ..auth.access import binding_allows, model_allowed, parse_provider_bindings
 from ..db.crypto import CredentialDecryptError
 from ..engine.scheduler import Candidate, ErrorOutcome
 from ..error_text import error_text
@@ -180,7 +180,7 @@ async def account_model_tables(
     fast_listing: bool = False,
 ) -> dict[str, dict[str, Model]]:
     """仅加载已选启用账号；聊天可提前结束，显式目录读取仍收集所有就绪结果。"""
-    if provider_binding != "miora" or include_unavailable or force:
+    if parse_provider_bindings(provider_binding) != ("miora",) or include_unavailable or force:
         # 完整目录、显式刷新和混合渠道仍须收集全量结果。
         ready_for_chat = None
         exact_chat_model = None
@@ -201,7 +201,7 @@ async def account_model_tables(
             candidate.credential_id in selected
             and candidate.enabled
             and not candidate.disabled
-            and (not provider_binding or candidate.provider == provider_binding)
+            and binding_allows(provider_binding, candidate.provider)
             and candidate.provider in services.registry
         ):
             if candidate.is_token_expired_unrefreshable(now_ts):

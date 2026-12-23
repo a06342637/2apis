@@ -31,7 +31,7 @@ from .deps import (
     get_services,
     read_json_body,
 )
-from .endpoints import dispatch_compat, ensure_model_allowed
+from .endpoints import apply_key_aliases, dispatch_compat, ensure_model_allowed
 from .miora_preflight import reject_retired_miora
 
 # 支持的动作（Gemini 的路径级 RPC 名）。
@@ -114,8 +114,9 @@ async def _count_tokens(request: Request, principal: ApiKeyPrincipal,
 
     与 Anthropic `count_tokens` 同一套启发式：量级正确即可，不转发上游。
     """
-    chat_request = parse_gemini_request(
-        await read_json_body(request), model=model, stream=False)
+    chat_request = apply_key_aliases(
+        parse_gemini_request(await read_json_body(request), model=model, stream=False),
+        principal)
     ensure_model_allowed(chat_request, principal, settings)
     reject_retired_miora(get_services(request), chat_request, principal.provider_binding)
     total = math.ceil(estimate_messages(chat_request.messages))

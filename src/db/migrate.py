@@ -121,7 +121,8 @@ SCHEMA_NAME = "schema.sql"
 # 49：credentials 新增 has_refresh_token；老库补 NULL 按需推导，新写落 0/1。
 # 50：alert_events 新增 read_at；阅读确认不改变恢复状态，老库 NULL=未读。
 # 51：alert_events 新增 deleted_at；隐藏通知并保留持续事件状态。
-SCHEMA_VERSION = 51
+# 52：api_keys 新增 model_aliases；Key 级模型别名（与全局 MODEL_ALIASES 同语法，''=未配置）。
+SCHEMA_VERSION = 52
 
 # (表, 列定义)：历史库升级时逐条补列
 _MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -166,9 +167,10 @@ _MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
     # 积分推算（TRAE 上游不给单请求积分）：老库补 0=历史行全按非推算处理
     ("usage_events", "credit_estimated INTEGER NOT NULL DEFAULT 0"),
     ("usage_hourly", "credit_estimated_known INTEGER NOT NULL DEFAULT 0"),
-    # Key 细粒度策略：模型白名单（''=不限制）/ 到期时间（NULL=不过期），
+    # Key 细粒度策略：模型白名单（''=不限制）/ Key 级别名（''=未配置）/ 到期时间（NULL=不过期），
     # 老库补列后与补列前行为一致
     ("api_keys", "allowed_models TEXT NOT NULL DEFAULT ''"),
+    ("api_keys", "model_aliases TEXT NOT NULL DEFAULT ''"),
     ("api_keys", "expires_at INTEGER"),
     # 成本估算（OpenRouter 刊例价 × 当时汇率）：老库补列后历史成本为 NULL。
     # usage_hourly 的 cost_known=0 表示该小时没有可定价明细，聚合值不可信。

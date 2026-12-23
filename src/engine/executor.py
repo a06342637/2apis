@@ -20,7 +20,7 @@ import httpx
 from anyio import CancelScope
 from starlette.requests import ClientDisconnect
 
-from ..auth.access import model_allowed
+from ..auth.access import model_allowed, parse_provider_bindings
 from ..compat.openai.errors import ServicePaused, UpstreamStreamError, stream_error_frame
 from ..compat.openai.request import ChatRequest, InvalidRequest
 from ..compat.openai.response import (
@@ -1151,31 +1151,38 @@ class Executor:
 
     def _apply_binding(self, target: ModelTarget,
                        binding: str | None, *, account_bound: bool = False) -> ModelTarget:
-        """按 API Key 的渠道绑定收窄候选上游。
+        """按 API Key 的渠道白名单收窄候选上游（支持单渠道与逗号分隔多选）。
 
-        绑定是 Key 的策略，不是请求参数：它把候选固定到该渠道，并把
-        `forced` 置真（跳过模型目录收窄，因为归属已在此校验判断过）。
+        绑定是 Key 的策略，不是请求参数：`parse_provider_bindings` 将其解析为
+        允许的渠道集合（空 = 不限定）。候选上游收窄到该集合并置 `forced=True`
+        （跳过下游跨渠道回退）。`模型@渠道` 强制指定与白名单冲突时直接 400。
 
-        模型确实属于别的渠道时给 400 而不是让它落到「无可用凭证」503——
-        前者是「你请求错了」，后者读起来像服务坏了。目录未就绪（拉取失败）
-        时不做归属判断，保守放行给下游选号，避免用缓存外的信息误拒。
+        模型确实属于白名单外渠道时给 400 而不是落到 503；目录未就绪或按账号
+        绑定时不做全局目录归属拒绝，交由账号级目录与选号处理。
         """
-        if not binding:
+        allowed = parse_provider_bindings(binding)
+        if not allowed:
             return target
-        if target.forced and target.providers != (binding,):
-            raise InvalidRequest(
-                f"model {target.model!r} is bound to provider {target.providers[0]!r} "
-                f"but this api key is restricted to {binding!r}")
+        allowed_set = set(allowed)
+        if target.forced:
+            if target.providers[0] not in allowed_set:
+                raise InvalidRequest(
+                    f"model {target.model!r} is bound to provider {target.providers[0]!r} "
+                    f"but this api key is restricted to {binding!r}")
+            return target
         aliases = self._deps.model_aliases
         if aliases and not account_bound:
             lower = target.model.lower()
             known = tuple(pid for pid in aliases if lower in aliases.get(pid, {}))
-            if known and binding not in known:
-                raise InvalidRequest(
-                    f"model {target.model!r} is not available on provider {binding!r} "
-                    f"(this api key is bound to {binding!r}; provided by "
-                    f"{', '.join(sorted(known))})")
-        return ModelTarget(model=target.model, providers=(binding,), forced=True)
+            if known:
+                narrowed = tuple(pid for pid in allowed if pid in known)
+                if not narrowed:
+                    raise InvalidRequest(
+                        f"model {target.model!r} is not available on provider {binding!r} "
+                        f"(this api key is bound to {binding!r}; provided by "
+                        f"{', '.join(sorted(known))})")
+                return ModelTarget(model=target.model, providers=narrowed, forced=True)
+        return ModelTarget(model=target.model, providers=allowed, forced=True)
 
     def preflight(self, request: ChatRequest,
                   provider_binding: str | None = None,
@@ -1500,7 +1507,10 @@ class Executor:
         # 内容拒绝（可识别的上游内容/渠道风控）：不换号、不冷却、不转回退
         # 模型；本项直接收尾。真正记账/冻结命中在 `_record_content_rejection`。
         content_rejected = False
-        prefer_native_tools = _has_active_client_tools(request) and not target.forced
+        prefer_native_tools = (
+            _has_active_client_tools(request)
+            and (not target.forced or len(target.providers) > 1)
+        )
 
         def terminal(message: str, code: str) -> bytes:
             """终帧：本项未出帧时抛信号让外层试下一链项；已出帧则写错误帧收尾。"""
@@ -2281,7 +2291,10 @@ class Executor:
         # 推理档位降级：与 _stream_loop 同口径（上游拒档 → 原号降一档重试一次）
         effort_cap: str | None = None
         effort_retried = False
-        prefer_native_tools = _has_active_client_tools(request) and not target.forced
+        prefer_native_tools = (
+            _has_active_client_tools(request)
+            and (not target.forced or len(target.providers) > 1)
+        )
 
         while True:
             if pinned is not None:

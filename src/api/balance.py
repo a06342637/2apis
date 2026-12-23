@@ -16,6 +16,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends
 
+from ..auth.access import binding_allows
 from ..auth.rbac import ROLE_ADMIN, ROLE_OPERATOR
 from .deps import ApiKeyPrincipal, Services, api_key_user
 
@@ -35,7 +36,7 @@ def _balance_rows(services: Services, credential_ids: tuple[str, ...],
     for row in services.credentials.list_all():
         if selected and row["id"] not in selected:
             continue
-        if provider_binding and row["provider"] != provider_binding:
+        if not binding_allows(provider_binding, row["provider"]):
             continue
         if _credential_usable(row) and row["quota_total"] is not None:
             yield row

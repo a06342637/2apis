@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from ..auth.access import parse_provider_bindings
 from ..compat.openai.request import ChatRequest, InvalidRequest
 from ..engine.model_resolver import (
     UnknownModelError,
@@ -34,7 +35,8 @@ def _scoped_rows(services: Services, principal: ApiKeyPrincipal, tables):
 def miora_account_scope(services: Services, request: ChatRequest, binding: str) -> tuple[str, ...]:
     """明确走 Miora 的全池请求也逐账号校验目录，不能用池的权限并集选号。"""
     target = resolve(request.model, services.settings.default_model)
-    if binding and binding != "miora":
+    allowed = parse_provider_bindings(binding)
+    if allowed and "miora" not in allowed:
         return ()
     if target.forced and target.providers != ("miora",):
         return ()
@@ -42,7 +44,9 @@ def miora_account_scope(services: Services, request: ChatRequest, binding: str) 
                  if target.model.lower() in aliases}
     if not providers:
         providers = {row.provider for row in services.credentials.candidates(selectable_only=True)}
-    if binding != "miora" and not target.forced and providers != {"miora"}:
+    if allowed:
+        providers &= set(allowed)
+    if allowed != ("miora",) and not target.forced and providers != {"miora"}:
         return ()
     return tuple(row.credential_id for row in services.credentials.candidates(
         ["miora"], selectable_only=True))
@@ -54,8 +58,9 @@ def reject_retired_miora(services: Services, request: ChatRequest, binding: str)
         target = resolve(request.model, services.settings.default_model)
     except UnknownModelError:
         return  # Local token estimates did not require a resolvable upstream.
-    provider = target.providers[0] if target.forced else binding
-    if provider == "miora":
+    allowed = parse_provider_bindings(binding)
+    is_miora_only = target.providers == ("miora",) if target.forced else allowed == ("miora",)
+    if is_miora_only:
         _reject_retired_miora_name(services, target.model)
 
 
@@ -77,12 +82,13 @@ async def preflight_miora(
     """只读取已加载的可信目录；空表、缺表和自动模型保留原执行路径。"""
     target = resolve(request.model, services.settings.default_model)
     binding = principal.provider_binding if provider_binding is None else provider_binding
-    if binding and binding != "miora":
+    allowed = parse_provider_bindings(binding)
+    if allowed and "miora" not in allowed:
         return
     if target.forced and target.providers != ("miora",):
         return
     rows = None
-    if binding != "miora" and not target.forced:
+    if allowed != ("miora",) and not target.forced:
         if account_tables is None:
             return
         rows = _scoped_rows(services, principal, account_tables)

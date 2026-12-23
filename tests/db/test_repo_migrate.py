@@ -953,6 +953,34 @@ def test_alert_read_at_migrates_legacy_rows_without_resolving(memory_repo):
     conn.execute("UPDATE alert_events SET read_at = 200 WHERE id = 'active'")
     apply_schema(conn)
     assert conn.execute("SELECT read_at FROM alert_events WHERE id='active'").fetchone()[0] == 200
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 51
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
     assert "idx_alert_unread" in {
         row[1] for row in conn.execute("PRAGMA index_list(alert_events)").fetchall()}
+
+
+def test_api_key_model_aliases_migrates_legacy_v51_rows(memory_repo):
+    """Schema 51 → 52：老库 api_keys 补 model_aliases='' 且保留已有策略与分组。"""
+    from src.db.migrate import SCHEMA_VERSION
+
+    _, db = memory_repo
+    conn = db.connect()
+    conn.execute("ALTER TABLE api_keys DROP COLUMN model_aliases")
+    conn.execute("PRAGMA user_version = 51")
+    conn.execute(
+        "INSERT INTO api_keys (id, username, name, key_digest, preview, created_at, "
+        "provider_binding, allowed_ips, allowed_models, credential_ids, group_ids, quota) "
+        "VALUES ('k1', 'alice', 'legacy', 'd1', 'sk-…1', 100, 'miora', '', 'glm-*', "
+        "'[]', '[\"grp-1\"]', '')"
+    )
+    apply_schema(conn)
+    row = conn.execute(
+        "SELECT id, provider_binding, allowed_models, group_ids, model_aliases "
+        "FROM api_keys WHERE id = 'k1'"
+    ).fetchone()
+    assert tuple(row) == ("k1", "miora", "glm-*", '["grp-1"]', "")
+    conn.execute("UPDATE api_keys SET model_aliases = 'fast=glm-5.3' WHERE id = 'k1'")
+    apply_schema(conn)
+    assert conn.execute("SELECT model_aliases FROM api_keys WHERE id='k1'").fetchone()[0] == (
+        "fast=glm-5.3"
+    )
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 52

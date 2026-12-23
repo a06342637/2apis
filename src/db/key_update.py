@@ -21,8 +21,8 @@ if TYPE_CHECKING:
 
 #: 管理台可改的列。顺序即审计 detail 的字段顺序（稳定可读）。
 EDITABLE_COLUMNS: tuple[str, ...] = (
-    "name", "provider_binding", "allowed_ips", "allowed_models", "expires_at", "credential_ids",
-    "group_ids",
+    "name", "provider_binding", "allowed_ips", "allowed_models", "model_aliases",
+    "expires_at", "credential_ids", "group_ids",
 )
 
 _EDITABLE = frozenset(EDITABLE_COLUMNS)

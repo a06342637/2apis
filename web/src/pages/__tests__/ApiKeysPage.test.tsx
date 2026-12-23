@@ -189,7 +189,7 @@ describe("ApiKeysPage", () => {
     await openCreateDialog();
 
     await userEvent.type(screen.getByTestId("key-name"), "ci");
-    await userEvent.selectOptions(screen.getByTestId("key-binding"), "codebuddy");
+    await userEvent.click(screen.getByTestId("key-binding-codebuddy"));
     await userEvent.type(screen.getByTestId("key-allowed-ips"), "10.0.0.0/8");
     await userEvent.type(screen.getByTestId("key-allowed-models"), "glm-*");
     // datetime-local 的 value 是本地时区；2026-01-02T03:04 在任意时区都解析为固定 epoch 秒
@@ -211,6 +211,67 @@ describe("ApiKeysPage", () => {
         },
       },
     ]);
+  });
+
+  it("支持多选渠道白名单（保留顺序）与 Key 级模型别名的创建、展示与编辑", async () => {
+    const calls: Array<{ method: string; body: Record<string, unknown> }> = [];
+    const existing = {
+      ...KEY,
+      id: "key_multi",
+      name: "multi",
+      provider_binding: "miora,codearts",
+      model_aliases: "fast=glm-5.3@codearts",
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        if (url === "/api/api-keys" && method === "POST") {
+          calls.push({ method, body: JSON.parse(String(init?.body)) });
+          return jsonResponse({ ...existing, api_key: "sk-multi" });
+        }
+        if (url === "/api/api-keys/key_multi" && method === "PUT") {
+          calls.push({ method, body: JSON.parse(String(init?.body)) });
+          return jsonResponse({ ok: true, changed: ["provider_binding", "model_aliases"] });
+        }
+        return jsonResponse({ api_keys: [existing], total: 1, window: "today" });
+      }),
+    );
+    renderPage(<ApiKeysPage />);
+    await settle();
+
+    expect(screen.getByTestId("key-binding-key_multi")).toHaveTextContent("Miora、CodeArts");
+    expect(screen.getByTestId("key-aliases-key_multi")).toHaveTextContent("fast=glm-5.3@codearts");
+
+    await openCreateDialog();
+    await userEvent.click(screen.getByTestId("key-binding-codearts"));
+    await userEvent.click(screen.getByTestId("key-binding-miora"));
+    await userEvent.type(screen.getByTestId("key-model-aliases"), "fast=glm-5.3@codearts");
+    await userEvent.click(screen.getByTestId("create-key-submit"));
+    await screen.findByTestId("new-key-plaintext");
+    expect(calls[0]).toMatchObject({
+      method: "POST",
+      body: {
+        provider_binding: "codearts,miora",
+        model_aliases: "fast=glm-5.3@codearts",
+      },
+    });
+    await userEvent.click(screen.getByTestId("create-key-close"));
+
+    await userEvent.click(screen.getByTestId("edit-key-key_multi"));
+    expect(screen.getByTestId("edit-key-model-aliases")).toHaveValue("fast=glm-5.3@codearts");
+    await userEvent.click(screen.getByTestId("edit-key-binding-clear"));
+    await userEvent.clear(screen.getByTestId("edit-key-model-aliases"));
+    await userEvent.click(screen.getByTestId("edit-key-save"));
+    await waitFor(() => expect(calls).toHaveLength(2));
+    expect(calls[1]).toMatchObject({
+      method: "PUT",
+      body: {
+        provider_binding: "",
+        model_aliases: "",
+      },
+    });
   });
 
   it("列表展示模型白名单与到期时间，空值给出「不限制 / 永不过期」", async () => {

@@ -42,7 +42,8 @@ import { AnthropicEntry, OpenAIEntry } from "./apikeys/clientEntry";
 import { CcSwitchImportButtons } from "./apikeys/ccSwitch";
 import { KeyRow } from "./apikeys/KeyRow";
 import { AccountScopeSelector, accountScopeIssue, accountScopeMode, type AccountScopeMode } from "./apikeys/AccountScopeSelector";
-import { expiresAtInput, PROVIDER_BINDING_OPTIONS, parseExpiresAt } from "./apikeys/meta";
+import { ProviderBindingPicker } from "./apikeys/binding";
+import { expiresAtInput, parseExpiresAt } from "./apikeys/meta";
 import { QuotaFields, QuotaSection } from "./apikeys/quota";
 import { CopyButton } from "./apikeys/shared";
 
@@ -100,6 +101,7 @@ function ApiKeysContent() {
   const [scopeMode, setScopeMode] = useState<AccountScopeMode>("all");
   const [allowedIps, setAllowedIps] = useState("");
   const [allowedModels, setAllowedModels] = useState("");
+  const [modelAliases, setModelAliases] = useState("");
   const [expiresAt, setExpiresAt] = useState("");
   const [quota, setQuota] = useState<KeyQuota>({ ...EMPTY_QUOTA });
   // 列表行「改配额」对话框：整体替换一把 Key 的配额
@@ -116,6 +118,7 @@ function ApiKeysContent() {
   const [editScopeMode, setEditScopeMode] = useState<AccountScopeMode>("all");
   const [editIps, setEditIps] = useState("");
   const [editModels, setEditModels] = useState("");
+  const [editModelAliases, setEditModelAliases] = useState("");
   const [editExpiresAt, setEditExpiresAt] = useState("");
   const [savingEdit, setSavingEdit] = useState(false);
   const editSavingRef = useRef(false);
@@ -197,6 +200,7 @@ function ApiKeysContent() {
         ...(groupIds.length ? { group_ids: groupIds } : {}),
         allowed_ips: allowedIps.trim(),
         allowed_models: allowedModels.trim(),
+        ...(modelAliases.trim() ? { model_aliases: modelAliases.trim() } : {}),
         expires_at: parseExpiresAt(expiresAt),
         // 全 0（= 不限制）时不带该字段：保持与老后端/老请求体一致，
         // 也让「没配配额」与「显式传空配额」在日志里可区分。
@@ -211,6 +215,7 @@ function ApiKeysContent() {
         setScopeMode("all");
         setAllowedIps("");
         setAllowedModels("");
+        setModelAliases("");
         setExpiresAt("");
         setQuota({ ...EMPTY_QUOTA });
         setCopied(false);
@@ -265,8 +270,9 @@ function ApiKeysContent() {
     setEditCredentialIds([...(key.credential_ids ?? [])]);
     setEditGroupIds([...(key.group_ids ?? [])]);
     setEditScopeMode(accountScopeMode(key.credential_ids ?? [], key.group_ids ?? []));
-    setEditIps(key.allowed_ips);
-    setEditModels(key.allowed_models);
+    setEditIps(key.allowed_ips ?? "");
+    setEditModels(key.allowed_models ?? "");
+    setEditModelAliases(key.model_aliases ?? "");
     setEditExpiresAt(expiresAtInput(key.expires_at));
     setError(null);
   };
@@ -299,6 +305,8 @@ function ApiKeysContent() {
         ...(editGroupIds.length || editingKey.group_ids?.length ? { group_ids: editGroupIds } : {}),
         allowed_ips: editIps.trim(),
         allowed_models: editModels.trim(),
+        ...(editModelAliases.trim() || editingKey.model_aliases
+          ? { model_aliases: editModelAliases.trim() } : {}),
         expires_at: parseExpiresAt(editExpiresAt),
       });
       if (mounted.current && editGeneration.current === generation) setEditingKey(null);
@@ -627,19 +635,12 @@ function ApiKeysContent() {
                     onChange={(event) => setName(event.target.value)}
                   />
                 </Field>
-                <Field label="渠道绑定" htmlFor="key-binding-select">
-                  <Select
-                    id="key-binding-select"
+                <Field label="渠道绑定（多选白名单）">
+                  <ProviderBindingPicker
                     value={binding}
-                    data-testid="key-binding"
-                    onChange={(event) => setBinding(event.target.value)}
-                  >
-                    {PROVIDER_BINDING_OPTIONS.map((option) => (
-                      <option key={option.value} value={option.value}>
-                        {option.label}
-                      </option>
-                    ))}
-                  </Select>
+                    onChange={setBinding}
+                    idPrefix="key-binding"
+                  />
                 </Field>
                 <AccountScopeSelector credentials={accounts} credentialIds={credentialIds} groupIds={groupIds}
                   groups={accountGroups} mode={scopeMode} binding={binding} onChange={changeScope} testidPrefix="key"
@@ -661,6 +662,15 @@ function ApiKeysContent() {
                     data-testid="key-allowed-models"
                     placeholder="例如 glm-*,kimi-k3"
                     onChange={(event) => setAllowedModels(event.target.value)}
+                  />
+                </Field>
+                <Field label="Key 级模型别名（可选，分号分隔：对外名=模型@渠道，优先于全局别名）" htmlFor="key-model-aliases-input">
+                  <Input
+                    id="key-model-aliases-input"
+                    value={modelAliases}
+                    data-testid="key-model-aliases"
+                    placeholder="例如 fast=glm-5.3@codearts;smart=gpt-6.1-sol"
+                    onChange={(event) => setModelAliases(event.target.value)}
                   />
                 </Field>
                 <Field label="到期时间（留空永不过期）" htmlFor="key-expires-at-input">
@@ -800,19 +810,12 @@ function ApiKeysContent() {
                   onChange={(event) => setEditName(event.target.value)}
                 />
               </Field>
-              <Field label="渠道绑定" htmlFor="edit-key-binding-select">
-                <Select
-                  id="edit-key-binding-select"
+              <Field label="渠道绑定（多选白名单）">
+                <ProviderBindingPicker
                   value={editBinding}
-                  data-testid="edit-key-binding"
-                  onChange={(event) => setEditBinding(event.target.value)}
-                >
-                  {PROVIDER_BINDING_OPTIONS.map((option) => (
-                    <option key={option.value} value={option.value}>
-                      {option.label}
-                    </option>
-                  ))}
-                </Select>
+                  onChange={setEditBinding}
+                  idPrefix="edit-key-binding"
+                />
               </Field>
               <AccountScopeSelector credentials={accounts} credentialIds={editCredentialIds} groupIds={editGroupIds}
                 groups={accountGroups} mode={editScopeMode} binding={editBinding} onChange={changeEditScope} testidPrefix="edit-key"
@@ -836,6 +839,16 @@ function ApiKeysContent() {
                   data-testid="edit-key-allowed-models"
                   placeholder="例如 glm-*,kimi-k3"
                   onChange={(event) => setEditModels(event.target.value)}
+                />
+              </Field>
+              <Field label="Key 级模型别名（可选，分号分隔：对外名=模型@渠道，优先于全局别名）"
+                     htmlFor="edit-key-model-aliases-input">
+                <Input
+                  id="edit-key-model-aliases-input"
+                  value={editModelAliases}
+                  data-testid="edit-key-model-aliases"
+                  placeholder="例如 fast=glm-5.3@codearts;smart=gpt-6.1-sol"
+                  onChange={(event) => setEditModelAliases(event.target.value)}
                 />
               </Field>
               <Field label="到期时间（留空永不过期）" htmlFor="edit-key-expires-at-input">

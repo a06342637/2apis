@@ -17,7 +17,12 @@ from ..audit.actions import (
     ACTION_API_KEY_REVEAL,
     ACTION_API_KEY_UPDATE,
 )
-from ..auth.access import normalize_allowed_ips, normalize_allowed_models
+from ..auth.access import (
+    binding_allows,
+    normalize_allowed_ips,
+    normalize_allowed_models,
+    normalize_provider_binding,
+)
 from ..auth.account_binding import normalize_credential_ids
 from ..auth.throttle import ThrottledError
 from ..compat.openai.request import InvalidRequest
@@ -26,7 +31,11 @@ from ..db.key_update import EDITABLE_COLUMNS, update_api_key_fields
 from ..engine.limits import day_start
 from ..engine.model_resolver import KNOWN_PROVIDERS
 from ..key_quota import KeyQuota, parse_key_quota, quota_text
+from ..model_alias import parse_model_aliases
+from ..model_match import match_keys
 from .deps import Services, csrf_protected, principal_from_request, request_ip
+from .model_merge import _finalize
+from .models import credential_providers, merged_entries
 
 # 列表「窗口用量」：值是窗口覆盖的**自然日**数（含今天）。日界与配额判定同一
 # 口径（北京时间 0 点，`day_start`）——`today` 只是 N=1 的退化情形，不引入
@@ -35,12 +44,11 @@ USAGE_WINDOWS: dict[str, int] = {"today": 1, "7d": 7, "30d": 30}
 
 
 def _parse_binding(raw: object) -> str:
-    """校验渠道绑定：空 = 自动；否则必须是已注册渠道。"""
-    binding = str(raw or "").strip().lower()
-    if binding and binding not in KNOWN_PROVIDERS:
-        raise InvalidRequest(
-            f"provider_binding must be empty or one of {', '.join(KNOWN_PROVIDERS)}")
-    return binding
+    """校验渠道白名单：空 = 自动（全部渠道）；否则逗号分隔已注册渠道，去重保序。"""
+    try:
+        return normalize_provider_binding(raw, KNOWN_PROVIDERS)
+    except ValueError as error:
+        raise InvalidRequest(str(error)) from error
 
 
 def _parse_allowed_ips(raw: object) -> str:
@@ -57,6 +65,58 @@ def _parse_allowed_models(raw: object) -> str:
         return normalize_allowed_models(str(raw or ""))
     except ValueError as error:
         raise InvalidRequest(str(error)) from error
+
+
+def _known_model_keys(services: Services) -> set[str] | None:
+    """当前渠道真能提供的模型 → 候选键集合；冷启动目录为空时返回 None 豁免。"""
+    keys: set[str] = set()
+    for entry in merged_entries(services, credential_providers(services)):
+        _finalize(entry)
+        keys |= match_keys(entry["id"], entry["meta"].get("name"))
+        for raw_id in entry["raw_ids"].values():
+            keys |= match_keys(raw_id)
+    return keys or None
+
+
+def _parse_model_aliases(raw: object, known: set[str] | None = None) -> str:
+    """校验并规范化 Key 级模型别名（与全局 `MODEL_ALIASES` 同语法）。
+
+    保存时逐段严格校验（缺 `=`、空名/空目标、未知 `@渠道`、目标模型不在当前目录）
+    避免静默丢弃后让客户端一直打到无效模型名。
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    segments = [chunk.strip() for chunk in text.split(";") if chunk.strip()]
+    if not segments:
+        return ""
+    for segment in segments:
+        name, sep, target_raw = segment.partition("=")
+        name, target = name.strip(), target_raw.strip()
+        if not sep or not name:
+            raise InvalidRequest(
+                f"model_aliases 段 {segment!r} 缺少 `=` 或对外名为空（格式：对外名=模型@渠道）")
+        if "@" in name:
+            raise InvalidRequest(
+                f"model_aliases 段 {segment!r} 对外名不能包含 `@`（`@` 仅用于目标 `@渠道`）")
+        if not target:
+            raise InvalidRequest(f"model_aliases 段 {segment!r} 目标模型为空")
+        if "@" in target:
+            model_raw, _, provider_raw = target.rpartition("@")
+            provider = provider_raw.strip().lower()
+            if not model_raw.strip() or provider not in KNOWN_PROVIDERS:
+                raise InvalidRequest(
+                    f"model_aliases 段 {segment!r} 渠道无效"
+                    f"（只能是 {', '.join(KNOWN_PROVIDERS)} 之一）")
+    aliases = parse_model_aliases(text)
+    if known is not None:
+        missing = [alias.name for alias in aliases.values()
+                   if not (match_keys(alias.model) & known)]
+        if missing:
+            raise InvalidRequest(
+                f"model_aliases 的目标模型不存在：{', '.join(sorted(missing))}"
+                "（只能指向当前渠道能提供的模型名）")
+    return text
 
 
 def _parse_expires_at(raw: object) -> int | None:
@@ -82,13 +142,13 @@ def _parse_credential_ids(raw: object) -> list[str]:
 
 
 def _validate_accounts(services: Services, account_ids: list[str], binding: str) -> None:
-    """写入时校验存在性与渠道绑定；已删除的历史绑定保留到用户明确编辑。"""
+    """写入时校验存在性与渠道白名单；已删除的历史绑定保留到用户明确编辑。"""
     rows = {row.credential_id: row for row in services.credentials.candidates()}
     for account_id in account_ids:
         candidate = rows.get(account_id)
         if candidate is None:
             raise InvalidRequest(f"credential not found: {account_id}")
-        if binding and candidate.provider != binding:
+        if not binding_allows(binding, candidate.provider):
             raise InvalidRequest(f"credential {account_id} does not belong to provider {binding}")
 
 
@@ -97,7 +157,7 @@ def _validate_groups(services: Services, group_ids: list[str], binding: str) -> 
         row = services.credential_groups.get(group_id)
         if row is None:
             raise InvalidRequest(f"credential group not found: {group_id}")
-        if binding and row["provider"] != binding:
+        if not binding_allows(binding, row["provider"]):
             raise InvalidRequest(f"credential group does not belong to provider {binding}")
 
 
@@ -130,7 +190,7 @@ def _quota_detail(quota: KeyQuota) -> str:
 
 def _policy_detail(name: str, binding: str, allowed_ips: str,
                    allowed_models: str, expires_at: int | None,
-                   quota: KeyQuota) -> str:
+                   quota: KeyQuota, model_aliases: str = "") -> str:
     """创建审计明细：一行可读摘要，回答「这把 Key 是谁、能干什么」。
 
     Key 明文只在创建响应里返回一次，事后追责只能靠审计行——不含策略摘要的
@@ -143,6 +203,8 @@ def _policy_detail(name: str, binding: str, allowed_ips: str,
         parts.append(f"来源 IP {allowed_ips}")
     if allowed_models:
         parts.append(f"模型白名单 {allowed_models}")
+    if model_aliases:
+        parts.append(f"模型别名 {model_aliases}")
     parts.append(f"到期 {expires_at}" if expires_at else "永不过期")
     parts.append(_quota_detail(quota))
     return "；".join(parts)
@@ -155,6 +217,7 @@ _KEY_FIELD_PARSERS: dict[str, Callable[[object], object]] = {
     "provider_binding": _parse_binding,
     "allowed_ips": _parse_allowed_ips,
     "allowed_models": _parse_allowed_models,
+    "model_aliases": _parse_model_aliases,
     "expires_at": _parse_expires_at,
     "credential_ids": _parse_credential_ids,
     "group_ids": _parse_credential_ids,
@@ -167,6 +230,7 @@ _FIELD_LABELS: dict[str, str] = {
     "provider_binding": "绑定渠道",
     "allowed_ips": "来源 IP",
     "allowed_models": "模型白名单",
+    "model_aliases": "模型别名",
     "expires_at": "到期",
     "credential_ids": "绑定账号",
     "group_ids": "绑定分组",
@@ -176,6 +240,7 @@ _FIELD_EMPTY_TEXT: dict[str, str] = {
     "provider_binding": "自动",
     "allowed_ips": "不限制",
     "allowed_models": "不限制",
+    "model_aliases": "未配置",
     "expires_at": "永不过期",
     "credential_ids": "不限制",
     "group_ids": "不限制",
@@ -254,6 +319,8 @@ def create_router(services: Services) -> APIRouter:
         binding = _parse_binding(payload.get("provider_binding"))
         allowed_ips = _parse_allowed_ips(payload.get("allowed_ips"))
         allowed_models = _parse_allowed_models(payload.get("allowed_models"))
+        model_aliases = _parse_model_aliases(
+            payload.get("model_aliases"), _known_model_keys(services))
         expires_at = _parse_expires_at(payload.get("expires_at"))
         quota = _parse_quota(payload.get("quota"))
         account_ids = _parse_credential_ids(payload.get("credential_ids", []))
@@ -262,15 +329,17 @@ def create_router(services: Services) -> APIRouter:
         created = api_keys.create(
             principal.username, str(payload.get("name") or ""),
             provider_binding=binding, allowed_ips=allowed_ips,
-            allowed_models=allowed_models, expires_at=expires_at,
-            quota=quota_text(quota), credential_ids=account_ids, group_ids=group_ids)
+            allowed_models=allowed_models, model_aliases=model_aliases,
+            expires_at=expires_at, quota=quota_text(quota),
+            credential_ids=account_ids, group_ids=group_ids)
         # 发 Key 是「造了一把进网关的凭据」，必须留痕：明文只返回这一次，
         # 事后只能靠审计行回答「这把能刷全模型的 Key 是谁建的、什么时候」。
         services.audit.record(
             actor=principal.username, action=ACTION_API_KEY_CREATE,
             target=created["id"],
             detail=_policy_detail(str(payload.get("name") or ""), binding,
-                                  allowed_ips, allowed_models, expires_at, quota)
+                                  allowed_ips, allowed_models, expires_at, quota,
+                                  model_aliases)
                    + (f"；绑定账号 {', '.join(account_ids)}" if account_ids else "")
                    + (f"；绑定分组 {', '.join(group_ids)}" if group_ids else ""),
             ip=request_ip(request, services.settings))
@@ -382,8 +451,15 @@ def create_router(services: Services) -> APIRouter:
                 f"不可编辑的字段: {', '.join(unknown)}"
                 f"（可编辑: {', '.join(EDITABLE_COLUMNS)}；"
                 "配额请用 PUT /api/api-keys/{key_id}/quota）")
-        changes = {field: _KEY_FIELD_PARSERS[field](payload[field])
-                   for field in EDITABLE_COLUMNS if field in payload}
+        known = _known_model_keys(services) if "model_aliases" in payload else None
+        changes = {
+            field: (
+                _parse_model_aliases(payload[field], known)
+                if field == "model_aliases"
+                else _KEY_FIELD_PARSERS[field](payload[field])
+            )
+            for field in EDITABLE_COLUMNS if field in payload
+        }
         if {"credential_ids", "group_ids", "provider_binding"} & changes.keys():
             _validate_scope(services, changes.get("credential_ids", row["credential_ids"]),
                             changes.get("group_ids", row["group_ids"]),

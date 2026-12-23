@@ -95,6 +95,14 @@ export function KeyRow({
           <dd className="break-all font-mono" data-testid={`key-models-${item.id}`}>
             {item.allowed_models || "不限制"}
           </dd>
+          {item.model_aliases && (
+            <>
+              <dt className="text-muted-foreground" title="Key 级模型别名">别名</dt>
+              <dd className="break-all font-mono" data-testid={`key-aliases-${item.id}`}>
+                {item.model_aliases}
+              </dd>
+            </>
+          )}
           <dt className="text-muted-foreground">配额</dt>
           <dd className="break-words" data-testid={`key-quota-${item.id}`}>
             {quotaSummary(quotaOf(item))}

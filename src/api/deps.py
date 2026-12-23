@@ -54,6 +54,7 @@ from ..engine.limits import LimitGuard
 from ..json_depth import JsonNestingTooDeep, check_json_depth
 from ..key_quota import KeyQuota, KeyQuotaGuard, load_key_quota
 from ..media.context import set_media_principal
+from ..model_alias import key_aliases
 from ..request_context import set_api_key_group_scope, set_api_key_id
 from ..runtime_settings import RuntimeSettings
 from ..stats.groups import capture_group_scope
@@ -269,6 +270,8 @@ class ApiKeyPrincipal:
     # 一把空配额的 Key 就能把管理员按人设的日配额整体绕过（Playground 已判，
     # 而 /v1 原来只判 Key 自己的 quota）。
     user_quota: KeyQuota = field(default_factory=KeyQuota)
+    # Key 级模型别名（`api_keys.model_aliases` 解析结果，小写对外名 → 目标）。
+    model_aliases: dict[str, str] = field(default_factory=dict)
     key_id: str = ""                # api_keys.id（Key 级配额与自助用量的归属）
     credential_ids: tuple[str, ...] = ()  # 空 = 全池；非空集合在任何重试中都不放宽
     quota: KeyQuota = field(default_factory=KeyQuota)  # 该 Key 的配额（全关=不受限）
@@ -315,6 +318,7 @@ def _api_key_principal(services: Services, request: Request,
                                 user_allowed_models=str(
                                     policy.get("allowed_models") or ""),
                                 user_quota=load_key_quota(policy.get("quota")),
+                                model_aliases=key_aliases(record.get("model_aliases") or ""),
                                 key_id=record["id"],
                                 credential_ids=scoped_ids,
                                 group_ids=tuple(record.get("group_ids") or ()),

@@ -612,3 +612,24 @@ async def test_cancellation_before_headers_cancels_wait_and_releases_quota(app):
     assert messages == [] and app.manager.cancelled
     assert len(app.manager.submitted) == 1
     released(app)
+
+
+async def test_media_endpoints_apply_key_model_aliases(app):
+    app.records["sk-media-test"]["model_aliases"] = (
+        "draw=gem-3.1@miora;clip=vidu-q2-pro-video"
+    )
+    img = await app.client.post("/v1/images/generations", json=image_body(model="draw"))
+    assert img.status_code == 200
+    assert app.manager.submitted[0][1]["model"] == "gem-3.1@miora"
+
+    vid = await app.client.post("/v1/videos", json=video_body(model="clip", seconds="1"))
+    assert vid.status_code == 200
+    assert app.manager.submitted[1][1]["model"] == "vidu-q2-pro-video"
+
+    # 未命中别名或显式带 @渠道 时原样透传
+    passthrough = await app.client.post(
+        "/v1/images/generations", json=image_body(model="draw@miora")
+    )
+    assert passthrough.status_code == 200
+    assert app.manager.submitted[2][1]["model"] == "draw@miora"
+    released(app)

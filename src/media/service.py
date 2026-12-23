@@ -17,14 +17,14 @@ from fastapi import HTTPException
 
 from ..api.deps import ApiKeyPrincipal, _ensure_not_paused
 from ..api.model_merge import _blocked, _build_aliases, _merge_provider
-from ..auth.access import model_allowed
+from ..auth.access import binding_allows, model_allowed
 from ..auth.api_key import key_expired
 from ..auth.group_binding import resolve_credential_scope
 from ..auth.rbac import UnauthorizedError
 from ..compat.openai.request import InvalidRequest
 from ..engine.scheduler import Scheduler
 from ..key_quota import load_key_quota
-from ..model_alias import parse_model_aliases
+from ..model_alias import key_aliases, parse_model_aliases
 from ..provider.base import ErrKind, UpstreamHTTPError, UpstreamProtocolViolation
 from ..provider.miora.media import MioraMediaRequestError
 from ..provider.naming import normalize_model_key
@@ -103,6 +103,7 @@ class MediaService:
             credential_ids=resolve_credential_scope(
                 row, getattr(self.services, "credential_groups", None)),
             group_ids=tuple(row.get("group_ids") or ()),
+            model_aliases=key_aliases(row.get("model_aliases") or ""),
             quota=load_key_quota(row.get("quota")),
             user_quota=load_key_quota(policy.get("quota")),
         )
@@ -117,7 +118,7 @@ class MediaService:
     ):
         fresh = self.fresh_principal(principal)
         for policy in (principal, fresh):
-            if policy.provider_binding not in ("", "miora") or (
+            if not binding_allows(policy.provider_binding, "miora") or (
                 policy.credential_ids and account_id not in policy.credential_ids
             ):
                 raise InvalidRequest("Miora media account is not allowed for this API key")

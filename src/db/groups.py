@@ -7,6 +7,7 @@ import sqlite3
 import time
 import uuid
 
+from ..auth.access import binding_allows
 from ..auth.account_binding import normalize_credential_ids
 from .conn import Database
 
@@ -193,7 +194,7 @@ class CredentialGroupRepository:
             group = self.get(group_id)
             if group is None:
                 raise ValueError(f"credential group not found: {group_id}")
-            if provider_binding and group["provider"] != provider_binding:
+            if not binding_allows(provider_binding, group["provider"]):
                 raise ValueError(f"credential group does not belong to provider {provider_binding}")
             members.extend(group["credential_ids"])
         if group_ids and not members:

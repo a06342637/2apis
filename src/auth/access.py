@@ -17,6 +17,7 @@ deps 只负责取「对端地址」和「转发头」两个原始值，策略本
 from __future__ import annotations
 
 import ipaddress
+from collections.abc import Iterable
 
 # 单条 Key 的白名单条目数上限：读取路径每次请求都要遍历，且这是给
 # 「自己用的几个出口 IP」设计的，不是给网段清单用的。（单条长度由
@@ -34,6 +35,48 @@ def split_entries(raw: str | None) -> list[str]:
     if not raw:
         return []
     return [item.strip() for item in raw.split(",") if item.strip()]
+
+
+def parse_provider_bindings(raw: str | None) -> tuple[str, ...]:
+    """API Key 渠道白名单文本（逗号分隔，空 = 不限定）→ 去重且保序的小写渠道元组。
+
+    读路径宽容解析：去空白、丢空段、小写化并按首次出现顺序去重。写入时由
+    `normalize_provider_binding` 严格校验条目上限、长度与已知渠道集合。
+    """
+    return tuple(dict.fromkeys(entry.lower() for entry in split_entries(raw)))
+
+
+def binding_allows(binding: str | None, provider: str | None) -> bool:
+    """给定渠道是否在 Key 的渠道白名单内；空白名单 = 自动（全部放行）。"""
+    allowed = parse_provider_bindings(binding)
+    if not allowed:
+        return True
+    name = (provider or "").strip().lower()
+    return bool(name) and name in allowed
+
+
+def normalize_provider_binding(raw: object, known_providers: Iterable[str]) -> str:
+    """校验并规范化 API Key 渠道白名单（空 = 自动，否则逗号分隔已注册渠道）。
+
+    纯白名单语义：保留已选顺序并去重，限制条数与单条长度上限，防脏数据写入。
+    """
+    entries = [entry.lower() for entry in split_entries(str(raw or ""))]
+    if len(entries) > MAX_MODEL_ENTRIES:
+        raise ValueError(f"provider_binding 最多 {MAX_MODEL_ENTRIES} 条")
+    known_tuple = tuple(known_providers)
+    known_set = set(known_tuple)
+    names: list[str] = []
+    for name in entries:
+        if len(name) > MAX_MODEL_NAME_LENGTH:
+            raise ValueError(f"provider_binding 含过长的渠道名: {name!r}")
+        if name in names:
+            continue
+        if name not in known_set:
+            raise ValueError(
+                "provider_binding must be empty or a comma-separated list of "
+                f"known providers: {', '.join(known_tuple)}")
+        names.append(name)
+    return ",".join(names)
 
 
 def normalize_allowed_ips(raw: str | None) -> str:
