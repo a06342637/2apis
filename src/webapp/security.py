@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from fastapi import Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 
 from ..compat.openai.errors import error_payload
 from ..config import Settings
@@ -141,3 +141,53 @@ async def security_middleware(request: Request, call_next):
         response.headers.setdefault("Strict-Transport-Security",
                                     "max-age=31536000; includeSubDomains")
     return response
+
+
+# ---------------------------------------------------------------- CORS
+
+CORS_ALLOW_METHODS = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
+CORS_ALLOW_HEADERS = (
+    "Authorization, Content-Type, Accept, Accept-Language, Content-Language, "
+    "X-Requested-With, X-Api-Key, X-Stainless-Lang, X-Stainless-Package-Version, "
+    "X-Stainless-OS, X-Stainless-Arch, X-Stainless-Runtime, "
+    "X-Stainless-Runtime-Version, X-Stainless-Retry-Count, X-Stainless-Timeout, "
+    "OpenAI-Beta, Anthropic-Version, Anthropic-Beta, Anthropic-Dangerous-Direct-Browser-Access"
+)
+CORS_MAX_AGE = "600"
+
+
+def cors_origin_for(request: Request) -> str:
+    """请求 Origin 精确命中白名单 → 返回该 Origin；否则空串。"""
+    origin = (request.headers.get("origin") or "").strip().rstrip("/")
+    if not origin:
+        return ""
+    allowed = getattr(request.app.state.settings, "cors_origins", ())
+    return origin if origin in allowed else ""
+
+
+def apply_cors_headers(response, origin: str):
+    """给响应补 CORS 头：显式覆盖 ACAO 防上游残留，Vary 已有值时追加 Origin。"""
+    response.headers["Access-Control-Allow-Origin"] = origin
+    vary = (response.headers.get("vary") or "").strip()
+    if not vary:
+        response.headers["Vary"] = "Origin"
+    elif vary != "*":
+        items = [item.strip().lower() for item in vary.split(",")]
+        if "origin" not in items:
+            response.headers["Vary"] = f"{vary}, Origin"
+    return response
+
+
+async def cors_middleware(request: Request, call_next):
+    """CORS：白名单来源的预检就地 204，实际请求（含 4xx/413/5xx）补 CORS 头；默认关闭。"""
+    origin = cors_origin_for(request)
+    if not origin:
+        return await call_next(request)
+    if request.method == "OPTIONS" and request.headers.get(
+            "access-control-request-method"):
+        response = Response(status_code=204)
+        response.headers["Access-Control-Allow-Methods"] = CORS_ALLOW_METHODS
+        response.headers["Access-Control-Allow-Headers"] = CORS_ALLOW_HEADERS
+        response.headers["Access-Control-Max-Age"] = CORS_MAX_AGE
+        return apply_cors_headers(response, origin)
+    return apply_cors_headers(await call_next(request), origin)

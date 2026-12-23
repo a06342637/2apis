@@ -12,6 +12,7 @@ from ..provider.base import Quota
 from ..provider.probe_failure import relogin_reason
 from ..request_context import credential_scope
 from . import TaskReport
+from .egress import is_egress_error
 from .maintenance import MaintenanceQueue, background_slot
 from .pacer import Pacer
 
@@ -71,9 +72,13 @@ class QuotaProbeTask:
                     with credential_scope(candidate.credential_id):
                         quota = await provider.probe_quota(data)
                 except Exception as error:  # noqa: BLE001 - 探测失败不能中断整批
-                    logger.warning("quota probe failed for %s: %s", candidate.credential_id,
-                                   error_text(error))
-                    reason = relogin_reason(candidate.provider, error)
+                    if is_egress_error(error):
+                        logger.debug("quota probe skipped (egress unavailable) for %s: %s",
+                                     candidate.credential_id, error_text(error))
+                    else:
+                        logger.warning("quota probe failed for %s: %s", candidate.credential_id,
+                                       error_text(error))
+                    reason = relogin_reason(candidate.provider, error, provider)
                     if reason:
                         # DEAD 是确定性的登录态死亡：端口探测已经证实，留着它
                         # 只会每小时再撞一次。硬禁用后管理台显示可操作原因。

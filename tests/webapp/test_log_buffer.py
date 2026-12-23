@@ -245,8 +245,8 @@ def test_handler_truncates_overlong_message():
     buffer = LogBuffer(capacity=lambda: 5)
     LogBufferHandler(buffer).emit(_record("x" * (MAX_LINE_CHARS + 50)))
     message = buffer.snapshot()[0]["message"]
-    assert len(message) == MAX_LINE_CHARS + len("…（已截断）")
-    assert message.endswith("…（已截断）")
+    assert len(message.encode("utf-8")) == MAX_LINE_CHARS
+    assert message == "x" * MAX_LINE_CHARS
 
 
 def test_handler_swallows_buffer_errors():

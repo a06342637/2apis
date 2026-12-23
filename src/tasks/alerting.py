@@ -412,14 +412,19 @@ def evaluate_alerts(
         if checkin_fail_min_streak <= 0 or streak < checkin_fail_min_streak:
             continue
         credential_id = str(row.get("credential_id") or "")
+        nickname = str(row.get("nickname") or "")
+        label = nickname or credential_id
         alerts.append(Alert(
             rule="checkin_failing", severity=SEVERITY_WARNING,
             scope=credential_id,
-            message=(f"凭证 {credential_id} 连续 {streak} 轮签到失败："
+            message=(f"凭证「{label}」连续 {streak} 轮签到失败："
                      f"{row.get('message') or '未知原因'}"),
-            detail={"credential_id": credential_id, "streak": streak,
+            detail={"credential_id": credential_id, "nickname": nickname,
+                    "provider": str(row.get("provider") or ""),
+                    "streak": streak,
                     "message": row.get("message") or "",
                     "threshold": checkin_fail_min_streak},
+            pii=(nickname,) if nickname else (),
         ))
 
     return alerts
@@ -551,6 +556,11 @@ class AlertTask:
                 min_streak=fail_min_streak, since=now - fail_hours * 3600)
             if self._checkins is not None and fail_min_streak > 0
             and fail_hours > 0 else [])
+        checkin_failures = [
+            {**row, "nickname": self._credentials.nickname_of(
+                str(row.get("credential_id") or "")) or ""}
+            for row in checkin_failures
+        ]
         # 单 Key 暴涨用**自己的**窗口（与错误率窗口解耦：错误率看几分钟，
         # 用量暴涨看十几分钟到一小时更合理）。
         burst_minutes = max(0, self._key_burst_window_minutes())
@@ -617,10 +627,11 @@ class AlertTask:
                 pending += 1
                 continue
             active = self._active.get(key)
-            if (active is not None
-                    and (alert.rule != "token_expiring"
-                         or active.detail.get("token_expires_at")
-                         == alert.detail.get("token_expires_at"))):
+            if active is not None and (
+                alert.rule != "token_expiring"
+                or active.detail.get("token_expires_at")
+                == alert.detail.get("token_expires_at")
+            ):
                 suppressed += 1
                 continue
             if alert.rule == "token_expiring":
@@ -674,18 +685,7 @@ class AlertTask:
 
     async def _deliver(self, alert: Alert, now: int, *,
                        status: str = "firing") -> tuple[bool, str | None]:
-        """推送 webhook；未配置地址时视为「仅站内」，返回 (False, None)。
-
-        `status` 为 `firing`（命中）或 `resolved`（恢复）：收端据此区分。
-
-        投递失败只告警不抛错：一条 webhook 不能把后台任务判失败，否则
-        「webhook 挂了」会被误报成「告警任务连续失败」，制造假信号。
-
-        多个地址**并发**投递并套一层总预算：串行时 N 个地址最坏要等
-        N × 单次超时，地址一多就能把后台循环拖到「连续失败」。并发下最坏
-        只等单次超时；总预算再兜一层，防止 `_post` 的自建 client 路径
-        （其 timeout 是每请求的）在地址很多时累积超时。
-        """
+        """推送 webhook；未配置地址时视为「仅站内」，返回 (False, None)。"""
         targets = self._targets(alert, status, now)
         if not targets:
             return False, None

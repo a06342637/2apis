@@ -990,6 +990,13 @@ async def test_checkin_alert_daily_limit_survives_recovery_restart_and_beijing_m
                                  webhook_url=lambda: "https://hooks.example/demo", client=client)
         checkins = CheckinEventRepository(db)
         task._checkins = checkins
+        with db.transaction() as conn:
+            for cid in ("c1", "c2"):
+                conn.execute(
+                    "INSERT INTO credentials (id, provider, nickname, data_enc, created_at) "
+                    "VALUES (?, 'raccoon', ?, X'00', ?)",
+                    (cid, cid, clock),
+                )
 
         def checkin(scope: str, ok: bool) -> None:
             checkins.record(credential_id=scope, result=CheckinResult(ok=ok), now=clock)

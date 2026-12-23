@@ -147,22 +147,19 @@ def create_router(services: Services) -> APIRouter:
     async def list_logs(principal=Depends(principal_from_request),
                         limit: int = DEFAULT_LOG_LIMIT,
                         request_id: str | None = None,
-                        since: int | None = None,
+                        since: str | None = None,
                         level: str | None = None, category: str = ""):
-        """最近 N 行（旧→新）；可按 `request_id` / 时间窗 / 级别过滤。
-
-        三条数据路径，按优先级：
-
-        1. **带 `request_id`** → 直接查落库表（`log_events`）。一次请求的全部
-           日志（含轮换到别的渠道的尝试）都带同一个 id，这是排障主入口。
-        2. **落库开启** → 查落库表（重启后仍有历史），内存环只用于 SSE。
-        3. **落库关闭** → 退回内存环（与旧行为逐字节一致）。
-
-        为什么 2 不合并内存环：两边是同一份数据的两种保留期，合并要去重 `seq`
-        且顺序会交错；页面只需要一份稳定的历史。
-        """
+        """最近 N 行（旧→新）；可按 `request_id` / 时间窗 / 级别过滤。"""
         require_admin(principal)
         sync_root_handler(buffer)          # 热更从 0 打开后无需重启即可挂上
+        try:
+            since_ts = int(since) if since not in (None, "") else None
+        except ValueError:
+            return JSONResponse(
+                status_code=400,
+                content=error_payload(
+                    f"since 必须是 epoch 秒整数，收到 {since!r}",
+                    "invalid_request", 400))
         loggers = CATEGORIES.get(category, ())
         repo = services.log_repo
         creds = getattr(services, "credentials", None)
@@ -170,7 +167,7 @@ def create_router(services: Services) -> APIRouter:
             capacity = repo.capacity()
             clamped = max(1, min(limit, capacity))
             rows = repo.query(limit=clamped, request_id=request_id,
-                              since=since, level=level, loggers=loggers)
+                              since=since_ts, level=level, loggers=loggers)
             return {"lines": _enrich_batch(rows, creds),
                     "capacity": capacity, "limit": clamped,
                     "persisted": True}
@@ -178,12 +175,19 @@ def create_router(services: Services) -> APIRouter:
             return JSONResponse(status_code=404, content=_DISABLED)
         capacity = buffer.capacity()
         clamped = max(1, min(limit, capacity))
-        lines = buffer.snapshot(limit=None if loggers else clamped)
+        needs_filter = bool(loggers or request_id or since_ts is not None or level)
+        lines = buffer.snapshot(limit=None if needs_filter else clamped)
         if loggers:
-            lines = [line for line in lines if line["logger"] in loggers][-clamped:]
+            lines = [line for line in lines if line["logger"] in loggers]
         if request_id:
-            lines = [line for line in lines
-                     if line.get("request_id") == request_id]
+            lines = [line for line in lines if line.get("request_id") == request_id]
+        if since_ts is not None:
+            lines = [line for line in lines if line.get("ts", 0) >= since_ts]
+        if level:
+            wanted = level.upper()
+            lines = [line for line in lines if line.get("level") == wanted]
+        if needs_filter:
+            lines = lines[-clamped:]
         return {"lines": _enrich_batch(lines, creds),
                 "capacity": capacity, "limit": clamped,
                 "persisted": False}

@@ -160,6 +160,8 @@ class Settings(BaseSettings):
     # 留空」的形态（`_peer_trusted` 对空名单返回 True 正是为兼容它），默认硬拒
     # 等于升级即起不来，只保留 doctor 的 WARN 主动提示。知道本部署不该留空时
     # 置 true，可在启动期挡下「反代旁还有直连入口」这类配置失误。
+    # 跨源（CORS）允许来源白名单（逗号分隔完整 Origin，默认空 = 关闭）
+    cors_allow_origins: str = ""
     require_trusted_proxies: bool = False
 
     # 上游（白名单内的地址才可接收真实 Token）
@@ -780,6 +782,17 @@ class Settings(BaseSettings):
     @cached_property
     def blocklist_patterns(self) -> tuple[str, ...]:
         return tuple(p.strip() for p in self.model_blocklist.split(",") if p.strip())
+
+    @cached_property
+    def cors_origins(self) -> tuple[str, ...]:
+        """CORS 允许来源（保序去重，去空白与尾斜杠；空串 = 不放开）。"""
+        return tuple(
+            dict.fromkeys(
+                o.strip().rstrip("/")
+                for o in self.cors_allow_origins.split(",")
+                if o.strip()
+            )
+        )
 
     @cached_property
     def trae_identities(self) -> frozenset[int] | None:

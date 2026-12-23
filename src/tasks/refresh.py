@@ -20,6 +20,7 @@ from ..error_text import error_text
 from ..provider.base import UpstreamReloginRequired
 from ..request_context import credential_scope
 from . import TaskReport
+from .egress import is_egress_error
 from .maintenance import MaintenanceBusy, MaintenanceQueue, background_slot
 from .pacer import Pacer
 
@@ -220,7 +221,11 @@ class RefreshTask:
             report.failed += 1
             return "刷新令牌已失效，请重新授权或粘贴新凭证。"
         except Exception as error:  # noqa: BLE001 - 一条失败不阻断其他账号维护
-            logger.warning("refresh failed for %s: %s", credential_id, error_text(error))
+            if is_egress_error(error):
+                logger.debug("refresh skipped (egress unavailable) for %s: %s",
+                             credential_id, error_text(error))
+            else:
+                logger.warning("refresh failed for %s: %s", credential_id, error_text(error))
             report.failed += 1
             return "上游续签失败，请稍后重试或粘贴新凭证。"
         try:

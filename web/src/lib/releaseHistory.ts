@@ -9,6 +9,15 @@ export type ReleaseNote = {
 // Add one entry for every Neon2API release. Grouping and ordering are derived from the version.
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: "0.1.73", title: "P2 运维告警去重展示、日志增强、前端恢复与 CORS 白名单",
+    categories: ["告警", "日志", "界面", "安全"],
+    changes: [
+      "运维告警增强：签到连续失败排除已禁用/暂停/已删除账号并补齐昵称、渠道与脱敏展示（完整保留单事件单提醒、token 冷却与签到每日去重）；侧栏未恢复角标按 (rule, scope) 去重计数；出口代理故障（ProxyError / ConnectError / ConnectTimeout）在活跃上报、额度探测与 token 刷新中降为 DEBUG。",
+      "Token 与日志修复：凭证时间提取补齐显式 issued_at / iat 回退以准确识别短寿命凭证；日志单行截断按 UTF-8 完整码位边界切分，消除多字节字符尾部乱码；未落库时 /api/logs 内存环补齐 since/level 过滤与非法 since 400 校验。",
+      "前端与跨域支持：日志页改为最新在上并支持顶部吸附与「有新日志，回到顶部」提示（保留分类、渠道筛选与归属复制）；告警页补齐九类规则中文名与对象/说明可读昵称；新增 lazy chunk 404 自动单次刷新恢复与空内容 Toast 槽位清理拦截；新增可选 CORS_ALLOW_ORIGINS 精确白名单最外层中间件（默认关闭，支持 Vary 追加与 ACAO 显式覆盖）。",
+    ],
+  },
+  {
     version: "0.1.72", title: "P1 全渠道上游 Bug 修复与防误杀（小浣熊 / CodeArts / CodeBuddy / TRAE / Qoder / OfficeAce / 灵犀 / Zen）",
     categories: ["小浣熊", "渠道兼容", "稳定性"],
     changes: [

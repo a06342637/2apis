@@ -114,6 +114,25 @@ def test_consecutive_failures_counts_only_trailing_streak(tmp_path):
     events = CheckinEventRepository(db)
     now = 1_700_000_000
 
+    # consecutive_failures 只统计池中启用且未禁用的凭证（JOIN credentials）
+    with db.transaction() as conn:
+        for cid in ("c1", "c2", "c3", "c4", "c5"):
+            conn.execute(
+                "INSERT INTO credentials (id, provider, nickname, data_enc, created_at) "
+                "VALUES (?, 'raccoon', ?, X'00', ?)",
+                (cid, cid, now),
+            )
+        conn.execute(
+            "INSERT INTO credentials (id, provider, nickname, data_enc, created_at, enabled) "
+            "VALUES ('c_paused', 'raccoon', 'paused', X'00', ?, 0)",
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO credentials (id, provider, nickname, data_enc, created_at, disabled) "
+            "VALUES ('c_disabled', 'raccoon', 'disabled', X'00', ?, 1)",
+            (now,),
+        )
+
     def row(credential_id: str, ok: bool, offset: int, message: str = "") -> None:
         events.record(credential_id=credential_id,
                       result=CheckinResult(ok=ok, message=message), now=now + offset)
@@ -122,6 +141,11 @@ def test_consecutive_failures_counts_only_trailing_streak(tmp_path):
     row("c1", False, 0)
     row("c1", False, 10)
     row("c1", False, 20)
+    # 暂停 / 硬禁用 / 已删除的凭证即使连续失败也不触发告警
+    for cid in ("c_paused", "c_disabled", "c_deleted"):
+        row(cid, False, 0)
+        row(cid, False, 10)
+        row(cid, False, 20)
     # c2：失败、成功、失败 → 只保留最后一次失败。
     # 同秒内按写入顺序区分，不能通过随机 id 决定哪轮更新。
     row("c2", False, 0)
@@ -139,12 +163,12 @@ def test_consecutive_failures_counts_only_trailing_streak(tmp_path):
 
     rows = events.consecutive_failures(min_streak=2, since=now)
     assert rows == [{"credential_id": "c1", "streak": 3, "last_ts": now + 20,
-                     "message": ""}]
+                     "message": "", "provider": "raccoon"}]
     # 阈值 1：c2 只计成功之后的一次失败；c5 最新为成功，仍排除。
     short = events.consecutive_failures(min_streak=1, since=now)
     assert {item["credential_id"] for item in short} == {"c1", "c2", "c3"}
     assert short[1] == {"credential_id": "c2", "streak": 1, "last_ts": now + 20,
-                        "message": "最后一次失败"}
+                        "message": "最后一次失败", "provider": "raccoon"}
     assert short[0]["credential_id"] == "c1"          # 按 streak 降序
     assert "上游繁忙" in {item["message"] for item in short}
     # 规则关闭：阈值 0 恒空

@@ -1839,10 +1839,12 @@ class CheckinEventRepository:
         if min_streak <= 0:
             return []
         rows = self._db.connect().execute(
-            "SELECT credential_id, ts, ok, message FROM checkin_events e "
-            "WHERE ts >= ? AND NOT EXISTS ("
-            "SELECT 1 FROM credentials c WHERE c.id = e.credential_id AND c.checkin_paused = 1) "
-            "ORDER BY credential_id, ts DESC, rowid DESC", (since,)).fetchall()
+            "SELECT ce.credential_id, ce.ts, ce.ok, ce.message, c.provider "
+            "FROM checkin_events ce "
+            "JOIN credentials c ON c.id = ce.credential_id "
+            "WHERE ce.ts >= ? AND c.enabled = 1 AND c.disabled = 0 "
+            "AND c.checkin_paused = 0 "
+            "ORDER BY ce.credential_id, ce.ts DESC, ce.rowid DESC", (since,)).fetchall()
         streaks: dict[str, dict[str, Any]] = {}
         finished: set[str] = set()
         for row in rows:
@@ -1857,11 +1859,13 @@ class CheckinEventRepository:
             if state is None:
                 state = streaks[credential_id] = {
                     "streak": 0, "last_ts": int(row["ts"]),
-                    "message": row["message"] or ""}
+                    "message": row["message"] or "",
+                    "provider": row["provider"] or ""}
             state["streak"] += 1
         result = [
             {"credential_id": credential_id, "streak": state["streak"],
-             "last_ts": state["last_ts"], "message": state["message"]}
+             "last_ts": state["last_ts"], "message": state["message"],
+             "provider": state["provider"]}
             for credential_id, state in streaks.items()
             if state["streak"] >= min_streak
         ]
@@ -1998,7 +2002,11 @@ class AlertRepository:
         clause = sql_order(sort, order, ALERT_SORT_COLUMNS,
                            default_key="ts", default_desc=True, tiebreak="id")
         rows = self._db.connect().execute(
-            f"SELECT * FROM alert_events WHERE deleted_at IS NULL "
+            "SELECT e.*, "
+            "(SELECT c.nickname FROM credentials c WHERE c.id = e.scope) "
+            "AS scope_nickname, "
+            "(SELECT c.provider FROM credentials c WHERE c.id = e.scope) "
+            "AS scope_provider FROM alert_events e WHERE e.deleted_at IS NULL "
             f"ORDER BY {clause} LIMIT ? OFFSET ?",
             (max(1, min(200, limit)), max(0, offset))).fetchall()
         return [dict(row) for row in rows]
@@ -2039,20 +2047,12 @@ class AlertRepository:
         阅读确认不会改变这里的计数或持续事件去重状态。
         """
         row = self._db.connect().execute(
-            "SELECT COUNT(*) AS n FROM alert_events WHERE resolved_at IS NULL").fetchone()
+            "SELECT COUNT(*) AS n FROM (SELECT DISTINCT rule, scope FROM alert_events "
+            "WHERE resolved_at IS NULL)").fetchone()
         return int(row["n"])
 
     def unresolved(self) -> list[dict[str, Any]]:
-        """仍在告警中的记录（`resolved_at IS NULL`），按时间升序。
-
-        供 `AlertTask` 首轮重建进程内「告警中」集合：迟滞状态机不落库、重启
-        即失；不重建的话，重启前落库的告警永远等不到恢复——规则早已不再命中，
-        却没有任何一轮评估会去写 `resolved_at`（恢复分支只遍历进程内的
-        `_active`），角标与「已恢复」标记就永久卡住。
-
-        同一 `(rule, scope)` 可能有多行（静默窗过后仍命中会再记一条提醒）：
-        调用方按键去重、以最后一行为准。
-        """
+        """仍在告警中的记录（`resolved_at IS NULL`），按时间升序。"""
         rows = self._db.connect().execute(
             "SELECT rule, scope, severity, message, detail FROM alert_events "
             "WHERE resolved_at IS NULL ORDER BY ts, id").fetchall()
