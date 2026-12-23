@@ -138,21 +138,39 @@ def test_metrics_without_token_treats_unparsable_peer_as_remote(tmp_path):
 ])
 def test_is_loopback_parses_peer_host(host, expected):
     class Client:
-        pass
+        headers: dict[str, str] = {}
 
     peer = Client()
     peer.host = host
     request = Client()
     request.client = peer
-    assert _is_loopback(request) is expected
+    request.headers = {}
+    settings = Settings(_env_file=None, APP_SECRET=SECRET)
+    assert _is_loopback(request, settings) is expected
 
 
 def test_is_loopback_without_peer_is_false():
     """ASGI 允许 `request.client` 为 None（UDS / 测试替身）：拿不到对端即不放行。"""
     class Request:
         client = None
+        headers: dict[str, str] = {}
 
-    assert _is_loopback(Request()) is False
+    settings = Settings(_env_file=None, APP_SECRET=SECRET)
+    assert _is_loopback(Request(), settings) is False
+
+
+def test_is_loopback_honors_trusted_proxy_xff():
+    """受信反代下按 XFF 来源判定，不把公网经 127.0.0.1 回源的请求误判为本机。"""
+    class Obj:
+        pass
+
+    peer = Obj()
+    peer.host = "127.0.0.1"
+    request = Obj()
+    request.client = peer
+    request.headers = {"x-forwarded-for": "203.0.113.9"}
+    settings = Settings(_env_file=None, APP_SECRET=SECRET, TRUST_PROXY=True)
+    assert _is_loopback(request, settings) is False
 
 
 def test_metrics_reflects_pool_counts_and_usage(tmp_path):

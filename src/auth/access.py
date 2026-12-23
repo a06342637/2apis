@@ -19,6 +19,11 @@ from __future__ import annotations
 import ipaddress
 from collections.abc import Iterable
 
+from ..provider.naming import model_key_variants, name_matches
+
+# glob 元字符：带这些字符的模式只按原样匹配（与 `provider.naming.name_matches` 同口径）。
+_GLOB_CHARS = frozenset("*?[")
+
 # 单条 Key 的白名单条目数上限：读取路径每次请求都要遍历，且这是给
 # 「自己用的几个出口 IP」设计的，不是给网段清单用的。（单条长度由
 # ipaddress 解析天然有界，无需再设字符总量上限。）
@@ -162,8 +167,6 @@ def model_allowed(model: str | None, allowed_models: str | None, *,
     绕过白名单（引擎会把它解析成默认模型）。`model@provider` 形式的 `@` 后缀
     不参与匹配（渠道由 provider_binding 管），但整体写法也允许被 glob 命中。
     """
-    from fnmatch import fnmatch
-
     patterns = [item.lower() for item in split_entries(allowed_models)]
     if not patterns:
         return True
@@ -175,8 +178,18 @@ def model_allowed(model: str | None, allowed_models: str | None, *,
         # auto/空）：fail closed。否则省略模型名就能绕过白名单触达任意模型。
         return False
     base = name.split("@", 1)[0]
-    return any(fnmatch(base, pattern) or fnmatch(name, pattern)
-               for pattern in patterns)
+    # glob 模式只对真实请求名匹配：避免 `deepseek-v4-*` 经分隔符变体误命中
+    # `deepseek-v4.1-flash`（白名单越权）。
+    glob_patterns = [p for p in patterns if _GLOB_CHARS & set(p)]
+    exact_patterns = [p for p in patterns if not (_GLOB_CHARS & set(p))]
+    if any(name_matches(candidate, pattern)
+           for candidate in (name, base)
+           for pattern in glob_patterns):
+        return True
+    candidates = model_key_variants(name) | model_key_variants(base)
+    return any(name_matches(candidate, pattern)
+               for candidate in candidates
+               for pattern in exact_patterns)
 
 
 def client_ip(peer: str | None, forwarded_for: str | None, *,

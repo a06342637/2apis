@@ -48,7 +48,7 @@ class RetentionTask:
     def __init__(self, collector: StatsCollector, *, retention_days: int = 90,
                  credentials=None, credit_events=None, audit=None,
                  alerts=None, growth_events=None, checkin_events=None,
-                 logs=None, credential_events=None) -> None:
+                 logs=None, credential_events=None, access_freezes=None) -> None:
         self._collector = collector
         self.retention_days = retention_days
         self._credentials = credentials
@@ -61,6 +61,8 @@ class RetentionTask:
         # 的部署会一直留着很久以前的行。
         self._logs = logs
         self._credential_events = credential_events
+        # 内容拒绝命中按保留期回收：避免 access_freezes 表与运维聚合查询无界增长。
+        self._access_freezes = access_freezes
 
     @staticmethod
     def rollup_since(now: int | None = None) -> int:
@@ -103,6 +105,9 @@ class RetentionTask:
         purged_credential_events = (
             self._credential_events.prune(now=now)
             if self._credential_events is not None else 0)
+        purged_access_freezes = (
+            self._access_freezes.prune(keep_days=self.retention_days, now=now)
+            if self._access_freezes is not None else 0)
         return {"rolled_up": rolled, "purged": purged,
                 "expired_coolings": expired_coolings,
                 "expired_account_coolings": expired_account_coolings,
@@ -112,4 +117,5 @@ class RetentionTask:
                 "purged_growth_events": purged_growth,
                 "purged_checkin_events": purged_checkin_events,
                 "purged_logs": purged_logs,
-                "purged_credential_events": purged_credential_events}
+                "purged_credential_events": purged_credential_events,
+                "purged_access_freezes": purged_access_freezes}

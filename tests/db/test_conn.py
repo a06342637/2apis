@@ -6,12 +6,21 @@
 
 from __future__ import annotations
 
+import gc
 import sqlite3
 import stat
+import threading
 
 import pytest
 
-from src.db.conn import Database
+from src.db.conn import (
+    BUSY_TIMEOUT_MS,
+    DEFAULT_READ_ONLY_POOL_SIZE,
+    DEFAULT_READ_ONLY_POOL_TIMEOUT,
+    Database,
+    ReadOnlyPool,
+    ReadOnlyPoolUnavailable,
+)
 from src.security.private_files import PrivateAccessError
 
 
@@ -229,5 +238,128 @@ def test_nested_transaction_only_outermost_commits(tmp_path):
             with db.transaction():
                 raise RuntimeError("inner boom")
         assert conn.execute("SELECT COUNT(*) FROM t").fetchone()[0] == 2
+    finally:
+        db.close()
+
+
+def test_dead_thread_connection_is_reaped_on_next_connect(tmp_path):
+    """线程退出后其连接要被回收，存活线程的连接不受影响（防 EMFILE FD 泄漏）。"""
+    db = Database(tmp_path / "coding2api.sqlite3", strict_permissions=False)
+    holder: dict[str, sqlite3.Connection] = {}
+
+    def worker() -> None:
+        holder["conn"] = db.connect()
+
+    try:
+        first = threading.Thread(target=worker)
+        first.start()
+        first.join()
+        dead_conn = holder["conn"]
+        assert dead_conn.execute("SELECT 1").fetchone()[0] == 1
+        assert dead_conn.execute("PRAGMA busy_timeout").fetchone()[0] == BUSY_TIMEOUT_MS
+
+        main_conn = db.connect()
+
+        second = threading.Thread(target=worker)
+        second.start()
+        second.join()
+
+        with pytest.raises(sqlite3.ProgrammingError):
+            dead_conn.execute("SELECT 1")
+        assert main_conn.execute("SELECT 1").fetchone()[0] == 1
+    finally:
+        db.close()
+
+
+def test_reap_treats_collected_thread_object_as_dead(tmp_path):
+    """线程对象已被 GC（弱引用失效）同样按已退出处理，不能漏关。"""
+    db = Database(tmp_path / "coding2api.sqlite3", strict_permissions=False)
+    holder: dict[str, sqlite3.Connection] = {}
+
+    def worker() -> None:
+        holder["conn"] = db.connect()
+
+    try:
+        thread = threading.Thread(target=worker)
+        thread.start()
+        thread.join()
+        conn = holder["conn"]
+        ref = db._conns[0][0]
+        del thread
+        gc.collect()
+        assert ref() is None
+
+        db.connect()
+        with pytest.raises(sqlite3.ProgrammingError):
+            conn.execute("SELECT 1")
+    finally:
+        db.close()
+
+
+def test_read_only_pool_env_lifecycle_and_unavailable(tmp_path, monkeypatch):
+    """ReadOnlyPool 支持环境变量覆盖、关闭后重填、超时抛 ReadOnlyPoolUnavailable 与在途关闭。"""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from src.db.log_repo import LogRepository
+    from src.db.migrate import apply_schema
+    from src.stats.query import StatsQuery
+    from src.webapp.handlers import register_exception_handlers
+
+    db_path = tmp_path / "pool.sqlite3"
+    db = Database(db_path, strict_permissions=False)
+    apply_schema(db.connect())
+    try:
+        # 环境变量缺失/非法 → 默认值；合法 → 覆盖值
+        monkeypatch.delenv("READ_ONLY_POOL_SIZE", raising=False)
+        monkeypatch.delenv("READ_ONLY_POOL_TIMEOUT", raising=False)
+        p_default = ReadOnlyPool(db_path, strict_permissions=False)
+        assert p_default.size == DEFAULT_READ_ONLY_POOL_SIZE
+        assert p_default.timeout == DEFAULT_READ_ONLY_POOL_TIMEOUT
+        p_default.close()
+
+        monkeypatch.setenv("READ_ONLY_POOL_SIZE", "bad")
+        monkeypatch.setenv("READ_ONLY_POOL_TIMEOUT", "")
+        p_bad = ReadOnlyPool(db_path, strict_permissions=False)
+        assert p_bad.size == DEFAULT_READ_ONLY_POOL_SIZE
+        assert p_bad.timeout == DEFAULT_READ_ONLY_POOL_TIMEOUT
+        p_bad.close()
+
+        monkeypatch.setenv("READ_ONLY_POOL_SIZE", "2")
+        monkeypatch.setenv("READ_ONLY_POOL_TIMEOUT", "0.05")
+        pool = ReadOnlyPool(db_path, strict_permissions=False)
+        assert pool.size == 2 and pool.timeout == pytest.approx(0.05)
+
+        # LogRepository / StatsQuery 均通过 read_pool 查询
+        log_repo = LogRepository(db, capacity=lambda: 100, autostart=False, read_pool=pool)
+        assert log_repo.query() == []
+        stats_q = StatsQuery(db, read_pool=pool)
+        assert stats_q.overview()["requests"] == 0
+
+        # 关闭后再借连接自动重填；关闭时在途连接归还后自行关闭
+        pool.close()
+        with pool.connection() as conn1:
+            assert conn1.execute("SELECT 1").fetchone()[0] == 1
+            with pool.connection() as conn2:
+                assert conn2.execute("SELECT 1").fetchone()[0] == 1
+                with pytest.raises(ReadOnlyPoolUnavailable), pool.connection():
+                    pass  # pragma: no cover - 不可达
+                pool.close()
+            # conn2 已在退出时被关闭
+            with pytest.raises(sqlite3.ProgrammingError):
+                conn2.execute("SELECT 1")
+
+        # 异常处理器将 ReadOnlyPoolUnavailable 映射为 JSON 503
+        app = FastAPI()
+        register_exception_handlers(app)
+
+        @app.get("/busy")
+        async def _busy():
+            raise ReadOnlyPoolUnavailable("exhausted")
+
+        resp = TestClient(app).get("/busy")
+        assert resp.status_code == 503
+        assert resp.headers["retry-after"] == "5"
+        assert resp.json()["error"]["code"] == "read_only_pool_unavailable"
     finally:
         db.close()

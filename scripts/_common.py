@@ -12,66 +12,38 @@
 from __future__ import annotations
 
 import sqlite3
-import sys
-import time
 from contextlib import contextmanager
 from pathlib import Path
 
 
 def backup(db_path: Path, *, keep: int = 5) -> Path:
-    """写库前备份主库文件到同目录（`.bak-<时间戳>`），失败即中止。
+    """写库前备份主库文件到同目录，失败即中止；返回备份路径。
 
-    用 SQLite 在线备份 API 而不是复制文件：WAL 模式下直接 copy 主库文件会
-    丢掉尚未 checkpoint 的已提交事务。
-
-    落盘后跑一次 `verify_database`（integrity_check）：备份本来就是为了回滚，
-    坏快照会把「还有救」变成「彻底没救」。校验不过就删掉半成品再抛错。
-
-    `keep` 份保留：这些脚本是一次性运维工具，每跑一次落一份 40MB+ 的快照。
-    早先不清理，本机实测攒到 28 份 / 870MB（同名 `.bak-*` 从不清），
-    首次排障时 `du -sh data` 全是它。按 mtime 倒序只留最近 `keep` 份；
-    `keep <= 0` 表示不清理。清理失败（权限/竞态）不阻断备份本身。
+    复用 `src.db.backup.backup_database`（`VACUUM INTO` 一致性快照 +
+    `verify_database` 完整性校验 + 0600 + 按 `keep` 清理旧备份），并清理
+    历史 `.bak-*` 遗留（排除 `-wal`/`-shm` sidecar 避免真备份被挤掉）。
     """
-    from src.db.backup import verify_database
+    from src.db.backup import backup_database
 
-    target = db_path.with_name(f"{db_path.name}.bak-{time.strftime('%Y%m%d-%H%M%S')}")
-    source = sqlite3.connect(str(db_path))
-    try:
-        destination = sqlite3.connect(str(target))
-        try:
-            source.backup(destination)
-        finally:
-            destination.close()
-        # 落盘后立即校验：半成品备份比没有更危险——一旦主库被改坏，唯一
-        # 「可回滚」的那份也是坏的。失败先删半成品再抛。
-        try:
-            verify_database(target)
-        except BaseException:
-            target.unlink(missing_ok=True)
-            raise
-    finally:
-        source.close()
-    # 备份含全部凭证密文与用户数据，默认 umask(022) 会落成 0644。失败只 warn 不阻断。
-    try:
-        target.chmod(0o600)
-    except OSError as error:
-        print(f"警告：无法把备份 {target} 权限改为 600（{error}）", file=sys.stderr)
-    if keep > 0:
-        _prune_backups(db_path, keep=keep)
+    target = backup_database(db_path, keep=keep, directory=db_path.parent)
+    _prune_legacy(db_path, keep=keep)
     return target
 
 
-def _prune_backups(db_path: Path, *, keep: int) -> None:
-    """只保留最近 `keep` 份 `.bak-*`，按 mtime 倒序（名字带时间戳但 mtime 更稳）。"""
+def _prune_legacy(db_path: Path, *, keep: int) -> None:
+    """删掉旧命名（`.bak-*`）的超额备份；`keep <= 0` 不清理，排除 WAL sidecar。"""
+    if keep <= 0:
+        return
     try:
-        existing = sorted(
-            db_path.parent.glob(f"{db_path.name}.bak-*"),
+        legacy = sorted(
+            (path for path in db_path.parent.glob(f"{db_path.name}.bak-*")
+             if not path.name.endswith(("-shm", "-wal"))),
             key=lambda path: path.stat().st_mtime,
             reverse=True,
         )
     except OSError:
         return
-    for stale in existing[keep:]:
+    for stale in legacy[keep:]:
         try:
             stale.unlink()
         except OSError:

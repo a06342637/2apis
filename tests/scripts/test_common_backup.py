@@ -27,11 +27,11 @@ def _make_db(path: Path, value: str = "v") -> Path:
 
 
 def test_backup_creates_snapshot_with_rows(tmp_path):
-    """在线备份 API 落出的快照可独立打开且含数据。"""
+    """复用 backup_database 落出的快照可独立打开且含数据。"""
     db_path = _make_db(tmp_path / "coding2api.sqlite3", "hello")
     target = COMMON.backup(db_path)
     assert target.exists()
-    assert target.name.startswith("coding2api.sqlite3.bak-")
+    assert target.name.startswith("coding2api-") and target.name.endswith(".sqlite3")
     conn = sqlite3.connect(str(target))
     try:
         assert conn.execute("SELECT x FROM t").fetchone() == ("hello",)
@@ -40,26 +40,46 @@ def test_backup_creates_snapshot_with_rows(tmp_path):
 
 
 def test_backup_prunes_to_keep(tmp_path):
-    """默认只留最近 5 份：一次性脚本每跑一次落 40MB+，不清会撑爆 data/。"""
+    """默认只留最近 5 份：旧 `.bak-*` 遗留也会被裁剪。"""
     db_path = _make_db(tmp_path / "coding2api.sqlite3")
     for index in range(8):
         stale = tmp_path / f"coding2api.sqlite3.bak-2026010{index + 1}-000000"
         stale.write_text("old", encoding="utf-8")
-        # mtime 递增，保证「最近 5 份」是确定的
         time.sleep(0.01)
     COMMON.backup(db_path, keep=5)
     remaining = sorted(tmp_path.glob("coding2api.sqlite3.bak-*"))
     assert len(remaining) == 5
 
 
+def test_backup_prune_excludes_wal_sidecars(tmp_path):
+    """sidecar（`-shm` / `-wal`）不占保留名额，也不被删除。"""
+    db_path = _make_db(tmp_path / "coding2api.sqlite3")
+    for index in range(3):
+        stale = tmp_path / f"coding2api.sqlite3.bak-2026010{index + 1}-000000"
+        stale.write_text("old", encoding="utf-8")
+        time.sleep(0.01)
+    (tmp_path / "coding2api.sqlite3.bak-20260109-000000-shm").write_text("", encoding="utf-8")
+    (tmp_path / "coding2api.sqlite3.bak-20260109-000000-wal").write_text("", encoding="utf-8")
+    time.sleep(0.01)
+    COMMON._prune_legacy(db_path, keep=2)
+    remaining = sorted(p.name for p in tmp_path.glob("coding2api.sqlite3.bak-*")
+                       if not p.name.endswith(("-shm", "-wal")))
+    assert remaining == [
+        "coding2api.sqlite3.bak-20260102-000000",
+        "coding2api.sqlite3.bak-20260103-000000",
+    ]
+    assert (tmp_path / "coding2api.sqlite3.bak-20260109-000000-shm").exists()
+    assert (tmp_path / "coding2api.sqlite3.bak-20260109-000000-wal").exists()
+
+
 def test_backup_keep_zero_disables_pruning(tmp_path):
-    """`keep <= 0` = 不清理（保留全部，给需要人工比对的场景）。"""
+    """`keep <= 0` = 不清理（保留全部）。"""
     db_path = _make_db(tmp_path / "coding2api.sqlite3")
     for index in range(3):
         (tmp_path / f"coding2api.sqlite3.bak-2026010{index + 1}-000000").write_text(
             "old", encoding="utf-8")
     COMMON.backup(db_path, keep=0)
-    assert len(list(tmp_path.glob("coding2api.sqlite3.bak-*"))) == 4
+    assert len(list(tmp_path.glob("coding2api.sqlite3.bak-*"))) == 3
 
 
 def test_prune_ignores_unlink_failure(tmp_path, monkeypatch):
@@ -76,10 +96,9 @@ def test_prune_ignores_unlink_failure(tmp_path, monkeypatch):
 
     monkeypatch.setattr(Path, "unlink", boom)
     try:
-        COMMON._prune_backups(db_path, keep=1)
+        COMMON._prune_legacy(db_path, keep=1)
     finally:
         monkeypatch.setattr(Path, "unlink", real_unlink)
-    # 没删掉也不抛；备份本身已经完成
     assert len(list(tmp_path.glob("coding2api.sqlite3.bak-*"))) == 3
 
 
@@ -93,7 +112,7 @@ def test_prune_survives_stat_failure(tmp_path, monkeypatch):
 
     monkeypatch.setattr(Path, "stat", boom)
     try:
-        COMMON._prune_backups(db_path, keep=1)
+        COMMON._prune_legacy(db_path, keep=1)
     finally:
         monkeypatch.setattr(Path, "stat", real_stat)
 

@@ -98,6 +98,10 @@ class TestNormalizeModelKey:
     def test_blank_input_yields_blank_key(self):
         """空串是「拿不到干净名字」的信号，调用方据此回退原始 id。"""
         assert normalize_model_key("") == ""
+
+    def test_pretty_segment_preserves_trailing_alphanumerics(self):
+        """回归：hy4flash 等「字母+数字+字母」段不能在数字处截断成 Hy4。"""
+        assert display_model_name("hy4flash") == "Hy4flash"
         assert normalize_model_key("   ") == ""
 
     def test_keeps_non_ascii_alnum(self):

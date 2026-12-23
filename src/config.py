@@ -16,6 +16,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 # 只借用受信反代的**解析口径**（见 trusted_proxies_problem 的复用说明）。
 # access.py 不反向依赖 config，不构成循环导入。
 from .auth.access import _parse_networks, split_entries
+from .netaddr import is_loopback_host
 from .observability.otlp import endpoint_problem as otlp_endpoint_problem
 
 _CODEBUDDY_CN = "https://copilot.tencent.com"
@@ -887,7 +888,7 @@ def _is_loopback_endpoint_host(rest: str) -> bool:
         hostname = urlsplit(f"//{rest}").hostname or ""
     except ValueError:
         return False
-    return hostname.strip("[]").lower() in ("localhost", "127.0.0.1", "::1")
+    return is_loopback_host(hostname)
 
 
 def validate_raccoon_endpoint_allowed(endpoint: str, settings: Settings) -> bool:

@@ -31,6 +31,7 @@
 from __future__ import annotations
 
 import re
+from fnmatch import fnmatch
 
 # 免费档标记：上游用它标记免费模型，是**可用性命名约定**、不是模型名的一部分。
 # 实测四种形态（2026-10-01，kilo 一家就占三种）：
@@ -109,6 +110,10 @@ _NOISE_MARK_WORD = re.compile(rf"^(?:{_NOISE_MARK_ALT})$", re.IGNORECASE)
 # 展示名与归一键之间的分隔符集合：连字符 / 下划线 / 空白。点号**不是**分隔
 # ——`glm-5.2` / `qwen3.8` 的版本号靠它区分，压成 `glm-5-2` 就换了模型。
 _SEGMENT_SEP = re.compile(r"[-_\s]+")
+# 版本号分隔符的两种写法：`kimi-k3-1-pro` 与 `kimi-k3.1-pro`。
+_VERSION_SEP = re.compile(r"(?<=\d)[.-](?=\d)")
+# 去分隔符比较用：`-` / `_` / `.` / 空白。仅用于精确模型匹配与别名变体，glob 不经此处。
+_SEPARATORS = re.compile(r"[-_.\s]+")
 # 归一键里剔除的杂字符：括号（kilo 的 `Kilo (offline)`）等包裹符号。点号与
 # 加号保留（版本号 / `qwen3.8-max+`）；非 ASCII 字母数字保留（上游名可能有
 # 中文后缀，如「Kimi K3 长尾」——压掉会与「Kimi K3」撞成同一个键）。归一键要
@@ -127,9 +132,9 @@ _DISPLAY_BRANDS: dict[str, str] = {
 }
 _DISPLAY_ACRONYMS: frozenset[str] = frozenset(
     {"ai", "vl", "vlm", "llm", "sft", "tts", "ocr", "moe", "oss"})
-# 段内拆成「字母部分 + 其余」（`qwen3.8` → `qwen` + `3.8`、`v2.6` → `v` +
-# `2.6`），数字/版本段原样保留，只对字母部分做大小写处理。
-_SEGMENT_WORD = re.compile(r"([A-Za-z]+)([^A-Za-z]*)")
+# 段内拆出开头的字母部分（`qwen3.8` → `qwen`、`hy4flash` → `hy` + `4flash`），
+# 其余字符原样保留，只对开头字母做大小写处理。
+_SEGMENT_WORD = re.compile(r"[A-Za-z]+")
 
 
 def _pretty_segment(segment: str) -> str:
@@ -140,7 +145,7 @@ def _pretty_segment(segment: str) -> str:
     match = _SEGMENT_WORD.match(inner)
     if match is None:
         return inner                        # 纯数字/符号段，去括号后原样
-    word, rest = match.groups()
+    word = match.group()
     lowered = word.lower()
     if lowered in _DISPLAY_BRANDS:
         head = _DISPLAY_BRANDS[lowered]
@@ -148,7 +153,7 @@ def _pretty_segment(segment: str) -> str:
         head = lowered.upper()
     else:
         head = word[:1].upper() + word[1:].lower()
-    return head + rest
+    return head + inner[match.end():]
 
 
 def _is_noise_segment(segment: str) -> bool:
@@ -230,6 +235,44 @@ def normalize_model_key(raw: str) -> str:
     slug = slug or raw.strip().lower()
     canonical = MODEL_SYNONYMS.get(slug)
     return canonical[0] if canonical else slug
+
+
+def separator_free(text: str) -> str:
+    """去掉分隔符（`-` / `_` / `.` / 空白）后的比较形式；大小写不敏感。"""
+    return _SEPARATORS.sub("", text.lower())
+
+
+# glob 元字符：带这些字符的模式**只做原样匹配**（见 `name_matches`）。
+_GLOB_CHARS = frozenset("*?[")
+
+
+def name_matches(name: str, pattern: str) -> bool:
+    """模型名是否命中一条黑名单 / 白名单模式（glob，大小写不敏感）。
+
+    两级匹配：
+    1. 原样 fnmatch——`glm-*`、`kimi-k3` 等既有写法语义不变；
+    2. **无 glob 元字符的模式**再按去分隔符比较（`hy4flash` 命中 `hy4-flash`）。
+       带通配符的模式**不**做这一步：`deepseek-v4-*` 去掉分隔符会变成
+       `deepseekv4*`，把 `deepseek-v4.1-flash` 这种不同型号也一并命中。
+    """
+    if fnmatch(name.lower(), pattern.lower()):
+        return True
+    if _GLOB_CHARS & set(pattern):
+        return False
+    return fnmatch(separator_free(name), separator_free(pattern))
+
+
+def model_key_variants(key: str, *,
+                       include_separator_free: bool = True) -> frozenset[str]:
+    """一个归一键的等价写法：版本号点 / 连字符互换 +（可选）去分隔符形式。"""
+    variants = {
+        key,
+        _VERSION_SEP.sub("-", key),
+        _VERSION_SEP.sub(".", key),
+    }
+    if include_separator_free:
+        variants.add(separator_free(key))
+    return frozenset(variants)
 
 
 def display_model_name(source: str) -> str:
