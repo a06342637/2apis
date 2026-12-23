@@ -281,3 +281,107 @@ async def test_miora_caches_applied_tier_and_effort_and_parallelizes_cold_update
         pass
     assert [name for name, _ in calls] == ["update-effort"]
 
+
+async def test_v0174_edge_branches_for_100_coverage(memory_repo):
+    import sqlite3
+
+    from src.api.context import _calibrated_scale
+    from src.engine.compress import _structured_kind
+    from src.engine.executor import (
+        Executor,
+        ExecutorDeps,
+        _payload_input_estimate,
+        _StreamState,
+        _TimedReader,
+    )
+    from src.provider.base import Event, EventKind
+    from src.provider.raccoon.client import RaccoonProvider
+
+    credentials, db = memory_repo
+
+    # 1. _calibrated_scale exception + non-positive / NaN
+    def boom(_p, _m):
+        raise RuntimeError("db err")
+
+    assert _calibrated_scale(boom, "codearts", "m") == 1.0
+    assert _calibrated_scale(lambda _p, _m: 0.0, "codearts", "m") == 1.0
+    assert _calibrated_scale(lambda _p, _m: float("nan"), "codearts", "m") == 1.0
+
+    # 2. _with_dates skips non-dict items
+    assert _with_dates({"results": ["bad", {"title": "ok"}]}) == {
+        "results": [{"title": "ok", "date": None}],
+    }
+
+    # 3. CredentialRepository.expiry_ladders
+    credentials.add(provider="codearts", credential_data={"token": "t"}, nickname="n1")
+    ladders = credentials.expiry_ladders()
+    assert len(ladders) == 1 and ladders[0]["nickname"] == "n1"
+
+    # 4. TokenCalibrationRepository cache hit + sqlite3.Error fallback
+    class BrokenDB:
+        def connect(self):
+            raise sqlite3.OperationalError("locked")
+
+    broken_cal = TokenCalibrationRepository(BrokenDB())
+    assert broken_cal.factor("codearts", "m") == 1.0
+    cal = TokenCalibrationRepository(db, now_fn=lambda: 10.0)
+    assert cal.factor("codearts", "m") == 1.0
+    assert cal.factor("codearts", "m") == 1.0  # hits cache
+
+    # 5. _structured_kind invalid JSON starting with '{'
+    assert _structured_kind("{not valid json") is None
+
+    # 6. idle_timeout edge cases
+    assert parse_model_idle_timeouts({123: 10, "a": True, "b": "x"}) == {}
+    with pytest.raises(ValueError):
+        parse_model_idle_timeouts("{bad", strict=True)
+    with pytest.raises(ValueError):
+        parse_model_idle_timeouts("[]", strict=True)
+    assert resolve_idle_timeout({}, "m", "h", 300.0) == 300.0
+    assert resolve_idle_timeout({"m": 10.0}, "", None, 300.0) == 300.0
+
+    # 7. _payload_input_estimate non-dict & empty messages
+    assert _payload_input_estimate(None) is None
+    assert _payload_input_estimate({"messages": []}) is None
+
+    # 8. Executor._next_event with model_idle_timeout_overrides
+    async def one_event():
+        yield Event(kind=EventKind.CONTENT, content="hi")
+
+    ex = Executor(ExecutorDeps(
+        providers={},
+        credentials=credentials,
+        scheduler=SimpleNamespace(),
+        stream_idle_timeout_seconds=10.0,
+        model_idle_timeout_overrides={"m|high": 20.0},
+    ))
+    state = _StreamState(translator=SimpleNamespace(), started=0.0, username="u")
+    reader = _TimedReader(one_event().__aiter__())
+    ev = await ex._next_event(reader, state, emitted=True, model="m", effort="high")
+    assert ev is not None and ev.content == "hi"
+
+    # 9. RaccoonProvider.stream_chat yielding >=2 events (hits first_logged=True branch)
+    class TwoEventClient:
+        async def stream_chat(self, payload, model, token, device_id=""):
+            yield Event(kind=EventKind.CONTENT, content="a")
+            yield Event(kind=EventKind.CONTENT, content="b")
+
+    r_prov = RaccoonProvider(client=TwoEventClient())
+    got = [e async for e in r_prov.stream_chat({"access_token": "tok"}, {}, "m")]
+    assert len(got) == 2
+
+    # 10. evaluate_alerts credit_expiring skips empty ladder
+    assert evaluate_alerts(
+        pool={"total": 1, "ready": 1, "cooling": 0, "paused": 0, "disabled": 0},
+        pool_ready_min=1,
+        failing_tasks=[],
+        expiring=[],
+        error_counts=(0, 0),
+        error_rate_threshold=0.5,
+        error_rate_min_requests=10,
+        credit_expiries=[{"id": "c1", "provider": "codearts", "quota_expiry_ladder": None}],
+        credit_expiry_window_seconds=3600,
+        now=1000,
+    ) == []
+
+

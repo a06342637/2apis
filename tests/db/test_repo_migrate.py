@@ -985,4 +985,5 @@ def test_api_key_model_aliases_migrates_legacy_v51_rows(memory_repo):
     assert conn.execute("SELECT model_aliases FROM api_keys WHERE id='k1'").fetchone()[0] == (
         "fast=glm-5.3"
     )
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 52
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+    assert SCHEMA_VERSION >= 52

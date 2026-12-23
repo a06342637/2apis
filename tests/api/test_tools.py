@@ -243,7 +243,7 @@ def test_endpoint_search_and_fetch(tmp_path):
         fetched = client.post("/v1/fetch", headers=headers, json={
             "url": "https://a", "prompt": "sum", "max_length": 100})
     assert searched.status_code == 200
-    assert searched.json()["results"] == [{"title": "hello"}]
+    assert searched.json()["results"] == [{"title": "hello", "date": None}]
     assert fetched.status_code == 200
     assert fetched.json()["content"] == "sum|100"
 
