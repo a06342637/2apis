@@ -7,7 +7,8 @@
  * 是两回事——前者不该提示用户去点「探测」。
  */
 
-import type { Credential, Health, ModelCooldown, ProbeFailureReason, UpstreamLevel } from "../api/types";
+import type { AlertEvent, Credential, Health, ModelCooldown, ProbeFailureReason, UpstreamLevel } from "../api/types";
+import { providerLabel } from "./providers";
 
 export type HealthKind = "known" | "unknown" | "noprobe" | "exhausted";
 
@@ -312,7 +313,104 @@ export const ALERT_RULE_LABEL: Record<string, string> = {
   task_failed: "后台任务连续失败",
   token_expiring: "token 临近到期",
   error_rate: "上游错误率骤升",
+  key_burst: "单 Key 用量暴涨",
+  off_hours: "非工作时段请求",
+  budget: "当月成本预算",
+  channel_dead: "渠道零成功",
+  checkin_failing: "连续签到失败",
 };
+
+/** detail 是后端原样存储的 JSON 字符串；坏数据按空对象处理，别让一条脏记录崩整页。 */
+function alertDetail(detail: string): Record<string, unknown> {
+  try {
+    const parsed: unknown = JSON.parse(detail);
+    return parsed !== null && typeof parsed === "object"
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function detailText(detail: Record<string, unknown>, key: string): string {
+  const value = detail[key];
+  return typeof value === "string" ? value.trim() : "";
+}
+
+/** 凭证 id 的形态（`cred_` + 十六进制），用来识别「这行对象是条凭证」。 */
+const CREDENTIAL_ID = /^cred_[0-9a-f]{6,}$/i;
+
+/** 凭证已删除的标注后缀：对象列需要它，文案里不留（句中插括号会读断）。 */
+const DELETED_CREDENTIAL_SUFFIX = "（凭证已删除）";
+
+/**
+ * 凭证已删除时的对象名：保留前 10 位 id 供对照日志与审计，并明确标注已删除。
+ */
+function credentialFallbackLabel(scope: string): string {
+  return CREDENTIAL_ID.test(scope)
+    ? `${scope.slice(0, 10)}${DELETED_CREDENTIAL_SUFFIX}`
+    : scope;
+}
+
+/**
+ * 告警「对象」列的展示名。
+ *
+ * 取值优先级：
+ * 1. 后端联查到的凭证昵称（`scope_nickname`，带渠道区分同名账号）；
+ * 2. 规则从 detail 里落库时携带的名称（任务名 / 昵称 / 用户名 / 渠道）；
+ * 3. scope 原文；若它是凭证 id 且已查不到昵称，说明凭证已删除，显示短 id 并标注。
+ */
+export function alertScopeLabel(
+  alert: Pick<AlertEvent, "rule" | "scope" | "detail" | "scope_nickname" | "scope_provider">,
+): string {
+  const detail = alertDetail(alert.detail);
+  const scopeNickname = (alert.scope_nickname ?? "").trim();
+  if (scopeNickname) {
+    const provider = (alert.scope_provider ?? "").trim();
+    return provider ? `${scopeNickname}（${providerLabel(provider)}）` : scopeNickname;
+  }
+  switch (alert.rule) {
+    case "pool_empty":
+      return "凭证池";
+    case "error_rate":
+    case "off_hours":
+      return "全站请求";
+    case "task_failed":
+      return detailText(detail, "name") || alert.scope;
+    case "token_expiring":
+    case "checkin_failing": {
+      const nickname = detailText(detail, "nickname");
+      if (!nickname) return credentialFallbackLabel(alert.scope);
+      const provider = detailText(detail, "provider");
+      return provider ? `${nickname}（${providerLabel(provider)}）` : nickname;
+    }
+    case "key_burst": {
+      const username = detailText(detail, "username");
+      return username ? `${username} 的 Key` : alert.scope;
+    }
+    case "channel_dead":
+      return providerLabel(detailText(detail, "provider") || alert.scope);
+    case "budget": {
+      const level = detail.level;
+      return typeof level === "number" ? `当月预算 ${level}% 档` : alert.scope;
+    }
+    default:
+      return alert.scope ? credentialFallbackLabel(alert.scope) : "—";
+  }
+}
+
+/**
+ * 告警「说明」列的展示文案：能解析出可读名称时把说明里的原始 scope 一并替换掉。
+ */
+export function alertMessage(
+  alert: Pick<AlertEvent, "rule" | "scope" | "detail" | "scope_nickname"
+    | "scope_provider" | "message">,
+): string {
+  const label = alertScopeLabel(alert);
+  if (!alert.scope || label === alert.scope) return alert.message;
+  const inSentence = label.split(DELETED_CREDENTIAL_SUFFIX).join("");
+  return alert.message.split(alert.scope).join(inSentence);
+}
 
 export function formatNumber(value: number | null | undefined): string {
   if (value === null || value === undefined) return "—";

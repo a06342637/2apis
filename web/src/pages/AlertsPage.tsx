@@ -1,6 +1,6 @@
 import { BellRing, CheckCheck } from "lucide-react";
 import { useState } from "react";
-import { ALERT_RULE_LABEL, formatTime } from "../api/display";
+import { ALERT_RULE_LABEL, alertMessage, alertScopeLabel, formatTime } from "../api/display";
 import { useAlerts, useDeleteAllAlerts, useReadAllAlerts, useResolveAlert } from "../api/hooks";
 import { useSessionContext } from "../Layout";
 import { useDialogFocus } from "../hooks/useDialogFocus";
@@ -182,10 +182,10 @@ export function AlertsPage() {
                     <TableCell label="规则" className="text-xs">
                       {ALERT_RULE_LABEL[alert.rule] ?? alert.rule}
                     </TableCell>
-                    <TableCell label="对象" className="font-mono text-xs">
-                      {alert.scope || "—"}
+                    <TableCell label="对象" className="text-xs">
+                      <span title={alert.scope}>{alertScopeLabel(alert)}</span>
                     </TableCell>
-                    <TableCell label="说明" className="text-xs">{alert.message}</TableCell>
+                    <TableCell label="说明" className="text-xs">{alertMessage(alert)}</TableCell>
                     <TableCell label="推送">
                       {alert.delivered === 1 ? (
                         <Badge tone="ok" dot>

@@ -179,7 +179,7 @@ from .webapp.log_buffer import LogBuffer, detach_root_handler, sync_root_handler
 from .webapp.logging import configure_logging
 from .webapp.request_budget import RequestBudgetMiddleware
 from .webapp.request_id import RequestIdMiddleware
-from .webapp.security import host_allowed, security_middleware
+from .webapp.security import cors_middleware, host_allowed, security_middleware
 from .webapp.upstream_headers import UpstreamHeadersMiddleware
 
 logger = logging.getLogger(__name__)
@@ -1292,6 +1292,8 @@ def build_app(settings: Settings | None = None, *, providers: dict | None = None
     # 413 响应（不经过更内层的 security），只有最外层才能保证**任何**响应
     # （含 413 / Host 校验 400）都带上 X-Request-ID。
     app.add_middleware(RequestIdMiddleware)
+    # CORS 注册在最外层（使 BodySizeLimit 自造的 413 同样带 CORS 头，白名单为空时纯透传）
+    app.middleware("http")(cors_middleware)
     # 日志缓冲挂到 root（幂等）：只在 `log_buffer_lines > 0` 时挂，关闭时摘掉；
     # 与 `_RootHandler`（stdout/stderr）并存，不改变既有落盘行为。放在最后
     # 是为了让上面所有装配期的日志也能进缓冲（首个快照更有用）。

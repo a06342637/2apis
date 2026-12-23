@@ -76,8 +76,8 @@ describe("LogsPage", () => {
     await waitFor(() => {
       expect(screen.getAllByTestId("log-row")).toHaveLength(3);
     });
-    // 按 seq 顺序渲染（旧在上）
-    expect(screen.getAllByTestId("log-row")[2]).toHaveTextContent("新的一条");
+    // 最新在上渲染（seq 大的在顶部）
+    expect(screen.getAllByTestId("log-row")[0]).toHaveTextContent("新的一条");
   });
 
   it("备份分类查询历史并保留同序号的实时行，过滤其他类别", async () => {
@@ -235,7 +235,8 @@ describe("LogsPage", () => {
     await settle();
     expect(screen.getAllByTestId("log-row")).toHaveLength(2);
 
-    await userEvent.click(screen.getAllByTestId("log-request-id")[0]);
+    // 最新在上：seq=2（1234567890abcdef）在首位，seq=1（abcdef0123456789）在第二位
+    await userEvent.click(screen.getAllByTestId("log-request-id")[1]);
     expect(screen.getByTestId("logs-keyword")).toHaveValue("abcdef0123456789");
     await waitFor(() => {
       expect(screen.getAllByTestId("log-row")).toHaveLength(1);
@@ -272,27 +273,45 @@ describe("LogsPage", () => {
       expect(screen.getAllByTestId("log-row")).toHaveLength(3);
     });
     const rows = screen.getAllByTestId("log-row");
-    expect(rows[rows.length - 1]).toHaveTextContent("第四行");
+    expect(rows[0]).toHaveTextContent("第四行");
     // 最旧的 seq=1 已被丢弃
     expect(screen.getByTestId("logs-list")).not.toHaveTextContent("第一行");
   });
 
-  it("乱序到达的行仍按 seq 升序展示（且同样受容量截断）", async () => {
+  it("乱序到达的行仍按 seq 降序展示（最新在上且同样受容量截断）", async () => {
     mockFetch({
       "/api/logs": { capacity: 10, limit: 10, lines: [line({ seq: 2 })] },
     });
     renderPage(<LogsPage />, { username: "root", is_admin: true });
     await settle();
     const source = MockEventSource.last();
-    source.emit(line({ seq: 5, message: "后到的更小序号" }));
+    source.emit(line({ seq: 5, message: "后到的更大序号" }));
     source.emit(line({ seq: 3, message: "中间序号" }));
     await waitFor(() => {
       expect(screen.getAllByTestId("log-row")).toHaveLength(3);
     });
     const rendered = screen.getAllByTestId("log-row").map((row) => row.textContent ?? "");
-    expect(rendered[0]).toContain("请求完成");
+    expect(rendered[0]).toContain("后到的更大序号");
     expect(rendered[1]).toContain("中间序号");
-    expect(rendered[2]).toContain("后到的更小序号");
+    expect(rendered[2]).toContain("请求完成");
+  });
+
+  it("向下翻看旧日志时有新日志提示「回到顶部」，点击后吸附顶部", async () => {
+    mockFetch({ "/api/logs": SNAPSHOT });
+    renderPage(<LogsPage />, { username: "root", is_admin: true });
+    await settle();
+
+    const list = screen.getByTestId("logs-list");
+    Object.defineProperty(list, "scrollTop", { value: 120, writable: true, configurable: true });
+    list.dispatchEvent(new Event("scroll"));
+
+    MockEventSource.last().emit(line({ seq: 3, ts: 1_700_000_005, message: "顶部新日志" }));
+    const jumpBtn = await screen.findByTestId("logs-new-lines");
+    expect(jumpBtn).toHaveTextContent("有新日志，回到顶部");
+
+    await userEvent.click(jumpBtn);
+    expect(list.scrollTop).toBe(0);
+    expect(screen.queryByTestId("logs-new-lines")).not.toBeInTheDocument();
   });
 
   it("展示渠道与账号昵称标签，支持仅复制账号并筛选该账号日志（整秒与浮点秒去重）", async () => {
@@ -342,10 +361,11 @@ describe("LogsPage", () => {
     );
     await settle();
 
+    // 最新在上：ts=1_700_000_020（小浣熊）在首位，ts=1_700_000_010（Miora）在第二位
     const badges = screen.getAllByTestId("log-attribution");
     expect(badges).toHaveLength(2);
-    expect(badges[0]).toHaveTextContent("Miora · nancy@mexta.vip");
-    expect(badges[1]).toHaveTextContent("小浣熊");
+    expect(badges[0]).toHaveTextContent("小浣熊");
+    expect(badges[1]).toHaveTextContent("Miora · nancy@mexta.vip");
 
     await userEvent.selectOptions(screen.getByTestId("logs-provider"), "miora");
     expect(screen.getAllByTestId("log-row")).toHaveLength(1);
@@ -353,13 +373,13 @@ describe("LogsPage", () => {
 
     await userEvent.selectOptions(screen.getByTestId("logs-provider"), "");
     // 点击仅含渠道（无账号）的标签：按渠道关键字过滤，不写剪贴板
-    await userEvent.click(screen.getAllByTestId("log-attribution")[1]);
+    await userEvent.click(screen.getAllByTestId("log-attribution")[0]);
     expect(screen.getByTestId("logs-keyword")).toHaveValue("raccoon");
     expect(writeText).not.toHaveBeenCalled();
 
     await userEvent.clear(screen.getByTestId("logs-keyword"));
     // 点击带账号的标签：仅复制账号（不含渠道前缀），并过滤出该账号日志
-    await userEvent.click(screen.getAllByTestId("log-attribution")[0]);
+    await userEvent.click(screen.getAllByTestId("log-attribution")[1]);
     expect(writeText).toHaveBeenCalledWith("nancy@mexta.vip");
     expect(screen.getByLabelText("已复制账号")).toBeInTheDocument();
     expect(screen.getByTestId("logs-keyword")).toHaveValue("nancy@mexta.vip");

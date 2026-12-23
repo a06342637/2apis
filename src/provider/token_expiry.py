@@ -38,6 +38,7 @@ _EXPIRY_KEYS: tuple[str, ...] = ("expires_at", "expiresAt", "expiration")
 # 权威签发时间，不是本地回填时刻，因此可用于进度条满量程与「寿命是否短于预警
 # 窗口」的判定（见 db/repo.py 的 expiring_tokens）。
 _ISSUED_ONLY_KEYS: tuple[str, ...] = ("refresh_token",)
+_ISSUED_KEYS: tuple[str, ...] = ("issued_at", "issuedAt")
 _REFRESH_TOKEN_KEYS: tuple[str, ...] = ("refresh_token", "refreshToken")
 
 # 上游可能返回毫秒时间戳；超过该阈值（≈ 公元 33658 年）视为毫秒。
@@ -118,6 +119,18 @@ def credential_expiry(data: dict[str, Any]) -> int:
     return 0
 
 
+def _explicit_issued_at(data: dict[str, Any]) -> int:
+    """凭证里显式记录的签发时刻（秒）；缺失/非法/非正返回 0（622f201d）。"""
+    for key in _ISSUED_KEYS:
+        raw = data.get(key)
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            continue
+        value = normalize_epoch(raw)
+        if value > 0:
+            return value
+    return 0
+
+
 def credential_token_times(data: dict[str, Any]) -> tuple[int, int]:
     """凭证的 `(签发, 到期)` epoch（秒），各自不可得时为 0。
 
@@ -150,7 +163,7 @@ def credential_token_times(data: dict[str, Any]) -> tuple[int, int]:
             issued_at, _jwt_exp = jwt_times(token)
             if issued_at:
                 return issued_at, expires_at
-    return 0, expires_at
+    return _explicit_issued_at(data), expires_at
 
 
 def credential_token_refreshable(

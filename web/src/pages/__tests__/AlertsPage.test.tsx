@@ -173,6 +173,45 @@ describe("AlertsPage", () => {
     expect(screen.getByTestId("alert-row-alert_x")).toHaveTextContent("brand_new_rule");
   });
 
+  it("对象列优先展示昵称与渠道，已删除凭证标短 id 并同步替换说明里的内部标识", async () => {
+    stubFetch({
+      alerts: [
+        {
+          ...ALERT,
+          id: "alert_nick",
+          rule: "checkin_failing",
+          severity: "warning",
+          scope: "cred_abcdef123456",
+          scope_nickname: "主号",
+          scope_provider: "raccoon",
+          message: "凭证 cred_abcdef123456 连续 3 轮签到失败",
+          detail: "{}",
+        },
+        {
+          ...ALERT,
+          id: "alert_del",
+          rule: "checkin_failing",
+          severity: "warning",
+          scope: "cred_deadbeef9999",
+          scope_nickname: null,
+          scope_provider: null,
+          message: "凭证 cred_deadbeef9999 连续 3 轮签到失败",
+          detail: "{}",
+        },
+      ],
+    });
+    renderPage(<AlertsPage />, { username: "root", is_admin: true });
+    await settle();
+    const nickRow = screen.getByTestId("alert-row-alert_nick");
+    expect(nickRow).toHaveTextContent("连续签到失败");
+    expect(nickRow).toHaveTextContent("主号（小浣熊）");
+    expect(nickRow).not.toHaveTextContent("cred_abcdef123456");
+
+    const delRow = screen.getByTestId("alert-row-alert_del");
+    expect(delRow).toHaveTextContent("cred_deadb（凭证已删除）");
+    expect(delRow).toHaveTextContent("凭证 cred_deadb 连续 3 轮签到失败");
+  });
+
   it("无记录时显示占位", async () => {
     stubFetch({ alerts: [] });
     renderPage(<AlertsPage />, { username: "root", is_admin: true });

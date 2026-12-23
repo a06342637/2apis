@@ -1026,6 +1026,9 @@ export interface AlertEvent {
   severity: string;
   /** 具体对象：pool / 任务 key / 凭证 id / 渠道 */
   scope: string;
+  /** scope 命中凭证 id 时的当前昵称 / 渠道（后端联查 credentials） */
+  scope_nickname?: string | null;
+  scope_provider?: string | null;
   message: string;
   /** JSON 字符串（后端原样存储），界面不解析 */
   detail: string;

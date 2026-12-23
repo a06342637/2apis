@@ -27,6 +27,17 @@ export interface ToastItem {
 /** 默认停留 8s：够看清一行数字，又不会在连续操作时堆一屏。 */
 const DEFAULT_DURATION = 8000;
 
+/** 空内容不入栈（COD-27）：避免 `onError("")` 渲染出空白红色提示卡。 */
+function isEmptyContent(content: ReactNode): boolean {
+  return (
+    content === null
+    || content === undefined
+    || content === false
+    || content === ""
+    || (Array.isArray(content) && content.every(isEmptyContent))
+  );
+}
+
 export function useToasts() {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const nextId = useRef(0);
@@ -36,6 +47,12 @@ export function useToasts() {
   }, []);
 
   const push = useCallback((toast: Omit<ToastItem, "id">) => {
+    if (isEmptyContent(toast.content)) {
+      setToasts((current) => (toast.testId
+        ? current.filter((item) => item.testId !== toast.testId)
+        : current));
+      return -1;
+    }
     const id = nextId.current++;
     setToasts((current) => {
       // 同类提示（同 testId）只保留最新一条：连续探测不该把旧结果堆在屏幕上。
