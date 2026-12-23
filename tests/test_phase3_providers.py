@@ -294,6 +294,33 @@ async def test_codearts_waf_81011_forbidden_top_p_image_guard_and_display_alias(
                 ),
                 username="u",
             )
+        # 首轮 DEAD（attributed=True）后次轮遇 InvalidRequest：不重复落账
+        creds.add(provider="codearts", credential_data={"ak": "2"})
+
+        class _DeadErr(UpstreamHTTPError):
+            def kind(self):
+                return ErrKind.DEAD
+
+        calls = {"n": 0}
+
+        class _DeadThenInvalid:
+            async def stream_chat(self, *_args):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise _DeadErr(401, b"dead")
+                raise InvalidRequest("top_p bad 2")
+                yield  # pragma: no cover
+
+        ex_di = Executor(
+            ExecutorDeps(
+                providers={"codearts": _DeadThenInvalid()},
+                credentials=creds,
+                scheduler=Scheduler(),
+                default_model="glm-5.3",
+            )
+        )
+        frames_di = [f async for f in ex_di.stream(req, username="u")]
+        assert b"top_p bad 2" in b"".join(frames_di)
     finally:
         db.close()
 
@@ -664,6 +691,15 @@ async def test_trae_qoder_officeace_lingxi_zen_and_set_enabled():
         credentials=SimpleNamespace(credential_data=lambda _cid: {"k": 1}),
     )
     assert await validate_login_credential(svc_ok, "c1", "officeace") == ""
+
+    async def _non_dead(_d):
+        raise RuntimeError("transient")
+
+    svc_transient = SimpleNamespace(
+        registry={"officeace": SimpleNamespace(list_models=_non_dead)},
+        credentials=SimpleNamespace(credential_data=lambda _cid: {"k": 1}),
+    )
+    assert await validate_login_credential(svc_transient, "c1", "officeace") == ""
 
     # admin_auth 路由覆盖：qoder start 传 realm=intl，officeace poll 返回 validation="pending"
     from fastapi import FastAPI
