@@ -108,6 +108,7 @@ from .db.repo import (
     RuntimeSettingsRepository,
     UserRepository,
 )
+from .db.token_calibration import TokenCalibrationRepository
 from .engine.affinity import ConversationAffinity
 from .engine.executor import Executor, ExecutorDeps
 from .engine.half_open import HalfOpenGuard
@@ -705,9 +706,11 @@ def build_app(settings: Settings | None = None, *, providers: dict | None = None
     # 先于 StatsCollector 创建：写入回调要 `invalidate()` 它，让「刚观测到的
     # 真扣费」立刻参与选号，而不是等 600s 快照 TTL。
     paid_models = PaidModelRepository(db)
+    token_calibration = TokenCalibrationRepository(db)
     stats_collector = StatsCollector(
         db, prices=lambda: price_table, usd_cny_rate=lambda: runtime.usd_cny_rate,
-        on_record=live_events.publish, on_write=paid_models.invalidate)
+        on_record=live_events.publish,
+        on_write=lambda: (paid_models.invalidate(), token_calibration.invalidate()))
     # 凭证级限额护栏：配置表 + 当日用量聚合注入 LimitGuard（快照缓存），
     # executor 选号前用它过滤触顶候选；管理台改完 invalidate() 立即生效。
     limits_repo = LimitsRepository(db)
@@ -753,6 +756,8 @@ def build_app(settings: Settings | None = None, *, providers: dict | None = None
                                          runtime.stream_first_event_timeout_seconds),
                                      stream_idle_timeout_seconds=lambda: (
                                          runtime.stream_idle_timeout_seconds),
+                                     model_idle_timeout_overrides=lambda: (
+                                         runtime.model_idle_timeout_overrides),
                                      # A4 短冷却「等待续上」（默认 0=关）：全池都在
                                      # 短冷却时等最近的一个到期，而不是直接 503
                                      short_cooldown_wait_seconds=lambda: (
@@ -786,7 +791,8 @@ def build_app(settings: Settings | None = None, *, providers: dict | None = None
                                      # 开关与四个参数每请求现读（热更）
                                      context_compress=build_context_compressor(
                                          model_cache, model_aliases, runtime,
-                                         stats=compress_stats),
+                                         stats=compress_stats,
+                                         calibration=token_calibration.factor),
                                      # 前缀缓存诊断（默认关）：命中率异常时
                                      # 在管理台打开，日志里就能看到前缀在哪条
                                      # 消息分叉、压缩是否每轮都在裁

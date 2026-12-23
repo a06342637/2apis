@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import copy
 import json
+import logging
 import re
 import time
 from collections.abc import AsyncIterator, Callable
@@ -31,6 +32,8 @@ from . import credential as raccoon_credential
 from . import events as raccoon_events
 from . import login as raccoon_login
 from .credential import RaccoonCredential
+
+logger = logging.getLogger(__name__)
 
 #: 上游主机（网页与 API 同域）
 RACCOON_HOST = "https://xiaohuanxiong.com"
@@ -1297,9 +1300,20 @@ class RaccoonProvider:
                 404, b'{"error":{"message":"model not found in raccoon catalog"}}')
         key = credential.uid or "raccoon"
         device_id = raccoon_credential.derive_device_id(credential.uid)
+        wait_started = time.monotonic()
         async with paced(self.pacer, key):
+            pacer_wait_ms = int((time.monotonic() - wait_started) * 1000)
+            stream_started = time.monotonic()
+            first_logged = False
             async for event in self.client.stream_chat(
                     payload, model, credential.access_token, device_id=device_id):
+                if not first_logged:
+                    first_logged = True
+                    upstream_ttfb_ms = int((time.monotonic() - stream_started) * 1000)
+                    logger.debug(
+                        "raccoon stream_chat timing model=%s pacer_wait_ms=%d upstream_ttfb_ms=%d",
+                        model, pacer_wait_ms, upstream_ttfb_ms,
+                    )
                 yield event
 
     async def aclose(self) -> None:

@@ -26,10 +26,11 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 # token 估算权（实测口径，见模块 docstring）
-_CJK_WEIGHT = 0.55
+_CJK_WEIGHT = 1.0
 _DIGIT_WEIGHT = 0.33
 _OTHER_WEIGHT = 0.25
 
@@ -41,7 +42,13 @@ DEFAULT_SAFETY_RATIO = 0.95
 # 单条消息内容被截断时保留的头尾字符数，以及插入的显式标记
 _TRUNCATE_HEAD = 4000
 _TRUNCATE_TAIL = 4000
-_TRUNCATE_MARKER = "\n…[内容过长已截断]…\n"
+_TRUNCATE_MARKER = (
+    "\n…[内容过长已截断：中间 {omitted} 字符已省略"
+    "（保留头 {head} + 尾 {tail} 字符）]…\n")
+# 结构化内容（JSON / 围栏代码块）无法安全截断时整条内容换成的占位说明
+_OMIT_PLACEHOLDER = (
+    "[内容过长已截断：原始 {kind} 内容共 {length} 字符，"
+    "截断会破坏结构，已整条省略]")
 
 
 def _is_cjk(code: int) -> bool:
@@ -160,19 +167,34 @@ def _has_non_text_part(content: Any) -> bool:
         for part in content)
 
 
-def _truncate_content(content: Any) -> Any:
-    """单条消息内容截断：字符串直接截；part 数组整体降级为纯文本。
+def _structured_kind(text: str) -> str | None:
+    """判断文本是否属于「截断即损坏」的结构化内容（JSON / 围栏代码块）。"""
+    if text.lstrip()[:1] in ("{", "["):
+        try:
+            json.loads(text)
+        except (ValueError, RecursionError):
+            pass
+        else:
+            return "JSON"
+    if "```" in text or "~~~" in text:
+        return "代码块"
+    return None
 
-    **含图片的 content 不截**：截 base64 只会得到一段无效 data URL（上游照样
-    400），不如原样留给上游裁决；返回同一对象，调用方据此 `continue` 跳过。
-    """
+
+def _truncate_content(content: Any) -> Any:
+    """单条消息内容截断：字符串直接截；part 数组整体降级为纯文本。"""
     if _has_non_text_part(content):
         return content
     text = _content_text(content)
     if len(text) <= _TRUNCATE_HEAD + _TRUNCATE_TAIL:
         return content
-    truncated = text[:_TRUNCATE_HEAD] + _TRUNCATE_MARKER + text[-_TRUNCATE_TAIL:]
-    return truncated
+    kind = _structured_kind(text)
+    if kind is not None:
+        return _OMIT_PLACEHOLDER.format(kind=kind, length=len(text))
+    omitted = len(text) - _TRUNCATE_HEAD - _TRUNCATE_TAIL
+    marker = _TRUNCATE_MARKER.format(omitted=omitted, head=_TRUNCATE_HEAD,
+                                     tail=_TRUNCATE_TAIL)
+    return text[:_TRUNCATE_HEAD] + marker + text[-_TRUNCATE_TAIL:]
 
 
 def _truncate_to_budget(messages: list[dict[str, Any]],
@@ -286,14 +308,12 @@ def compress_messages(
     reserve_for_output: int = DEFAULT_RESERVE_FOR_OUTPUT,
     min_keep_messages: int = DEFAULT_MIN_KEEP_MESSAGES,
     safety_ratio: float = DEFAULT_SAFETY_RATIO,
+    estimate_scale: float = 1.0,
 ) -> list[dict[str, Any]]:
-    """把消息列表裁到模型输入上限之内；未超限时**原样返回**（零拷贝）。
-
-    返回新列表，不修改入参（仅对超限单条做浅拷贝替换）。
-    """
+    """把消息列表裁到模型输入上限之内；未超限时**原样返回**（零拷贝）。"""
     if max_input_tokens <= 0:
         return messages
-    budget = max_input_tokens * safety_ratio - reserve_for_output
+    budget = (max_input_tokens * safety_ratio - reserve_for_output) / estimate_scale
     if budget <= 0 or estimate_messages(messages) <= budget:
         return messages
 

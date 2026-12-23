@@ -574,6 +574,8 @@ class Settings(BaseSettings):
     # （半截输出不可回滚，换号会把两个账号的内容拼给客户端）。默认 300s；
     # 非流式尚未提交正文，可安全重试。0 = 显式关闭，可热更。
     stream_idle_timeout_seconds: float = 300
+    # 按 model / model|effort 覆盖流式空闲超时（JSON 对象文本，默认空 = 不启用）
+    model_idle_timeout_seconds: str = ""
     # 短冷却「等待续上」（秒）：全池都在短冷却、没有立即可用候选时，若最短的
     # 剩余冷却不超过该值，则等待后重取一次（而不是直接 503）。等待期间不占
     # 在途租约，避免把并发请求堆成连接洪峰。默认 60：coding agent 收到 503

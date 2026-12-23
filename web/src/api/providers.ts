@@ -92,6 +92,7 @@ export const PROVIDER_ORDER: Provider[] = [
  */
 export const CHECKIN_PROVIDERS: ReadonlySet<string> = new Set([
   "codebuddy",
+  "codebuddy_intl",
   "trae",
   "qoder",
   "codearts",

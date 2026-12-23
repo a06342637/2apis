@@ -515,6 +515,8 @@ class _Account:
     models: list[Model] = field(default_factory=list)
     selections: dict[str, tuple[str, str]] = field(default_factory=dict)
     default_tier: str = ""
+    applied_tier: tuple[str, str] = ("", "")
+    applied_effort: tuple[str, str] = ("", "")
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     users: int = 0
 
@@ -1127,14 +1129,38 @@ class MioraClient(LazyClients):
         endpoint, token = await self._runtime(credential, account)
         try:
             session = await self._session(credential, account)
-            if tier:
-                await self._request(credential, "POST",
+            desired_effort = payload.get("reasoning_effort") or "medium"
+            need_tier = bool(tier) and account.applied_tier != (account.runtime_id, tier)
+            need_effort = account.applied_effort != (account.runtime_id, desired_effort)
+            if need_tier and need_effort:
+                await asyncio.gather(
+                    self._request(
+                        credential, "POST",
+                        f"{API}/cloud-agent/runtimes/{account.runtime_id}/update-subagent-models",
+                        body={"tierKey": tier},
+                    ),
+                    self._request(
+                        credential, "POST",
+                        f"{API}/cloud-agent/runtimes/{account.runtime_id}/update-effort",
+                        body={"effort": desired_effort},
+                    ),
+                )
+                account.applied_tier = (account.runtime_id, tier)
+                account.applied_effort = (account.runtime_id, desired_effort)
+            elif need_tier:
+                await self._request(
+                    credential, "POST",
                     f"{API}/cloud-agent/runtimes/{account.runtime_id}/update-subagent-models",
-                    body={"tierKey": tier})
-            # runtime effort 是账号共享状态，每轮明确写入，不能继承上一调用的档位。
-            await self._request(credential, "POST",
-                f"{API}/cloud-agent/runtimes/{account.runtime_id}/update-effort",
-                body={"effort": payload.get("reasoning_effort") or "medium"})
+                    body={"tierKey": tier},
+                )
+                account.applied_tier = (account.runtime_id, tier)
+            elif need_effort:
+                await self._request(
+                    credential, "POST",
+                    f"{API}/cloud-agent/runtimes/{account.runtime_id}/update-effort",
+                    body={"effort": desired_effort},
+                )
+                account.applied_effort = (account.runtime_id, desired_effort)
         except MioraHTTPError as error:
             if isinstance(error, MioraLifecycleBusy):
                 raise
@@ -1142,12 +1168,18 @@ class MioraClient(LazyClients):
                 # 沙箱运行时状态异常导致写档位失败：清掉本地缓存引用并按软错换号，
                 # 绝不能归为模型不支持而跳过整个 Miora 渠道。
                 account.runtime_id = ""
+                account.applied_tier = ("", "")
+                account.applied_effort = ("", "")
                 raise MioraHTTPError(502, error.body) from error
             if error.status >= 500:
                 account.runtime_id = ""
+                account.applied_tier = ("", "")
+                account.applied_effort = ("", "")
             raise
         except httpx.TimeoutException:
             account.runtime_id = ""
+            account.applied_tier = ("", "")
+            account.applied_effort = ("", "")
             raise
         tools = bool(payload.get("tools"))
         handoff = _ToolHandoff(

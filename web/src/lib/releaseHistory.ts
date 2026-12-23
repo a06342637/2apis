@@ -9,6 +9,16 @@ export type ReleaseNote = {
 // Add one entry for every Neon2API release. Grouping and ordering are derived from the version.
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: "0.1.74", title: "SQLite 进程内写锁、中文上下文压缩校准、按模型空闲超时与到期积分告警",
+    categories: ["稳定性", "数据库", "调度", "告警"],
+    changes: [
+      "SQLite 进程内写锁串行化：Database.transaction() 最外层先取可重入 RLock 再 BEGIN IMMEDIATE，根治高并发写竞争导致的 database is locked（读路径继续走只读池 / WAL）。",
+      "上下文压缩与窗口校准（Schema 52 → 53）：中文估算权重由 0.55 修正为 1.0，JSON / 围栏代码块改用结构化占位避免破坏结构，灵犀压缩窗口封顶 100k，并新增 usage_events.input_tokens_estimate 与 TokenCalibrationRepository 按 (渠道, 模型) 自动校准压缩预算。",
+      "检索工具与防误杀增强：搜索结果统一补齐 date 字段（string | null）并新增 /v1/tools/fetch 别名路由兼容 DSH；新增 MODEL_IDLE_TIMEOUT_SECONDS 按模型与实际出站 effort 档位覆盖流式空闲超时；新增 credit_expiring 到期积分告警规则；恢复国际版 CodeBuddy 签到能力与前端入口。",
+      "小浣熊与 Miora 延迟优化：Miora 同运行时缓存已生效的 tier/effort 状态，跳过重复 update-subagent-models 与 update-effort 控制面往返，并在冷启动同时变更时并发执行；小浣熊 stream_chat 增加排队与上游首字耗时拆解日志。",
+    ],
+  },
+  {
     version: "0.1.73", title: "P2 运维告警去重展示、日志增强、前端恢复与 CORS 白名单",
     categories: ["告警", "日志", "界面", "安全"],
     changes: [

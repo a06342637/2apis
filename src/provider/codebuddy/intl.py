@@ -74,12 +74,8 @@ class CodeBuddyIntlProvider(CodeBuddyProvider):
         return await self.client.filter_available_models(
             self.credential_from(credential_data), models)
 
-    # 下面几项刻意覆盖父类方法为 None（不是删方法）：调用方一律用
+    # 刻意覆盖父类方法为 None（不是删方法）：调用方一律用
     # `getattr(provider, "growth", None)` 之类探测能力，置 None 就是
     # 「本渠道没有该能力」，无需在任务层加渠道分支。
+    # 签到三项（checkin / checkin_scope / checkin_status）自 COD-269 起继承国内站实现。
     growth = None
-    # 签到三项（后台任务用 checkin_scope 探测，管理台用 checkin /
-    # checkin_status 探测），渠道侧无此活动，一并关闭。
-    checkin = None
-    checkin_scope = None
-    checkin_status = None

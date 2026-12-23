@@ -18,11 +18,12 @@ __all__ = ["StubCredentials", "StubStats", "make_alert_task"]
 class StubCredentials:
     """凭证仓库替身：池计数与到期令牌均可注入。"""
 
-    def __init__(self, counts=None, expiring=None, nicknames=None):
+    def __init__(self, counts=None, expiring=None, nicknames=None, expiry_ladders=None):
         self._counts = counts or {"total": 1, "ready": 1, "cooling": 0,
                                   "paused": 0, "disabled": 0}
         self._expiring = expiring or []
         self._nicknames = dict(nicknames or {})
+        self._expiry_ladders = list(expiry_ladders or [])
 
     def pool_counts(self, now=None):
         return self._counts
@@ -32,6 +33,9 @@ class StubCredentials:
 
     def nickname_of(self, credential_id):
         return self._nicknames.get(credential_id)
+
+    def expiry_ladders(self):
+        return self._expiry_ladders
 
 
 class StubStats:
