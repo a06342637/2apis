@@ -1,5 +1,10 @@
 # Neon2API 设计文档
 
+## Neon2API v0.1.69 API Key 多选渠道白名单与 Key 级模型别名
+
+- **多选渠道白名单**：`api_keys.provider_binding` 语义由单渠道升级为逗号分隔白名单（`''` = 自动/全部渠道；去重保序，限制条数与单条长度上限）。全链路统一走 `auth.access` 的 `parse_provider_bindings` / `binding_allows` / `normalize_provider_binding`，覆盖 `admin_keys`、正式分组 `db.groups.resolve`、`/v1/models`、`/v1/user/balance`、`/v1/tools/*`、Miora 预检与媒体服务 `media.service`、以及执行器 `executor._apply_binding`；完整保留指定账号（`credential_ids`）、正式分组（`group_ids`）与明文复核查看（`key_enc`）。
+- **Key 级模型别名（Schema `51 → 52`）**：`api_keys` 经幂等迁移补列 `model_aliases TEXT NOT NULL DEFAULT ''`（与全局 `MODEL_ALIASES` 同语法：`对外名=模型@渠道;…`）。管理台保存时严格校验段语法与目标模型存在性（冷启动无目录豁免）；请求进入 `/v1/chat/completions`、`/v1/responses`、`/v1/messages`（含 `count_tokens`）与 Gemini（含 `:countTokens`）时经 `apply_key_aliases` 优先改写，显式 `@渠道` 不受改写，且改写后仍受模型白名单与渠道白名单约束。
+
 ## Neon2API v0.1.60 Miora 未出帧拒单换号、重试首字超时重置与空终态自愈
 
 - **未出帧 `stop_reason=refusal` 受控换号**：`UpstreamIncompleteResponse` 新增 `retryable_before_output` 标志。当 Miora 仅缓冲本地思考帧或未知客户端工具名、尚未向调用端输出任何可见帧（`yielded_visible=False`）且未触碰真实云端原生工具时，同号重试仍遇 `refusal` 会标记 `retryable_before_output=True`，交由 `Executor._credit_turn_failure` 直接短冷却并受控换号（不重复触发额度探测，已出帧或触碰真实云端原生工具绝不换号）。

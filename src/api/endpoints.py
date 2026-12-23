@@ -17,13 +17,14 @@ from anyio import CancelScope
 from fastapi import Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from ..auth.access import model_allowed
+from ..auth.access import model_allowed, parse_provider_bindings
 from ..compat.openai.request import ChatRequest, InvalidRequest
 from ..config import Settings
 from ..engine.compress import estimate_messages
 from ..engine.executor import Executor, NoHealthyCredential, StreamSink
 from ..engine.sse import SSE_COMMENT
 from ..key_quota import Lease, QuotaExceeded
+from ..model_alias import alias_target
 from ..provider.base import Model, aclose_stream
 from ..request_context import MIORA_CATALOG_SCOPE_KEY
 from ..runtime_settings import RuntimeSettings
@@ -40,6 +41,18 @@ from .streaming import (
 
 # 目录在响应头/保活之前加载；为默认 60 秒准入排队留出代理超时余量。
 MIORA_CATALOG_PREFLIGHT_SECONDS = 35.0
+
+
+def apply_key_aliases(chat_request: ChatRequest,
+                      principal: ApiKeyPrincipal) -> ChatRequest:
+    """按当前 Key 的别名把请求模型名改写为目标模型（`模型@渠道` 不参与）。"""
+    model = alias_target(chat_request.model, principal.model_aliases)
+    if model == chat_request.model:
+        return chat_request
+    raw = dict(chat_request.raw)
+    raw["model"] = model
+    return ChatRequest(model=model, messages=chat_request.messages,
+                       stream=chat_request.stream, raw=raw)
 
 
 def ensure_model_allowed(chat_request: ChatRequest, principal: ApiKeyPrincipal,
@@ -141,7 +154,7 @@ async def _chat_miora_catalog(services: Services, request: Request, executor: Ex
     started = time.perf_counter()
     ready_for_chat = None
     exact_chat_model = None
-    if binding == "miora":
+    if parse_provider_bindings(binding) == ("miora",):
         policy = (principal.allowed_models, principal.user_allowed_models)
         can_route = executor.miora_catalog_readiness(chat, principal.username, account_ids, policy)
         if (chat.model or "").strip().lower() not in ("", "auto"):
@@ -184,6 +197,7 @@ async def dispatch_chat(
 ) -> JSONResponse | StreamingResponse:
     """External and session requests share model, pause and streaming policy."""
     _ensure_not_paused(services)
+    chat_request = apply_key_aliases(chat_request, principal)
     chat_request, binding = force_image_request(services, chat_request, principal)
     if admit_user_only:
         ensure_model_allowed_for(chat_request, principal.user_allowed_models, settings,
@@ -196,7 +210,7 @@ async def dispatch_chat(
     tables = None
     miora_ids = miora_account_scope(services, chat_request, binding)
     await preflight_miora(services, chat_request, principal,
-                          provider_binding=binding or ("miora" if miora_ids else None),
+                          provider_binding="miora" if miora_ids else binding,
                           validate_only=True)
     account_ids = principal.credential_ids or miora_ids
     if account_ids:

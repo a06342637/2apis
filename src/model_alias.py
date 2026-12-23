@@ -70,3 +70,24 @@ def parse_model_aliases(raw: str) -> dict[str, ModelAlias]:
                 continue
         aliases[name] = ModelAlias(name=name, model=model, provider=provider)
     return aliases
+
+
+def key_aliases(raw: str) -> dict[str, str]:
+    """Key 级别名配置文本 → `{小写对外名: 目标}`，目标可带 `@渠道`。
+
+    与全局别名共用 `parse_model_aliases` 语法；读路径在鉴权时解析一次快照，
+    坏段按同一宽容口径丢弃（不能因一把 Key 写坏导致出口崩溃）。
+    """
+    aliases = parse_model_aliases(raw)
+    return {
+        alias.name.lower(): (alias.model if alias.provider is None
+                             else f"{alias.model}@{alias.provider}")
+        for alias in aliases.values()
+    }
+
+
+def alias_target(model: str, mapping: dict[str, str]) -> str:
+    """按 Key 级别名改写请求模型名；未命中 / 空映射 / 已带 `@渠道` 原样返回。"""
+    if not mapping or not model or "@" in model:
+        return model
+    return mapping.get(model.strip().lower(), model)

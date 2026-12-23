@@ -32,6 +32,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 
+from ..auth.access import binding_allows
 from ..compat.openai.errors import error_payload
 from ..compat.openai.request import InvalidRequest
 from ..engine.executor import NoHealthyCredential
@@ -127,7 +128,7 @@ def create_router(services: Services) -> APIRouter:
             raise InvalidRequest("no provider supports built-in search/fetch")
         last_error: ToolRejected | None = None
         for provider_id, provider in providers:
-            if principal.provider_binding and provider_id != principal.provider_binding:
+            if not binding_allows(principal.provider_binding, provider_id):
                 continue
             for _credential_id, credential_data in executor.pick_aux(
                     (provider_id,), credential_ids=principal.credential_ids):

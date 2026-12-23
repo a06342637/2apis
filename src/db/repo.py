@@ -1484,7 +1484,8 @@ class ApiKeyRepository:
                *, provider_binding: str = "", allowed_ips: str = "",
                allowed_models: str = "", expires_at: int | None = None,
                quota: str = "", credential_ids: Iterable[str] = (),
-               group_ids: Iterable[str] = ()) -> dict[str, Any]:
+               group_ids: Iterable[str] = (),
+               model_aliases: str = "") -> dict[str, Any]:
         account_ids = normalize_credential_ids(list(credential_ids))
         selected_groups = normalize_credential_ids(list(group_ids))
         if account_ids and selected_groups:
@@ -1497,16 +1498,17 @@ class ApiKeyRepository:
             conn.execute(
                 "INSERT INTO api_keys (id, username, name, key_digest, preview, created_at, "
                 "provider_binding, allowed_ips, allowed_models, expires_at, quota, credential_ids, "
-                "key_enc, group_ids) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "key_enc, group_ids, model_aliases) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (key_id, username, name, digest_api_key(plaintext), preview_api_key(plaintext),
                  created_at, provider_binding, allowed_ips, allowed_models, expires_at, quota,
-                 json.dumps(account_ids), encrypted, json.dumps(selected_groups)),
+                 json.dumps(account_ids), encrypted, json.dumps(selected_groups), model_aliases),
             )
         return {"id": key_id, "username": username, "name": name, "api_key": plaintext,
                 "preview": preview_api_key(plaintext), "created_at": created_at,
                 "provider_binding": provider_binding, "allowed_ips": allowed_ips,
-                "allowed_models": allowed_models, "expires_at": expires_at,
-                "quota": quota, "credential_ids": account_ids, "group_ids": selected_groups}
+                "allowed_models": allowed_models, "model_aliases": model_aliases,
+                "expires_at": expires_at, "quota": quota,
+                "credential_ids": account_ids, "group_ids": selected_groups}
 
     def reveal(self, key_id: str, username: str) -> str | None:
         """仅所属用户可解密；无旧明文/无配置密钥时不伪造恢复结果。"""
@@ -1579,7 +1581,7 @@ class ApiKeyRepository:
         digest = digest_api_key(api_key)
         row = self._db.connect().execute(
             "SELECT id, username, provider_binding, allowed_ips, allowed_models, "
-            "expires_at, last_used_at, quota, credential_ids, group_ids "
+            "model_aliases, expires_at, last_used_at, quota, credential_ids, group_ids "
             "FROM api_keys WHERE key_digest = ?",
             (digest,)).fetchone()
         if row is None:
@@ -1601,7 +1603,8 @@ class ApiKeyRepository:
         # 返回值形状与旧实现一致：last_used_at 只用于上面的节流判定
         return {**{key: row[key] for key in
                 ("id", "username", "provider_binding", "allowed_ips",
-                 "allowed_models", "expires_at", "quota")}, "credential_ids": account_ids,
+                 "allowed_models", "model_aliases", "expires_at", "quota")},
+                "credential_ids": account_ids,
                 "group_ids": selected_groups}
 
     def verify(self, api_key: str) -> str | None:
@@ -1620,15 +1623,15 @@ class ApiKeyRepository:
         if limit is None:
             rows = self._db.connect().execute(
                 "SELECT id, username, name, preview, created_at, last_used_at, "
-                "provider_binding, allowed_ips, allowed_models, expires_at, quota, credential_ids, "
-                "group_ids, key_enc IS NOT NULL AS can_reveal "
+                "provider_binding, allowed_ips, allowed_models, model_aliases, expires_at, quota, "
+                "credential_ids, group_ids, key_enc IS NOT NULL AS can_reveal "
                 "FROM api_keys "
                 f"WHERE username = ? ORDER BY {clause}", (username,)).fetchall()
         else:
             rows = self._db.connect().execute(
                 "SELECT id, username, name, preview, created_at, last_used_at, "
-                "provider_binding, allowed_ips, allowed_models, expires_at, quota, credential_ids, "
-                "group_ids, key_enc IS NOT NULL AS can_reveal "
+                "provider_binding, allowed_ips, allowed_models, model_aliases, expires_at, quota, "
+                "credential_ids, group_ids, key_enc IS NOT NULL AS can_reveal "
                 "FROM api_keys "
                 f"WHERE username = ? ORDER BY {clause} LIMIT ? OFFSET ?",
                 (username, max(1, min(500, limit)), max(0, offset))).fetchall()

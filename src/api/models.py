@@ -42,6 +42,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 
+from ..auth.access import binding_allows
 from ..benchmarks import BenchmarkTable
 from ..compat.openai.errors import error_payload
 from ..db.crypto import CredentialDecryptError
@@ -681,7 +682,7 @@ async def _scoped_http_entries(services: Services, credential_ids: tuple[str, ..
     else:
         connected = await _revalidated_providers(services)
         tables = {provider: table for provider, table in services.model_list_cache.items()
-                  if provider in connected and provider == binding}
+                  if provider in connected and binding_allows(binding, provider)}
     return restricted_entries(services, tables, allowed_models, user_allowed_models)
 
 

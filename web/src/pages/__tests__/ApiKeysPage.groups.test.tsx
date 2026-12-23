@@ -45,7 +45,7 @@ describe("API Key 按账号分组绑定", () => {
     const { writes } = setup();
     await screen.findByTestId("keys-table");
     await userEvent.click(screen.getByTestId("open-create-key-dialog"));
-    await userEvent.selectOptions(screen.getByTestId("key-binding"), "miora");
+    await userEvent.click(screen.getByTestId("key-binding-miora"));
     await userEvent.click(screen.getByTestId("key-scope-groups"));
     await screen.findByTestId("key-group-g1");
     expect(screen.getByText(/生产组 · Miora · 2 个账号/)).toBeInTheDocument();
@@ -138,10 +138,11 @@ describe("API Key 按账号分组绑定", () => {
     await screen.findByTestId("keys-table");
     await userEvent.click(screen.getByTestId("edit-key-key1"));
     await screen.findByTestId("edit-key-group-g1");
-    await userEvent.selectOptions(screen.getByTestId("edit-key-binding"), "codearts");
+    await userEvent.click(screen.getByTestId("edit-key-binding-miora"));
+    await userEvent.click(screen.getByTestId("edit-key-binding-codearts"));
     expect(screen.getByTestId("edit-key-group-g1")).toBeChecked();
     expect(screen.getByTestId("edit-key-save")).toBeDisabled();
-    await userEvent.selectOptions(screen.getByTestId("edit-key-binding"), "miora");
+    await userEvent.click(screen.getByTestId("edit-key-binding-miora"));
     expect(screen.getByTestId("edit-key-save")).toBeEnabled();
   });
 

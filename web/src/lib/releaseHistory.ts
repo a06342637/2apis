@@ -9,6 +9,14 @@ export type ReleaseNote = {
 // Add one entry for every Neon2API release. Grouping and ordering are derived from the version.
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: "0.1.69", title: "API Key 多选渠道白名单与 Key 级模型别名",
+    categories: ["API Key", "路由", "界面"],
+    changes: [
+      "API Key 渠道绑定升级为多选白名单（逗号分隔、保序去重），全链路适配指定账号、正式分组、模型列表、余额、检索工具与 Miora 媒体预检。",
+      "新增 Key 级模型别名（api_keys.model_aliases，Schema 51 → 52），语法与全局 MODEL_ALIASES 一致，优先级高于全局别名并严格校验段格式与目标模型存在性。",
+    ],
+  },
+  {
     version: "0.1.68", title: "小浣熊三端新人积分、F12 提取、自动命名与双轨续签",
     categories: ["小浣熊", "账号维护"],
     changes: [

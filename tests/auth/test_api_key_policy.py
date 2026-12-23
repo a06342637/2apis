@@ -7,11 +7,14 @@ from fastapi.testclient import TestClient
 
 from src.auth.access import (
     MAX_IP_ENTRIES,
+    binding_allows,
     client_ip,
     ip_allowed,
     model_allowed,
     normalize_allowed_ips,
     normalize_allowed_models,
+    normalize_provider_binding,
+    parse_provider_bindings,
     split_entries,
 )
 from src.db.conn import Database
@@ -174,7 +177,8 @@ def test_repository_round_trips_policy_columns(keys):
     row = keys.authenticate(created["api_key"])
     assert row == {"id": created["id"], "username": "alice",
                    "provider_binding": "trae", "allowed_ips": "10.0.0.0/8",
-                   "allowed_models": "glm-*", "expires_at": 4_100_000_000,
+                   "allowed_models": "glm-*", "model_aliases": "",
+                   "expires_at": 4_100_000_000,
                    "quota": "", "credential_ids": [], "group_ids": []}
     listed = keys.list_for("alice")[0]
     assert listed["provider_binding"] == "trae"
@@ -500,3 +504,23 @@ def test_client_ip_trusted_proxies_fails_closed_on_bad_input():
                      trusted_proxies="127.0.0.1/32") == ""
     assert client_ip("not-an-ip", packet, trust_proxy=True,
                      trusted_proxies="127.0.0.1/32") == "not-an-ip"
+
+
+def test_provider_binding_whitelist_helpers():
+    assert parse_provider_bindings(None) == ()
+    assert parse_provider_bindings("  ") == ()
+    assert parse_provider_bindings(" CodeArts , miora , codearts ") == ("codearts", "miora")
+    assert binding_allows("", "miora") is True
+    assert binding_allows("codearts,miora", "MIORA") is True
+    assert binding_allows("codearts,miora", "raccoon") is False
+    assert binding_allows("codearts,miora", "") is False
+
+    known = ("codearts", "miora", "raccoon")
+    assert normalize_provider_binding("", known) == ""
+    assert normalize_provider_binding(" Miora , codearts , miora ", known) == "miora,codearts"
+    with pytest.raises(ValueError, match="known providers"):
+        normalize_provider_binding("miora,ghost", known)
+    with pytest.raises(ValueError, match="过长"):
+        normalize_provider_binding("x" * 129, known)
+    with pytest.raises(ValueError, match="最多"):
+        normalize_provider_binding(",".join(["miora"] * 129), known)

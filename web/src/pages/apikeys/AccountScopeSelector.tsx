@@ -2,6 +2,7 @@ import { PROVIDER_LABEL } from "../../api/providers";
 import type { Credential, CredentialGroup } from "../../api/types";
 import { Notice } from "../../ui";
 import { credentialSelectionIssue, CredentialSelector } from "./CredentialSelector";
+import { bindingAllows } from "./meta";
 
 export type AccountScopeMode = "all" | "accounts" | "groups";
 
@@ -22,7 +23,7 @@ export function accountScopeIssue(mode: AccountScopeMode, credentialIds: string[
   if (!groups) return "分组列表尚未验证，请等待加载完成或重试。";
   const indexed = new Map(groups.map((group) => [group.id, group]));
   if (groupIds.some((id) => !indexed.has(id))) return "选择中有已删除或无权访问的分组，请明确移除后再保存。";
-  if (binding && groupIds.some((id) => indexed.get(id)?.provider !== binding)) {
+  if (binding && groupIds.some((id) => !bindingAllows(binding, indexed.get(id)?.provider))) {
     return "选择中有其他渠道的分组，请改回渠道或明确移除这些选择。";
   }
   return null;
@@ -38,8 +39,10 @@ export function AccountScopeSelector({ mode, credentialIds, groupIds, credential
 }) {
   const issue = accountScopeIssue(mode, credentialIds, groupIds, credentials, groups, binding);
   const indexed = new Map((groups ?? []).map((group) => [group.id, group]));
-  const visible = (groups ?? []).filter((group) => !binding || group.provider === binding);
-  const missing = groupIds.filter((id) => !indexed.has(id) || (binding && indexed.get(id)?.provider !== binding));
+  const visible = (groups ?? []).filter((group) => bindingAllows(binding, group.provider));
+  const missing = groupIds.filter(
+    (id) => !indexed.has(id) || !bindingAllows(binding, indexed.get(id)?.provider),
+  );
   const groupRow = (id: string) => {
     const group = indexed.get(id);
     return <label key={id} className="flex items-center gap-2 rounded-md px-2 py-1.5 text-xs">

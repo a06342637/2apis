@@ -62,7 +62,7 @@ describe("API Key 账号范围", () => {
   it("绑定多个 Miora 账号，只提交选中的 IDs 并按渠道过滤", async () => {
     const { writes } = setup();
     await createDialog();
-    await userEvent.selectOptions(screen.getByTestId("key-binding"), "miora");
+    await userEvent.click(screen.getByTestId("key-binding-miora"));
     expect(screen.queryByTestId("key-credential-ca1")).not.toBeInTheDocument();
     await userEvent.click(screen.getByTestId("key-credential-mi1"));
     await userEvent.click(screen.getByTestId("key-credential-mi2"));
@@ -90,26 +90,26 @@ describe("API Key 账号范围", () => {
     const { writes } = setup();
     await createDialog();
     await userEvent.click(screen.getByTestId("key-credential-mi1"));
-    await userEvent.selectOptions(screen.getByTestId("key-binding"), "codearts");
+    await userEvent.click(screen.getByTestId("key-binding-codearts"));
     expect(screen.getByTestId("key-credential-mi1")).toBeChecked();
     expect(screen.getByText("跨渠道")).toBeInTheDocument();
     expect(screen.getByTestId("create-key-submit")).toBeDisabled();
     // 回车提交同样不能越过验证。
     fireEvent.submit(screen.getByTestId("create-key-submit").closest("form")!);
     expect(writes).toEqual([]);
-    await userEvent.selectOptions(screen.getByTestId("key-binding"), "miora");
+    await userEvent.click(screen.getByTestId("key-binding-miora"));
     expect(screen.getByTestId("key-credential-mi1")).toBeChecked();
     expect(screen.getByTestId("create-key-submit")).toBeEnabled();
     await userEvent.click(screen.getByTestId("create-key-submit"));
     await screen.findByTestId("new-key-plaintext");
-    expect(writes[0].body.credential_ids).toEqual(["mi1"]);
+    expect(writes[0].body).toMatchObject({ provider_binding: "codearts,miora", credential_ids: ["mi1"] });
   });
 
   it("明确取消跨渠道账号后可以改绑，并维持新选择", async () => {
     const { writes } = setup();
     await createDialog();
     await userEvent.click(screen.getByTestId("key-credential-mi1"));
-    await userEvent.selectOptions(screen.getByTestId("key-binding"), "codearts");
+    await userEvent.click(screen.getByTestId("key-binding-codearts"));
     await userEvent.click(screen.getByTestId("key-credential-ca1"));
     await userEvent.click(screen.getByTestId("key-credential-mi1"));
     expect(screen.getByTestId("create-key-submit")).toBeEnabled();

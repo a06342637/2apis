@@ -2,6 +2,7 @@ import { credentialState, STATE_LABEL, STATE_TONE } from "../../api/display";
 import { PROVIDER_LABEL } from "../../api/providers";
 import type { Credential } from "../../api/types";
 import { Badge, Notice } from "../../ui";
+import { bindingAllows } from "./meta";
 
 /** 未验证、已删除或跨渠道的非空选择必须阻止提交，不能悄悄变成全部账号。 */
 export function credentialSelectionIssue(
@@ -15,7 +16,7 @@ export function credentialSelectionIssue(
   if (selected.some((id) => !indexed.has(id))) {
     return "选择中有已删除或无权访问的账号，请明确移除后再保存。";
   }
-  if (binding && selected.some((id) => indexed.get(id)?.provider !== binding)) {
+  if (binding && selected.some((id) => !bindingAllows(binding, indexed.get(id)?.provider))) {
     return "选择中有其他渠道的账号，请改回渠道或明确移除这些选择。";
   }
   return null;
@@ -53,10 +54,10 @@ export function CredentialSelector({
   blockedIds?: ReadonlySet<string>;
 }) {
   const indexed = new Map((credentials ?? []).map((item) => [item.id, item]));
-  const compatible = (credentials ?? []).filter((item) => !binding || item.provider === binding);
+  const compatible = (credentials ?? []).filter((item) => bindingAllows(binding, item.provider));
   const incompatible = selected.filter((id) => {
     const item = indexed.get(id);
-    return !item || (binding && item.provider !== binding);
+    return !item || !bindingAllows(binding, item.provider);
   });
   const issue = credentialSelectionIssue(selected, credentials, binding);
   const toggle = (id: string, checked: boolean) =>

@@ -8,6 +8,7 @@ from ..key_quota import QuotaExceeded
 from ..media.request import parse_media_request
 from ..media.service import MediaRateLimited
 from ..media.streaming import encode_media_json
+from ..model_alias import alias_target
 from .deps import ApiKeyPrincipal, Services, _ensure_not_paused, api_key_user, read_json_body
 from .endpoints import _admit_quota, quota_exceeded_response
 from .streaming import respond_with_encoded_json, respond_with_keepalive
@@ -35,6 +36,7 @@ def create_router(services: Services) -> APIRouter:
         else:
             raw = await read_json_body(request)
         body = parse_media_request(raw, kind)
+        body["model"] = alias_target(body["model"], principal.model_aliases)
         manager = service()
         nonce = request.headers.get("Idempotency-Key")
         previous = manager.existing(principal, body, nonce)

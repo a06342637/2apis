@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import logging
 
-from src.model_alias import ModelAlias, parse_model_aliases
+from src.model_alias import ModelAlias, alias_target, key_aliases, parse_model_aliases
 
 
 def test_empty_config_yields_no_aliases():
@@ -94,3 +94,15 @@ def test_model_name_may_contain_at_when_provider_is_known():
     """`rpartition("@")` 语义：最后一个 `@` 才是渠道分隔符。"""
     parsed = parse_model_aliases("odd=weird@name@trae")
     assert parsed["odd"] == ModelAlias(name="odd", model="weird@name", provider="trae")
+
+
+def test_key_aliases_and_alias_target():
+    mapping = key_aliases("Fast=glm-5.3@CodeArts;smart=kimi-k3.1-pro;bad=x@nope")
+    assert mapping == {"fast": "glm-5.3@codearts", "smart": "kimi-k3.1-pro"}
+    assert alias_target("FAST", mapping) == "glm-5.3@codearts"
+    assert alias_target("smart", mapping) == "kimi-k3.1-pro"
+    assert alias_target("unknown", mapping) == "unknown"
+    # 显式 `@渠道` 不受 Key 级别名改写；空映射/空模型原样返回
+    assert alias_target("fast@miora", mapping) == "fast@miora"
+    assert alias_target("fast", {}) == "fast"
+    assert alias_target("", mapping) == ""

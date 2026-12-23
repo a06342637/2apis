@@ -31,7 +31,7 @@ from .deps import (
     api_key_user_anthropic,
     read_json_body,
 )
-from .endpoints import dispatch_compat, ensure_model_allowed
+from .endpoints import apply_key_aliases, dispatch_compat, ensure_model_allowed
 from .miora_preflight import reject_retired_miora
 
 
@@ -60,7 +60,8 @@ def create_router(services: Services) -> APIRouter:
         只保证量级正确（客户端用它决定是否裁剪，不需要精确值）。
         `max_tokens` 等字段对计数无关，映射时一并忽略。
         """
-        chat_request = parse_messages_request(await read_json_body(request))
+        chat_request = apply_key_aliases(
+            parse_messages_request(await read_json_body(request)), principal)
         ensure_model_allowed(chat_request, principal, settings)
         reject_retired_miora(services, chat_request, principal.provider_binding)
         return {"input_tokens": math.ceil(estimate_messages(chat_request.messages))}
