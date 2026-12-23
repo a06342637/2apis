@@ -22,6 +22,7 @@ from src.engine.executor import (
     ExecutorDeps,
     NoHealthyCredential,
     _endpoint_limited,
+    _endpoint_limited_message,
     _error_type_for,
     _failure_type,
     _image_mimes,
@@ -325,6 +326,7 @@ async def test_endpoint_kind_and_image_mime_whitelist_and_whole_pool_burst():
         # _endpoint_limited 防御分支 + _error_type_for / _failure_type
         assert _endpoint_limited(None) is False
         assert _endpoint_limited(RuntimeError("no kind")) is False
+        assert ": " not in _endpoint_limited_message(None)
         assert _error_type_for(ErrKind.ENDPOINT) == "endpoint_rate_limited"
         assert _error_type_for(ErrKind.IMAGE_FORMAT) == "image_format"
         assert _error_type_for(ErrKind.UPSTREAM_SERVER) == "upstream_error"

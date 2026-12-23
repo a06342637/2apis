@@ -102,4 +102,4 @@ def test_local_failure_stats_override_upstream_kind_without_reclassifying(error,
 
 
 def test_unknown_failure_stats_keep_existing_upstream_fallback():
-    assert _failure_type(None, RuntimeError("unexpected")) == "upstream_protocol"
+    assert _failure_type(None, RuntimeError("unexpected")) == "unclassified_error"
