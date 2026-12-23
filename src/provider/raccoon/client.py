@@ -7,9 +7,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import copy
 import json
+import re
 import time
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
@@ -126,22 +128,93 @@ def prepare_body(payload: dict[str, Any], model: str) -> dict[str, Any]:
     base.normalize_developer_role(body["messages"])
     body["model"] = model
     body["stream"] = True
+    _apply_sampling_constraints(body, model)
     return body
 
 
-def request_headers(token: str, *, accept: str = "text/event-stream") -> dict[str, str]:
-    return {
+_KIMI_K3_CONSTRAINTS: dict[str, float | int] = {
+    "top_p": 0.95, "presence_penalty": 0, "frequency_penalty": 0,
+}
+_MODEL_SEP = re.compile(r"[._\s]+")
+
+
+def _is_kimi_k3(model: str) -> bool:
+    """`model` 是否 Kimi-K3：按规范化后的独立分段判定，不做子串包含（COD-313）。"""
+    name = str(model or "").strip().lower()
+    name = name.rsplit("/", 1)[-1].rsplit(":", 1)[-1]
+    if name.startswith("sn-"):
+        name = name[len("sn-"):]
+    name = _MODEL_SEP.sub("-", name)
+    return name == "kimi-k3" or name.startswith("kimi-k3-")
+
+
+def _apply_sampling_constraints(body: dict[str, Any], model: str) -> None:
+    """Kimi-K3 采样参数约束：仅当显式包含该键且数值不等时改写。"""
+    if not _is_kimi_k3(model):
+        return
+    for key, want in _KIMI_K3_CONSTRAINTS.items():
+        if key not in body:
+            continue
+        value = body[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        if value != want:
+            body[key] = want
+
+
+def request_headers(token: str, *, accept: str = "text/event-stream",
+                    device_id: str = "", origin: str = RACCOON_HOST) -> dict[str, str]:
+    """上游请求头；`device_id` 非空时补浏览器设备头族以规避 200108/200109 风控。"""
+    headers = {
         "Authorization": f"Bearer {token}",
         "Content-Type": "application/json",
         "Accept": accept,
         "User-Agent": OFFICIAL_UA,
     }
+    if device_id:
+        headers.update({
+            "Accept-Language": "zh-CN,zh;q=0.9",
+            "x-client-device-id": device_id,
+            "x-client-platform": "web",
+            "x-client-version": "156.0.0.0",
+            "x-raccoon-language": "zh",
+            "Origin": origin,
+            "Referer": f"{origin}/work/home?lang=zh",
+        })
+    return headers
+
+
+def bind_device_body(device_id: str) -> dict[str, Any]:
+    """设备绑定请求体（上游契约：`client_device_id_source="web"`, `push_permission="denied"`）。"""
+    return {
+        "application": "web",
+        "client_device_id": device_id,
+        "client_device_id_source": "web",
+        "client_platform": "web",
+        "client_version": "156.0.0.0",
+        "device_name": "MacBook Pro",
+        "os": "macOS",
+        "os_version": "15.5",
+        "push_permission": "denied",
+    }
 
 
 class UpstreamHTTPError(base.UpstreamHTTPError):
-    """上游非 2xx；`kind()` 走本渠道的状态码规则。"""
+    """上游非 2xx；`kind()` 走本渠道状态码规则，200108 自动补 12h retry_at。"""
 
     classify_status = staticmethod(raccoon_events.classify_status)
+
+    def __init__(self, status: int, body: bytes, *,
+                 retry_at: int | None = None,
+                 retry_after_seconds: float | None = None) -> None:
+        if retry_at is None:
+            now = int(time.time())
+            hint = raccoon_events.risk_control_retry_at(body, now)
+            if hint is not None:
+                retry_at = hint
+                retry_after_seconds = float(hint - now)
+        super().__init__(status, body, retry_at=retry_at,
+                         retry_after_seconds=retry_after_seconds)
 
 
 class UpstreamProtocolViolation(base.UpstreamProtocolViolation):
@@ -155,6 +228,18 @@ class LoginRejected(base.UpstreamReloginRequired):
     累积风控与锁定风险。签到任务捕获它之后把凭证标成「需重新登录」并停手，
     与「刷新令牌已作废」同一处置（见 `tasks/refresh.py` 的同名分支）。
     """
+
+
+_BIND_LOCKS: dict[str, asyncio.Lock] = {}
+
+
+def _bind_lock(key: str) -> asyncio.Lock:
+    """按凭证 uid 互斥设备绑定，防止签到与活跃上报并发重复 bind 触发 mismatch。"""
+    lock = _BIND_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _BIND_LOCKS[key] = lock
+    return lock
 
 
 class RaccoonClient(LazyClients):
@@ -174,7 +259,7 @@ class RaccoonClient(LazyClients):
         self._proxy = proxy
 
     async def stream_chat(self, payload: dict[str, Any], model: str,
-                          token: str) -> AsyncIterator[Event]:
+                          token: str, device_id: str = "") -> AsyncIterator[Event]:
         """POST chat/completions 并逐事件产出；非 2xx 抛 UpstreamHTTPError。
 
         **模型回显校验**：上游对未知模型名静默回落默认模型（实测 2026-11-04），
@@ -185,7 +270,7 @@ class RaccoonClient(LazyClients):
         expected = model.strip().lower()
         async with self._stream.stream(
             "POST", f"{self.host}{EP_CHAT}", json=body,
-            headers=request_headers(token),
+            headers=request_headers(token, device_id=device_id, origin=self.host),
         ) as response:
             if response.status_code >= 400:
                 raw = await base.read_body_bounded(response)
@@ -507,23 +592,9 @@ class RaccoonClient(LazyClients):
         失败返回 None 而不是抛：绑定只影响「会话可信」，登录本身已经成功
         （token 能聊天、能触发当天补发），不该因为绑定失败把登录整体判负。
         """
-        headers = request_headers(token, accept="application/json")
-        headers.update({
-            "x-client-device-id": device_id,
-            "x-client-platform": "web",
-            "x-client-version": "156.0.0.0",
-        })
-        payload = {
-            "application": "web",
-            "client_device_id": device_id,
-            "client_device_id_source": device_id,
-            "client_platform": "web",
-            "client_version": "156.0.0.0",
-            "device_name": "Chrome",
-            "os": "macOS",
-            "os_version": "10.15.7",
-            "push_permission": "granted",
-        }
+        headers = request_headers(token, accept="application/json",
+                                  device_id=device_id, origin=self.host)
+        payload = bind_device_body(device_id)
         try:
             response = await self._short.post(
                 f"{self.host}{EP_BIND_DEVICE}", json=payload, headers=headers)
@@ -1001,14 +1072,21 @@ class RaccoonProvider:
         if not credential.uid or not raccoon_activity.session_can_bind(user_info):
             return user_info
         token = credential.access_token
-        bound = await self.client.bind_device(
-            token, raccoon_credential.derive_device_id(credential.uid))
-        if bound is not None:
-            # 绑定端点的 200 未必代表已信任；以重新读取的会话状态为准。
+        async with _bind_lock(credential.uid):
+            fresh: dict[str, Any] | None = None
             with contextlib.suppress(httpx.HTTPError, UpstreamHTTPError,
                                      UpstreamProtocolViolation):
-                return await self.client.visit(token)
-        return user_info
+                fresh = await self.client.visit(token)
+            current = fresh if fresh is not None else user_info
+            if not raccoon_activity.session_can_bind(current):
+                return current
+            bound = await self.client.bind_device(
+                token, raccoon_credential.derive_device_id(credential.uid))
+            if bound is not None:
+                with contextlib.suppress(httpx.HTTPError, UpstreamHTTPError,
+                                         UpstreamProtocolViolation):
+                    return await self.client.visit(token)
+            return current
 
     async def checkin(self, credential_data: dict) -> CheckinResult:
         """「签到」= 页面访问 + （未到账时）页面启动 + 核对流水。
@@ -1218,9 +1296,10 @@ class RaccoonProvider:
             raise UpstreamHTTPError(
                 404, b'{"error":{"message":"model not found in raccoon catalog"}}')
         key = credential.uid or "raccoon"
+        device_id = raccoon_credential.derive_device_id(credential.uid)
         async with paced(self.pacer, key):
             async for event in self.client.stream_chat(
-                    payload, model, credential.access_token):
+                    payload, model, credential.access_token, device_id=device_id):
                 yield event
 
     async def aclose(self) -> None:

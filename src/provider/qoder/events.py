@@ -169,6 +169,11 @@ NODE_FAILURE_MARKERS = ("[FAIL]node:", "Execution failed")
 # 归 CREDIT（冷却到次日 04:00），不进 DEAD。
 DAILY_QUOTA_MARKERS = ("Billing daily count exceeded",)
 
+# 目录明确禁用请求模型 + 积分耗尽（429 insufficient_quota）：仅冷却该模型 30min。
+DISABLED_QUOTA_CODE = "insufficient_quota"
+DISABLED_QUOTA_MARKERS = ("credits are used up", "disabled")
+DISABLED_QUOTA_COOLDOWN_SECONDS = 30 * 60
+
 # 信封内层 delta 的空占位键（只在取值为空/假时才剔除，非空值一律保留）。
 NOISE_KEYS = ("extra_fields", "refusal", "reasoning_content")
 
@@ -207,6 +212,23 @@ def is_session_dead(text: str) -> bool:
 def is_daily_quota_exceeded(text: str) -> bool:
     """响应体是否为「每日计费次数用尽」（次日自动恢复，与凭证状态无关）。"""
     return any(marker in text for marker in DAILY_QUOTA_MARKERS)
+
+
+def is_disabled_quota(body: bytes | str) -> bool:
+    """响应体是否为「目录禁用模型 + 积分耗尽」（HTTP 与流内信封共用）。"""
+    text = body.decode("utf-8", errors="replace") if isinstance(body, bytes) else body
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        payload = None
+    if isinstance(payload, dict):
+        error = payload.get("error")
+        if isinstance(error, dict) and (
+                error.get("code") == DISABLED_QUOTA_CODE
+                or error.get("type") == DISABLED_QUOTA_CODE):
+            return True
+    lowered = text.lower()
+    return all(marker in lowered for marker in DISABLED_QUOTA_MARKERS)
 
 
 def is_node_failure(text: str) -> bool:

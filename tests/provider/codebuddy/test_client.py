@@ -22,7 +22,7 @@ from tests.provider.codebuddy._support import fixture
 
 @pytest.mark.parametrize(("status", "expected"), [
     (401, ErrKind.DEAD), (403, ErrKind.DEAD), (404, ErrKind.SOFT), (429, ErrKind.SOFT),
-    (500, ErrKind.OTHER), (400, ErrKind.INVALID), (200, ErrKind.OTHER),
+    (500, ErrKind.UPSTREAM_SERVER), (400, ErrKind.INVALID), (200, ErrKind.OTHER),
     (402, ErrKind.CREDIT),
 ])
 def test_classify_status(status, expected):

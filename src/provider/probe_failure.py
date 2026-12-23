@@ -22,15 +22,22 @@ _LINGXI_REASON = (
 _GENERIC_REASON = "登录态失效（额度探测返回 DEAD），请重新登录或重新粘贴凭证"
 
 
-def relogin_reason(provider_id: str, error: Exception) -> str:
-    """DEAD 失败 → 可操作原因；其他失败返回空串（调用方保持「未知」）。"""
+def relogin_reason(provider_id: str, error: Exception,
+                   provider: object | None = None) -> str:
+    """DEAD 失败 → 可操作原因；渠道自带 disabled_reason 时优先使用。"""
     if not isinstance(error, UpstreamHTTPError):
         return ""
     try:
         kind = error.kind()
     except (AttributeError, TypeError):
-        # 基类异常没绑定 classify_status（只有测试替身会这么用）：不升级处置
         return ""
     if kind is not ErrKind.DEAD:
         return ""
+    if provider is not None:
+        resolver = getattr(provider, "disabled_reason", None)
+        body = getattr(error, "body", None)
+        if callable(resolver) and isinstance(body, bytes):
+            specific = str(resolver(body) or "")
+            if specific:
+                return specific
     return _LINGXI_REASON if provider_id == "lingxi" else _GENERIC_REASON

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import secrets
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -116,16 +117,24 @@ def parse_credential(raw: bytes | dict[str, Any]) -> TraeCredential:
 # 因此不猜格式，改为「每次 claim 生成一个新的随机数字串 + 9074 退避重试」：
 # 成熟实现（trae2api-more / auto-checkin-hub）同样把 9074 当限流退避，
 # 退避节奏 60→120→240→480s 封顶。
-_CHECKIN_DEVICE_DIGITS = 16
+# Trae CN 校验 X-Device-Id 必须为纯十进制且 <= 2^52-2，否则 llm_utils_chat 恒回 4011。
+TRAE_DEVICE_ID_MAX = (1 << 52) - 2
+_DEVICE_ID_MIN = 10 ** 15
+
+
+def _random_device_id() -> str:
+    """在 [_DEVICE_ID_MIN, TRAE_DEVICE_ID_MAX] 内生成合法 16 位十进制设备号。"""
+    value = secrets.randbelow(TRAE_DEVICE_ID_MAX - _DEVICE_ID_MIN + 1) + _DEVICE_ID_MIN
+    if not 0 < value <= TRAE_DEVICE_ID_MAX:  # pragma: no cover - 按构造不可达
+        raise RuntimeError(f"设备号生成越界：{value}")
+    return str(value)
 
 
 def new_checkin_device_id() -> str:
-    """生成一个全新的签到设备 ID：16 位数字串。
+    """生成一个全新的签到设备 ID：16 位十进制且 <= TRAE_DEVICE_ID_MAX。"""
+    return _random_device_id()
 
-    每次调用都不同——设备号复用是 9074 的可疑诱因之一（观测：派生值即
-    「同 uid 永远同样的号」，用久后连续失败；换成没用过的号当次即成功）。
-    不持久化：设备号只是签到 API 的校验参数，上游按 uid 记账，换号不影响发放。
-    """
-    import secrets
 
-    return f"{secrets.randbelow(10 ** _CHECKIN_DEVICE_DIGITS):0{_CHECKIN_DEVICE_DIGITS}d}"
+def new_device_id() -> str:
+    """生成合法登录设备号：16 位十进制且 <= TRAE_DEVICE_ID_MAX。"""
+    return _random_device_id()

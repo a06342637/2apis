@@ -105,15 +105,48 @@ def realm_for(credential: QoderCredential,
     return default
 
 
-def build_openapi_headers(credential: QoderCredential) -> dict[str, str]:
-    """openapi 业务端点的纯 Bearer 头（无 COSY 签名）。
+def realm_config_for(credential: QoderCredential):
+    """凭证所属区域配置：显式 realm 优先，其次按 `domain` 推断。"""
+    realm = realm_for(credential)
+    if realm == credential.realm:
+        return credential.realm_config()
+    return qoder_events.get_realm_config(realm)
 
-    `X-Machine-ID` / `X-Session-ID` 同样由 uid 稳定派生：openapi 侧也按设备
-    维度做风控，随机值会与 COSY 推理侧的机器码不一致。
-    """
+
+def openapi_host(credential: QoderCredential, fallback: str) -> str:
+    """业务端点主机：按凭证 realm 解析，解析不到回退 `fallback`（COD-84）。"""
+    try:
+        if not credential.realm and not credential.domain:
+            return fallback
+        config = realm_config_for(credential)
+        host = str(getattr(config, "openapi", "") or "").rstrip("/")
+    except Exception:  # noqa: BLE001 - 脏凭证不得中断探测
+        logger.warning("Qoder 凭证 realm 配置解析失败（realm=%r），回退 %s",
+                       getattr(credential, "realm", ""), fallback, exc_info=True)
+        return fallback
+    if not host:
+        logger.warning("Qoder 凭证 realm 配置缺少 openapi（realm=%r），回退 %s",
+                       getattr(credential, "realm", ""), fallback)
+        return fallback
+    return host
+
+
+def _disabled_quota_retry_hints(status: int, body: bytes,
+                                hints: dict[str, Any], now: int) -> dict[str, Any]:
+    """429 禁用模型积分耗尽且无有效恢复提示时，补固定 30 分钟冷却提示。"""
+    if (status == 429 and qoder_events.is_disabled_quota(body)
+            and hints.get("retry_at") is None
+            and hints.get("retry_after_seconds") is None):
+        seconds = qoder_events.DISABLED_QUOTA_COOLDOWN_SECONDS
+        return {"retry_at": now + seconds, "retry_after_seconds": float(seconds)}
+    return hints
+
+
+def build_openapi_headers(credential: QoderCredential) -> dict[str, str]:
+    """openapi 业务端点的纯 Bearer 头（无 COSY 签名）。"""
     from .cosy import derive_id
 
-    config = credential.realm_config()
+    config = realm_config_for(credential)
     return {
         "Content-Type": "application/json",
         "Accept": "application/json, text/plain, */*",
@@ -338,9 +371,12 @@ class QoderClient(LazyClients):
         async with self._stream.stream("POST", url, content=encoded.encode("utf-8"),
                                        headers=headers) as response:
             if response.status_code >= 400:
-                raise UpstreamHTTPError(response.status_code,
-                                        await base.read_body_bounded(response),
-                                        **base.retry_hints(response.headers))
+                body = await base.read_body_bounded(response)
+                raise UpstreamHTTPError(
+                    response.status_code, body,
+                    **_disabled_quota_retry_hints(
+                        response.status_code, body,
+                        base.retry_hints(response.headers), self._now()))
             async for frame in iter_frames(response.aiter_bytes()):
                 for event in self._decode_frame(frame):
                     yield event
@@ -377,11 +413,15 @@ class QoderClient(LazyClients):
             # `classify_error_code`，403 不看会话失效标记就判 DEAD——「每日计费
             # 次数用尽」这类次日自愈的号被硬禁用（实测 2026-10-27 15:39）。
             kind = qoder_events.classify_status(envelope.status, envelope.body.encode())
-            # 200 字符只够看到外层 `"details":"{\"error\":{\"message\":...`——上游把
-            # 真实原因嵌在转义的 details 里，截断后根因（如缺哪个 tool_call_id）
-            # 永久丢失，排障时等于没打。放宽到 2000。
+            retry_after = (
+                float(qoder_events.DISABLED_QUOTA_COOLDOWN_SECONDS)
+                if envelope.status == 429
+                and qoder_events.is_disabled_quota(envelope.body) else None)
             return [Event(kind=EventKind.ERROR, error_code=envelope.status,
-                          error_message=envelope.body[:2000], error_kind=kind)]
+                          error_message=envelope.body[:2000], error_kind=kind,
+                          retry_after_seconds=retry_after,
+                          retry_at=(int(self._now() + retry_after)
+                                    if retry_after is not None else None))]
         if envelope.body == "[DONE]":
             return []
         # 保活帧：上游发 `body:"null"`（外层 200、内层 JSON null）保活，
@@ -463,7 +503,7 @@ class QoderClient(LazyClients):
             web = await self._probe_web_quota(credential)
             if web is not None:
                 return web
-        data = await self._get_json(f"{self.host}{EP_QUOTA}", credential)
+        data = await self._get_json(f"{self._openapi(credential)}{EP_QUOTA}", credential)
         quota = qoder_events.parse_quota(data, now=self._now())
         # 已配置的网页会话探测失败：汇总可展示，但不授权删除。
         quota.zero_evidence &= not credential.web_cookie
@@ -510,7 +550,7 @@ class QoderClient(LazyClients):
         """
         try:
             data = await self._get_json(
-                f"{self.host}{EP_CAMPAIGNS}", credential,
+                f"{self._openapi(credential)}{EP_CAMPAIGNS}", credential,
                 extra_headers=CAMPAIGN_HEADERS)
         except UpstreamHTTPError as error:
             if error.status not in CHECKIN_UNAVAILABLE_STATUS:
@@ -554,7 +594,7 @@ class QoderClient(LazyClients):
         接口不存在（404/405/410）返回 `(None, 原因)`——国际版实测如此，
         这是「本区域没有该活动」而不是错误。
         """
-        url = f"{self.host}{EP_CHECKIN_STATUS}"
+        url = f"{self._openapi(credential)}{EP_CHECKIN_STATUS}"
         try:
             data = await self._get_json(url, credential)
         except UpstreamHTTPError as error:
@@ -569,7 +609,7 @@ class QoderClient(LazyClients):
         """签到状态；返回 `(status, 不可用原因)`。优先活动制，回退旧接口。"""
         try:
             data = await self._get_json(
-                f"{self.host}{EP_CAMPAIGNS}", credential,
+                f"{self._openapi(credential)}{EP_CAMPAIGNS}", credential,
                 extra_headers=CAMPAIGN_HEADERS)
         except UpstreamHTTPError as error:
             if error.status not in CHECKIN_UNAVAILABLE_STATUS:
@@ -588,7 +628,7 @@ class QoderClient(LazyClients):
         自然人已领——两者归一为「今日已签」，否则 CheckinTask 会每 10 分钟无谓重试。
         """
         campaign_id = str(campaign.get("campaignId") or "")
-        url = f"{self.host}{EP_CAMPAIGN_CLAIM.format(campaign_id=campaign_id)}"
+        url = f"{self._openapi(credential)}{EP_CAMPAIGN_CLAIM.format(campaign_id=campaign_id)}"
         data = await self._post_json(url, {}, credential,
                                      extra_headers=CAMPAIGN_HEADERS)
         if qoder_events.claim_already_done(data):
@@ -607,7 +647,7 @@ class QoderClient(LazyClients):
 
     async def _claim_legacy_checkin(self, credential: QoderCredential,
                                     status: CheckinStatus | None) -> CheckinResult:
-        url = f"{self.host}{EP_CHECKIN_CLAIM}"
+        url = f"{self._openapi(credential)}{EP_CHECKIN_CLAIM}"
         try:
             data = await self._post_json(url, {}, credential)
         except UpstreamHTTPError as error:
@@ -633,7 +673,7 @@ class QoderClient(LazyClients):
 
     async def fetch_userinfo(self, credential: QoderCredential) -> dict[str, Any]:
         """`GET {openapi}/api/v1/userinfo`（补齐 uid / 昵称 / 组织）。"""
-        return await self._get_json(f"{self.host}{EP_USERINFO}", credential)
+        return await self._get_json(f"{self._openapi(credential)}{EP_USERINFO}", credential)
 
     # ---------------------------------------------------------------- 刷新
 
@@ -647,7 +687,7 @@ class QoderClient(LazyClients):
         if not credential.refresh_token:
             raise UpstreamProtocolViolation("credential missing refresh_token")
         data = await self._post_json(
-            f"{self.host}{qoder_events.EP_DEVICE_REFRESH}",
+            f"{self._openapi(credential)}{qoder_events.EP_DEVICE_REFRESH}",
             {"refresh_token": credential.refresh_token}, credential,
             skip_auth=True)
         refreshed = merge_refreshed(credential, data)
@@ -658,6 +698,10 @@ class QoderClient(LazyClients):
                     config.domain)
         return refreshed.to_dict()
     # --------------------------------------------------------------- 内部
+
+    def _openapi(self, credential: QoderCredential) -> str:
+        """业务端点主机：凭证 realm 优先，`self.host` 兜底（见 openapi_host）。"""
+        return openapi_host(credential, self.host)
 
     async def _get_json(self, url: str, credential: QoderCredential, *,
                         extra_headers: dict[str, str] | None = None,

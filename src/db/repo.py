@@ -472,17 +472,32 @@ class CredentialRepository:
 
     def set_enabled(self, credential_id: str, enabled: bool,
                     *, now: int | None = None) -> bool:
+        """用户软开关。启用会同步解除硬禁用并清 err_count（不动冷却），停用不动硬禁用。"""
         with self._db.transaction() as conn:
-            cursor = conn.execute(
-                "UPDATE credentials SET enabled = ?, miora_exhausted_at = NULL, "
-                "updated_at = MAX(?, updated_at + 1) WHERE id = ?",
-                (1 if enabled else 0, _now(now), credential_id))
-            if cursor.rowcount > 0:
-                # 用户软开关（与 disabled 的硬禁用是两回事）：时间线按 event 分开。
+            row = conn.execute(
+                "SELECT disabled FROM credentials WHERE id = ?",
+                (credential_id,)).fetchone()
+            if row is None:
+                return False
+            if enabled:
+                cleared = bool(row["disabled"])
+                conn.execute(
+                    "UPDATE credentials SET enabled = 1, disabled = 0, "
+                    "disabled_reason = NULL, err_count = 0, miora_exhausted_at = NULL, "
+                    "updated_at = MAX(?, updated_at + 1) WHERE id = ?",
+                    (_now(now), credential_id))
                 _record_credential_event(
-                    conn, credential_id, "enabled" if enabled else "disabled",
-                    detail="管理台启用" if enabled else "管理台停用")
-        return cursor.rowcount > 0
+                    conn, credential_id, "enabled",
+                    detail=("管理台启用（同时解除硬禁用）" if cleared
+                            else "管理台启用"))
+            else:
+                conn.execute(
+                    "UPDATE credentials SET enabled = 0, miora_exhausted_at = NULL, "
+                    "updated_at = MAX(?, updated_at + 1) WHERE id = ?",
+                    (_now(now), credential_id))
+                _record_credential_event(
+                    conn, credential_id, "disabled", detail="管理台停用")
+        return True
 
     def set_checkin_paused(self, credential_id: str, paused: bool,
                            *, now: int | None = None) -> bool:

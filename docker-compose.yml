@@ -76,6 +76,7 @@ services:
       ADMIN_USERNAMES: ${ADMIN_USERNAMES:-admin}
       # 远程部署时必须设为浏览器可达的地址，TRAE 登录回调依赖它
       PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://127.0.0.1:8000}
+      OAUTH_CALLBACK_BASE: ${OAUTH_CALLBACK_BASE:-}
       CODEBUDDY_API_ENDPOINT: ${CODEBUDDY_API_ENDPOINT:-https://copilot.tencent.com}
       DEFAULT_MODEL: ${DEFAULT_MODEL:-deepseek-v4.1-flash}
       # 模型列表黑名单（fnmatch glob，逗号分隔，完全替换语义）
@@ -207,6 +208,7 @@ services:
       ZEN_CLIENT_PROFILE: ${ZEN_CLIENT_PROFILE:-legacy}
       ZEN_GATE_TOOLS: ${ZEN_GATE_TOOLS:-bash,read}
       ZEN_USER_AGENT: ${ZEN_USER_AGENT:-}
+      ZEN_PROBE_ENABLED: ${ZEN_PROBE_ENABLED:-false}
       # Kilo Gateway 免费层端点与其白名单（无凭证；白名单仅防误配）
       KILO_API_ENDPOINT: ${KILO_API_ENDPOINT:-https://api.kilo.ai/api/gateway}
       KILO_ALLOWED_ENDPOINTS: ${KILO_ALLOWED_ENDPOINTS:-https://api.kilo.ai/api/gateway}

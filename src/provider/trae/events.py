@@ -231,6 +231,8 @@ def classify_error_code(code: int | None) -> ErrKind:
         return ErrKind.MODEL
     if code == 4001:
         return ErrKind.INVALID
+    if code == 4011:
+        return ErrKind.ENDPOINT
     return ErrKind.OTHER
 
 
@@ -241,6 +243,8 @@ def classify_status(status: int, body: bytes = b"") -> ErrKind:
     14018/4008 都是配额耗尽 → CREDIT（等签到恢复）。
     """
     codes = business_codes(body.decode("utf-8", errors="replace"))
+    if 4011 in codes:
+        return ErrKind.ENDPOINT
     if status == 402 or 14018 in codes or 4008 in codes:
         return ErrKind.CREDIT
     if 1005 in codes:

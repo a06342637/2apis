@@ -46,6 +46,9 @@ _AUTH_FAILED = re.compile(
     r"unauthor|unauthenticated|login required|not logged in|"
     r"wps_sid (?:is )?(?:required|invalid|expired)|"
     r"登录(?:态)?(?:已)?失效", re.I)
+#: 账号级对话通路权限被收回（PermissionDenied / 403000001）：cookie 有效但通路全拒。
+_PERMISSION_DENIED = re.compile(
+    r"PermissionDenied|403000001|无权限|没有使用.{0,8}权限", re.I)
 
 
 def text_of(payload: Any) -> str:
@@ -100,10 +103,13 @@ def classify_code(code: str | None, message: str = "") -> ErrKind:
     if _SESSION_EXPIRED.search(text):
         # run 过期：重建一次即可，不是账号故障（调用方在首帧前会重建）
         return ErrKind.SOFT
+    # 顺序要紧：401 的 UserUnauthorized 含「用户无权限」，必须先于 _PERMISSION_DENIED 判 DEAD。
+    if _AUTH_FAILED.search(text) or "UserUnauthorized" in text:
+        return ErrKind.DEAD
     if is_audit_blocked(text):
         return ErrKind.INVALID
-    if _AUTH_FAILED.search(text):
-        return ErrKind.DEAD
+    if _PERMISSION_DENIED.search(text):
+        return ErrKind.RESTRICTED
     if _CREDIT_EXHAUSTED.search(text):
         return ErrKind.CREDIT
     if _MODEL_MISSING.search(text):
@@ -130,6 +136,10 @@ def classify_status(status: int, body: bytes = b"") -> ErrKind:
     if status == 402:
         return ErrKind.CREDIT
     if status == 403:
+        if body and _PERMISSION_DENIED.search(
+                body.decode("utf-8", errors="replace") if isinstance(body, bytes)
+                else str(body)):
+            return ErrKind.RESTRICTED
         return ErrKind.SOFT
     if status == 404:
         return ErrKind.INVALID
