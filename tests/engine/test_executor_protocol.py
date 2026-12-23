@@ -184,7 +184,7 @@ async def test_stream_protocol_violation_after_frames_records_usage(repo):
     assert len(rows) == 1
     row = rows[0]
     assert row["ok"] == 0
-    assert row["error_type"] == "unclassified_error"
+    assert row["error_type"] == "upstream_protocol"
     assert (row["input_tokens"], row["output_tokens"],
             row["reasoning_tokens"]) == (7, 3, 2)
 
