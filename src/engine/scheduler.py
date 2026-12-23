@@ -634,6 +634,17 @@ class Scheduler:
             level = max(candidate.err_count, 0)
             duration = min(RESTRICTED_COOLDOWN_SECONDS * (2 ** min(level, 8)),
                            RESTRICTED_COOLDOWN_MAX_SECONDS)
+            if (candidate.cooling_until is not None
+                    and candidate.cooling_until > now):
+                # 冷却期内的重复命中（在途并发迟到响应等）不再抬高 err_count / 翻倍退避；
+                # 只有上游点名更晚的恢复时刻才延长它。
+                until = candidate.cooling_until
+                if retry_at is not None:
+                    until = max(until, min(retry_at, now + RETRY_AT_MAX_SECONDS))
+                return ErrorOutcome(
+                    cooling_until=until,
+                    cooling_kind=kind.value,
+                    err_count=candidate.err_count)
             return ErrorOutcome(
                 cooling_until=self._cooling_until(
                     candidate, kind, now, retry_at, duration, None),

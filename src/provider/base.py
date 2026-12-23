@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import json
+import logging
 import math
 import re
 import time
@@ -59,6 +60,8 @@ class ErrKind(StrEnum):
     CONCURRENCY = "concurrency"
     # 该后端无此模型（11102）：(账号, 模型) 负缓存，重试无意义
     BLOCKED = "blocked"
+    # 渠道端点级拒绝（TRAE 4011）：整条通路对调用方限流，零账号惩罚 + 跳过整个渠道
+    ENDPOINT = "endpoint"
     # 请求级错误（请求体坏 11101 / 渠道风控 11128 / 图片无效 11135）：不是
     # 账号的问题，不冷却、不累计；仍会换号重试。上下文超限（11115）走
     # CONTEXT、模型能力拒绝（CodeArts 001001020）走 CAPABILITY，三者处置
@@ -70,6 +73,8 @@ class ErrKind(StrEnum):
     # 写错了，实际动作是「精简上下文或换长窗口模型」（实测 2026-11-02 23:32
     # `1056943 tokens > 1048576 maximum`）。
     CONTEXT = "context"
+    # 带图/带 tools 的请求形态被上游拒收（CodeBuddy 11133）：零惩罚、仍换号，统计单列
+    IMAGE_FORMAT = "image_format"
     # 模型能力不匹配（CodeArts `InferHub.001001020.406 The request model is not
     # multimodal`）：与 INVALID 同一处置（跳过整个上游、全部拒绝才 400），
     # 但统计单独成类——「请求无效」会让运维去查参数，实际是「这个模型不支持
@@ -97,6 +102,8 @@ class ErrKind(StrEnum):
     # 零动作不等于零记录：与 REQUEST/CONTEXT 同为零惩罚，但统计必须单独成类，
     # 让运维一眼看出是「渠道响应异常」而非自己参数写错。
     UPSTREAM_PROTOCOL = "upstream_protocol"
+    # 裸上游 5xx（无业务码）：上游服务端瞬时故障，只换号不记账号健康
+    UPSTREAM_SERVER = "upstream_server"
 
 
 # 冷却作用域是「(凭证, 模型)」而非整个凭证的错误类别。
@@ -104,14 +111,11 @@ class ErrKind(StrEnum):
 # 否则上一次模型级限流的豁免会泄漏到本次账号级冷却上（换模型错误绕过）。
 MODEL_SCOPED_KINDS = frozenset({ErrKind.MODEL, ErrKind.BLOCKED, ErrKind.CONCURRENCY})
 
-# 零动作分类：不是账号/凭证的错，不冷却、不累计，只换号重试。
-# REQUEST = 请求体坏 / 渠道风控；CONTEXT = 上下文超限（11115）；
-# NETWORK = 本机 DNS/连接失败（连上游之前就失败，惩罚凭证只会放大网络抖动）；
-# UPSTREAM_PROTOCOL = 上游响应不符合协议（非 JSON / 形状不符 / SSE 帧超限 /
-# 会话票据失效）——同样不罚号，但调用点仍要落一行 `usage_events` 留痕。
-# 与 INVALID 的区别：INVALID 跳过**整个上游**（换号也回同一条），这些只换号。
+# 零动作分类：不是账号/凭证的错，不冷却、不累计，只换号重试（ENDPOINT 跳过整个渠道）。
 NO_PENALTY_KINDS = frozenset({
-    ErrKind.REQUEST, ErrKind.CONTEXT, ErrKind.NETWORK, ErrKind.UPSTREAM_PROTOCOL,
+    ErrKind.REQUEST, ErrKind.CONTEXT, ErrKind.IMAGE_FORMAT,
+    ErrKind.NETWORK, ErrKind.UPSTREAM_PROTOCOL, ErrKind.ENDPOINT,
+    ErrKind.UPSTREAM_SERVER,
 })
 
 # 「这次请求形态上游不接受」→ 换号无用，跳过整个上游。EXECUTOR 对这两类都
@@ -647,6 +651,129 @@ def business_codes(text: str) -> frozenset[int]:
     return frozenset(_code_value(match) for match in _BUSINESS_CODE_RE.findall(text))
 
 
+# 这些容器下的键是用户数据（属性名/定义名），不是 schema 关键字：
+# `properties: {"pattern": {...}}` 是名为 pattern 的属性，不能当正则删掉。
+_PATTERN_DATA_KEYS = frozenset({"properties", "$defs", "definitions",
+                                "dependentSchemas", "patternProperties"})
+_PATTERN_VALUE_KEYS = frozenset({"enum", "const", "default",
+                                 "examples", "example"})
+_PATTERN_DROP_NUL = "nul"
+_PATTERN_DROP_COMPILE = "compile_error"
+_PATTERN_DROP_TYPE = "type"
+
+
+def _bad_pattern_reason(value: Any) -> str | None:
+    """非法 `pattern` 的原因枚举；合法返回 None（COD-110）。"""
+    if not isinstance(value, str):
+        return _PATTERN_DROP_TYPE
+    if "\u0000" in value:
+        return _PATTERN_DROP_NUL
+    try:
+        re.compile(value)
+    except (re.error, OverflowError, RecursionError):
+        return _PATTERN_DROP_COMPILE
+    return None
+
+
+def _clean_schema_patterns(node: Any, *, tool: str, channel: str) -> Any:
+    """递归清洗 JSON Schema 里的 `pattern`；无改动时原样返回入参（零拷贝）。"""
+    if isinstance(node, list):
+        cleaned = [_clean_schema_patterns(item, tool=tool, channel=channel)
+                   for item in node]
+        if all(new is old for new, old in zip(cleaned, node, strict=True)):
+            return node
+        return cleaned
+    if not isinstance(node, dict):
+        return node
+    changed = False
+    out = dict(node)
+    if "pattern" in out:
+        reason = _bad_pattern_reason(out["pattern"])
+        if reason is not None:
+            del out["pattern"]
+            changed = True
+            logging.getLogger(__name__).debug(
+                "出站 tools 丢弃非法 pattern：渠道=%s 工具=%s 原因=%s",
+                channel, tool, reason)
+    for key, value in node.items():
+        if key == "pattern" or key in _PATTERN_VALUE_KEYS:
+            continue
+        clean_child = (_clean_data_map if key in _PATTERN_DATA_KEYS
+                       else _clean_schema_patterns)
+        cleaned = clean_child(value, tool=tool, channel=channel)
+        if cleaned is not value:
+            out[key] = cleaned
+            changed = True
+    return out if changed else node
+
+
+def _clean_data_map(node: Any, *, tool: str, channel: str) -> Any:
+    """数据容器的值表（属性名 → schema）：键当数据、值继续当 schema 洗。"""
+    if isinstance(node, list):
+        cleaned = [_clean_data_map(item, tool=tool, channel=channel)
+                   for item in node]
+        if all(new is old for new, old in zip(cleaned, node, strict=True)):
+            return node
+        return cleaned
+    if not isinstance(node, dict):
+        return node
+    changed = False
+    out = dict(node)
+    for key, value in node.items():
+        cleaned = _clean_schema_patterns(value, tool=tool, channel=channel)
+        if cleaned is not value:
+            out[key] = cleaned
+            changed = True
+    return out if changed else node
+
+
+def _clean_tool_patterns(tool: Any, *, channel: str) -> Any:
+    """单个工具：只洗 `function.parameters`，其余字段原样保留。"""
+    if not isinstance(tool, dict):
+        return tool
+    function = tool.get("function")
+    if not isinstance(function, dict):
+        return tool
+    parameters = function.get("parameters")
+    if not isinstance(parameters, (dict, list)):
+        return tool
+    cleaned = _clean_schema_patterns(
+        parameters, tool=str(function.get("name") or "-"), channel=channel)
+    if cleaned is parameters:
+        return tool
+    return {**tool, "function": {**function, "parameters": cleaned}}
+
+
+def sanitize_tool_patterns(payload: dict[str, Any], *,
+                           channel: str = "-") -> dict[str, Any]:
+    """出站前丢弃 tools 里非法正则/NUL 的 `pattern`，防止整包工具被上游否掉。"""
+    tools = payload.get("tools")
+    if not isinstance(tools, list):
+        return payload
+    cleaned_tools = [_clean_tool_patterns(tool, channel=channel) for tool in tools]
+    if all(new is old for new, old in zip(cleaned_tools, tools, strict=True)):
+        return payload
+    return {**payload, "tools": cleaned_tools}
+
+
+# 客户端侧提示字段：上游不认，出站前剥离顶层键（COD-273）。
+CLIENT_HINT_FIELDS = ("store", "prompt_cache_retention")
+
+
+def strip_client_hint_fields(payload: dict[str, Any], *,
+                             channel: str = "-") -> dict[str, Any]:
+    """出站前剥掉 chat 体顶层的客户端侧提示字段（`store` / `prompt_cache_retention`）。"""
+    removed = [key for key in CLIENT_HINT_FIELDS if key in payload]
+    if not removed:
+        return payload
+    updated = dict(payload)
+    for key in removed:
+        updated.pop(key, None)
+    logging.getLogger(__name__).debug(
+        "出站剥离客户端侧提示字段 %s（上游 %s）", ",".join(removed), channel)
+    return updated
+
+
 async def aclose_stream(stream: Any) -> None:
     """关闭上游事件流，让 provider 的 `finally`（节流名额归还）**同步**执行。
 
@@ -810,6 +937,8 @@ class Event:
     # 上游点名「过多久再来」（秒）：目前只有排队信号带它。executor 据此决定
     # 在原号上等多久再重开；None 表示上游没给，按 `QUEUE_DEFAULT_WAIT_SECONDS`。
     retry_after_seconds: float | None = None
+    # 上游点名的恢复时刻（epoch 秒）：provider 用可注入时钟换算后填
+    retry_at: int | None = None
     # 上游响应的模型名（协议里有就填，缺省 None）：executor 只用来做
     # 「静默替换模型」观测，不一致时只告警、不改响应、不冷却凭证。
     model: str | None = None

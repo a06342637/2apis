@@ -542,8 +542,11 @@ export const SPARSE_METRICS = new Set([
 export type UsageErrorType =
   | "account_restricted"
   | "client_disconnect"
+  | "content_rejected"
   | "context_overflow"
   | "credential_unavailable"
+  | "endpoint_rate_limited"
+  | "image_format"
   | "invalid_request"
   | "model_capability"
   | "model_not_found"
@@ -553,6 +556,8 @@ export type UsageErrorType =
   | "rate_limit"
   | "service_paused"
   | "truncated_stream"
+  | "unclassified_error"
+  | "upstream_blocked"
   | "upstream_error"
   | "upstream_protocol"
   | "upstream_tool_blocked"
@@ -570,8 +575,11 @@ export type UsageErrorType =
 export const USAGE_ERROR_LABEL: Record<UsageErrorType, string> = {
   account_restricted: "账号被上游限制",
   client_disconnect: "客户端中断",
+  content_rejected: "内容安全拒绝",
   context_overflow: "上下文超限",
   credential_unavailable: "凭证失效",
+  endpoint_rate_limited: "上游端点限流",
+  image_format: "图片/工具格式不支持",
   invalid_request: "请求无效",
   model_capability: "模型不支持该形态",
   model_not_found: "上游无此模型",
@@ -581,6 +589,8 @@ export const USAGE_ERROR_LABEL: Record<UsageErrorType, string> = {
   rate_limit: "额度耗尽",
   service_paused: "服务暂停",
   truncated_stream: "上游截断",
+  unclassified_error: "未归类异常",
+  upstream_blocked: "上游不认此模型",
   upstream_error: "渠道错误",
   upstream_protocol: "渠道响应异常",
   upstream_tool_blocked: "上游云端工具被拦截",

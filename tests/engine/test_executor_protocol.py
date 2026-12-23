@@ -240,7 +240,7 @@ async def test_stream_unknown_error_after_frames_records_row(repo):
     assert len(rows) == 1
     row = rows[0]
     assert row["ok"] == 0
-    assert row["error_type"] == "upstream_protocol"
+    assert row["error_type"] == "unclassified_error"
     assert (row["input_tokens"], row["output_tokens"],
             row["reasoning_tokens"]) == (5, 2, 1)
 
@@ -285,7 +285,7 @@ async def test_complete_unknown_error_records_row_before_raise(repo):
     rows = _rows(db)
     assert len(rows) == 1
     assert rows[0]["ok"] == 0
-    assert rows[0]["error_type"] == "upstream_protocol"
+    assert rows[0]["error_type"] == "unclassified_error"
     db.close()
 
 

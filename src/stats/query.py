@@ -246,6 +246,18 @@ EXPORT_MAX_ROWS = 10000
 ERROR_WINDOW_SECONDS = 86400
 ERROR_MAX_GROUPS = 5000
 
+#: 与上游健康无关的失败类型（客户端主动断连），不进失败归因排行与上游错误率告警。
+NON_UPSTREAM_ERROR_TYPES = frozenset({"client_disconnect"})
+
+#: 内容安全拒绝（COD-144）：独立归类且不进小时汇总成功率分母。
+CONTENT_REJECTED_ERROR_TYPE = "content_rejected"
+
+
+def not_non_upstream_sql(alias: str = "") -> str:
+    """SQL 谓词：只保留与上游健康相关的行（剔除 `NON_UPSTREAM_ERROR_TYPES`，保留 NULL）。"""
+    types = ", ".join(f"'{item}'" for item in sorted(NON_UPSTREAM_ERROR_TYPES))
+    return f"COALESCE({alias}error_type, '') NOT IN ({types})"
+
 # 分位值的 nearest-rank 名次：第 p 百分位 = 第 ⌈p·n/100⌉ 小的值。用整数运算写
 # `(p * n + 99) / 100`（SQLite 整数除法即向下取整，加分母−1 后等价于对分子
 # 向上取整），避免浮点误差把名次算偏。与原 P95 的 `(95*n+99)/100` 逐字节一致。
@@ -1201,6 +1213,8 @@ class StatsQuery:
             since = (now if now is not None else int(time.time())) - ERROR_WINDOW_SECONDS
         where, params = self._where(username=username, since=since, since_col="ts",
                                     until=until, until_col="ts", ok=0, alias="e.")
+        upstream_only = not_non_upstream_sql("e.")
+        where = f"{where} AND {upstream_only}" if where else f"WHERE {upstream_only}"
         rows = self._all(
             f"""
             SELECT e.provider, e.model, e.error_type, COUNT(*) AS failures,
@@ -1219,6 +1233,23 @@ class StatsQuery:
                  "error_type": row["error_type"], "failures": int(row["failures"]),
                  "rescued": int(row["rescued"]),
                  "last_ts": int(row["last_ts"])} for row in rows]
+
+    def client_disconnect_count(self, *, username: str | None = None,
+                                since: int | None = None,
+                                until: int | None = None,
+                                now: int | None = None) -> int:
+        """窗口内 `client_disconnect` 的失败数（不进失败归因排行，单列展示）。"""
+        if since is None:
+            since = (now if now is not None else int(time.time())) - ERROR_WINDOW_SECONDS
+        where, params = self._where(username=username, since=since, since_col="ts",
+                                    until=until, until_col="ts", ok=0, alias="e.")
+        types = ", ".join(f"'{item}'" for item in sorted(NON_UPSTREAM_ERROR_TYPES))
+        predicate = f"COALESCE(e.error_type, '') IN ({types})"
+        where = f"{where} AND {predicate}" if where else f"WHERE {predicate}"
+        row = self._one(
+            f"SELECT COUNT(*) AS failures FROM usage_events e {where}",
+            params)
+        return int(row["failures"] or 0)
 
     def model_timeline(self, *, username: str | None = None,
                        since: int | None = None, until: int | None = None,

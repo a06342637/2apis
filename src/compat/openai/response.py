@@ -31,7 +31,12 @@ def _chunk(model: str, delta: dict[str, Any], *,
         "object": "chat.completion.chunk",
         "created": int(time.time()),
         "model": model,
-        "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+        "choices": [{
+            "index": 0,
+            "delta": delta,
+            "logprobs": None,
+            "finish_reason": finish_reason,
+        }],
     }
 
 
@@ -250,7 +255,13 @@ def aggregate(events: Iterable[Event], model: str) -> dict[str, Any]:
                     tool_calls[index] = item
                 else:
                     current.setdefault("function", {})
-                    fragment = (item.get("function") or {}).get("arguments")
+                    incoming = item.get("function") or {}
+                    # 首片无 name 但带 arguments 时，用后到分片的非空 name 补齐；
+                    # 已有 name 一律不覆盖，避免串号或改名。
+                    if (not str(current["function"].get("name") or "").strip()
+                            and str(incoming.get("name") or "").strip()):
+                        current["function"]["name"] = incoming["name"]
+                    fragment = incoming.get("arguments")
                     if isinstance(fragment, str):
                         current["function"]["arguments"] = (
                             (current["function"].get("arguments") or "") + fragment)
@@ -284,7 +295,12 @@ def aggregate(events: Iterable[Event], model: str) -> dict[str, Any]:
         "object": "chat.completion",
         "created": int(time.time()),
         "model": model,
-        "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
+        "choices": [{
+            "index": 0,
+            "message": message,
+            "logprobs": None,
+            "finish_reason": finish_reason,
+        }],
     }
     result["usage"] = usage_payload(usage)
     return result

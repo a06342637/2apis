@@ -407,33 +407,39 @@ def completion_to_response(completion: dict[str, Any], *,
         status, reason = "completed", None
 
     usage = completion.get("usage") or {}
-    prompt = usage.get("prompt_tokens")
-    completion_tokens = usage.get("completion_tokens")
+    prompt = _non_bool_int(usage.get("prompt_tokens"))
+    completion_tokens = _non_bool_int(usage.get("completion_tokens"))
+    total_tokens = _non_bool_int(usage.get("total_tokens"))
     payload = _empty_response(completion.get("model") or "",
                               response_id or _id("resp"),
                               created_at if created_at is not None else int(time.time()),
                               status=status)
     payload["output"] = _output_from_message(message)
     payload["usage"] = {
-        "input_tokens": prompt if isinstance(prompt, int) else 0,
+        "input_tokens": prompt if prompt is not None else 0,
         "input_tokens_details": {
             "cached_tokens": _nested_int(usage, "prompt_tokens_details", "cached_tokens")},
-        "output_tokens": completion_tokens if isinstance(completion_tokens, int) else 0,
+        "output_tokens": completion_tokens if completion_tokens is not None else 0,
         "output_tokens_details": {
             "reasoning_tokens": _nested_int(usage, "completion_tokens_details",
                                             "reasoning_tokens")},
-        "total_tokens": usage.get("total_tokens")
-        if isinstance(usage.get("total_tokens"), int)
-        else (prompt or 0) + (completion_tokens or 0)
-        if isinstance(prompt, int) or isinstance(completion_tokens, int) else 0,
+        "total_tokens": (total_tokens if total_tokens is not None
+                         else (prompt or 0) + (completion_tokens or 0)),
     }
     if reason is not None:
         payload["incomplete_details"] = {"reason": reason}
     return payload
 
 
+def _non_bool_int(value: Any) -> int | None:
+    """非 bool 的 int 判据；bool 当缺失（不计成 0/1）。"""
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
 def _nested_int(source: dict[str, Any], key: str, inner: str) -> int:
     value = source.get(key)
-    if isinstance(value, dict) and isinstance(value.get(inner), int):
-        return value[inner]
+    if isinstance(value, dict):
+        result = _non_bool_int(value.get(inner))
+        if result is not None:
+            return result
     return 0

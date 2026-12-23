@@ -46,10 +46,10 @@ from .request_budget import BUDGET_ERROR_SCOPE_KEY
 
 logger = logging.getLogger("src.access")
 
-# 记录的前缀（ASGI path 不带前导斜杠，见 `_should_log`）。
-_LOGGED_PREFIXES = ("api/", "v1/")
+# 记录的前缀（ASGI path 不带前导斜杠，见 `_should_log`）；含 Gemini `/v1beta/*`。
+_LOGGED_PREFIXES = ("api/", "v1/", "v1beta/")
 # 精确匹配的额外路径：`/authorize` 是 TRAE 浏览器回调落点，不在 api/v1 前缀里。
-_LOGGED_EXACT = frozenset({"api", "v1", "authorize"})
+_LOGGED_EXACT = frozenset({"api", "v1", "v1beta", "authorize"})
 # SPA catch-all 的路由模板：命中它说明「没有具体路由」，要回落原始路径。
 _SPA_TEMPLATE = "/{path:path}"
 # 原始路径（未匹配路由时）的清洗白名单与长度上限：防换行/控制字符注入。

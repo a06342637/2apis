@@ -53,6 +53,8 @@ from ..provider.base import (
     aclose_stream,
     business_codes,
     event_error_kind,
+    sanitize_tool_patterns,
+    strip_client_hint_fields,
 )
 from ..provider.model_policy import MIORA_RETIRED_MESSAGE, model_retired
 from ..provider.naming import normalize_model_key
@@ -64,6 +66,7 @@ from ..request_context import (
     set_credential_id,
     set_log_provider,
 )
+from ..stats.query import CONTENT_REJECTED_ERROR_TYPE
 from . import privacy
 from .affinity import resolve_explicit
 from .context_stream import ContextBoundIterator
@@ -102,6 +105,12 @@ RESTRICTED_BURST_CREDENTIALS = 2
 # 渠道级暂停时长：只冷却、不禁用，到期自动恢复。比单号 2h 长一个量级，
 # 给运维留出换出口 / 申诉的时间。
 RESTRICTED_PROVIDER_PAUSE_SECONDS = 24 * 3600
+#: 按渠道分档的整批暂停时长；小浣熊为账号级风控，降为 1h，其余渠道默认 24h。
+RESTRICTED_PROVIDER_PAUSE_BY_PROVIDER: dict[str, int] = {
+    "raccoon": 3600,
+}
+# 流式收尾异常 finish_reason 名单（COD-272）：按失败记账且零冷却。
+ABNORMAL_FINISH_REASONS = frozenset({"error", "network_error"})
 # DEAD 现场复探额度的节流窗口（秒）：重负载下同一凭证会**同时**收到多个 401
 # （正是积分被烧光的场景），不去重就会对同一账号并发打 N 次订阅接口。
 # 只影响「复探失败 / 复探仍是正数」两种情形（结论都是 DEAD，去重安全）：
@@ -112,7 +121,7 @@ DEAD_QUOTA_PROBE_TTL_SECONDS = 60.0
 # 命中 97–99% → 0–12%），而这些错误下一轮大概率不再出现，搬走等于白丢缓存。
 # NETWORK 刻意不在此列：本仓按凭证分配出口代理，网络失败可能是该号出口挂了，
 # 继续粘它会让每条请求都先白撞一次。
-STICKY_KEEP_KINDS = frozenset({ErrKind.REQUEST, ErrKind.CONTEXT})
+STICKY_KEEP_KINDS = frozenset({ErrKind.REQUEST, ErrKind.CONTEXT, ErrKind.IMAGE_FORMAT})
 
 
 class StreamSink(Protocol):
@@ -958,6 +967,8 @@ class Executor:
         不可用」的文案而不是误导性的「凭证不可用」——账号本身是好的，换个
         模型立即可用。
         """
+        if _endpoint_limited(last_error):
+            return _endpoint_limited_message(last_error)
         if self._all_model_cooled(target):
             return _model_cooled_message(target.model, last_error,
                                          self._suggestions(target.model))
@@ -980,6 +991,8 @@ class Executor:
         「无可用凭证」，运维去查凭证池只会白折腾——真实原因是上游限流等额度。
         对外错误码不变（仍 `no_healthy_credential`，兼容层映射依赖它）。
         """
+        if _endpoint_limited(last_error):
+            return _endpoint_limited_message(last_error)
         if self._all_model_cooled(target):
             return "model_unavailable"
         if last_kind is None:
@@ -1311,7 +1324,7 @@ class Executor:
         self._deps.record(
             username=username, provider=provider_id,
             credential_id=credential_id, model=model, ok=False,
-            error_type="invalid_request",
+            error_type=CONTENT_REJECTED_ERROR_TYPE,
             input_tokens=_usage_field(usage, "input_tokens"),
             output_tokens=_usage_field(usage, "output_tokens"),
             reasoning_tokens=_usage_field(usage, "reasoning_tokens"),
@@ -1586,6 +1599,11 @@ class Executor:
             payload = self._map_effort(provider_id, payload)
             payload = self._clamp_effort(payload, effort_cap)
             payload = self._redact_payload(payload, provider_id)
+            payload = sanitize_tool_patterns(payload, channel=provider_id or "-")
+            payload = strip_client_hint_fields(payload, channel=provider_id or "-")
+            image_error = self._unsupported_image_error(payload, provider_id)
+            if image_error is not None:
+                raise _ModelExhausted(str(image_error), "invalid_request")
             # 前缀诊断报告压缩后的载荷（见 _debug_prefix）：压缩每轮裁一条
             # 就会让上游只能命中 system 段，这里记录的就是上游实际看到的前缀
             self._debug_prefix(credential_id, provider_id, target.model, payload)
@@ -1603,6 +1621,7 @@ class Executor:
             state.deadline = None
             # 终态标记按尝试重置：上一次尝试的 FINISH 不能替这一次背书
             state.saw_finish = False
+            state.finish_reason = None
             broken = False
             queued_wait: float | None = None
             with first_event_reset_scope(
@@ -1697,6 +1716,15 @@ class Executor:
                             last_kind = kind
                             broken = True
                             break
+                        if kind is ErrKind.ENDPOINT:
+                            # 端点级限流（TRAE 4011）：跳过整个渠道，零账号惩罚
+                            self._handle_endpoint(
+                                provider_id=provider_id, credential_id=credential_id,
+                                error=event, tried=tried)
+                            last_error = UpstreamStreamError(event)
+                            last_kind = kind
+                            broken = True
+                            break
                         logger.warning(
                             "上游 %s 流内错误（凭证 %s，kind=%s）: code=%s %s",
                             provider_id, credential_id, kind,
@@ -1710,6 +1738,7 @@ class Executor:
                         break
                     if event.kind is EventKind.FINISH:
                         state.saw_finish = True
+                        state.finish_reason = event.finish_reason
                     if event.kind is EventKind.CONTENT and event.content:
                         state.content_chars += len(event.content)
                     for frame in state.translator.translate(event):
@@ -1725,15 +1754,26 @@ class Executor:
                     self._remember(request, state.username, credential_id,
                                    keep_existing=last_kind in STICKY_KEEP_KINDS)
                     truncated = not state.saw_finish
+                    abnormal_finish = _abnormal_finish_reason(state.finish_reason)
                     if truncated:
-                        # 连接正常结束但没走到终态事件：响应不完整，但上游没报错，
-                        # 凭证照常算健康（不冷却、不换号），只在统计里留痕。
                         logger.warning(
                             "上游 %s 流未走到终态即结束（凭证 %s，模型 %s）"
                             "——按截断记账，不冷却凭证",
                             provider_id, credential_id, target.model)
+                    elif abnormal_finish:
+                        logger.warning(
+                            "上游 %s 以异常 finish_reason=%s 结束（凭证 %s，模型 %s）"
+                            "——按失败记账，不冷却凭证",
+                            provider_id, state.finish_reason, credential_id, target.model)
                     self._record_success(target, state, provider_id, credential_id,
                                          truncated=truncated)
+                    if truncated:
+                        # 截断不再调 finish() 伪造 stop，按出口协议补发 error 帧（COD-316）
+                        emitted = True
+                        yield state.translator.error_frame(
+                            "upstream stream ended before terminal event (truncated)",
+                            "truncated_stream")
+                        return
                     for frame in state.translator.finish():
                         emitted = True
                         yield frame
@@ -1838,6 +1878,11 @@ class Executor:
                             model=target.model, error=error,
                             username=state.username, started=state.started,
                             attributed=attributed, tried=tried)
+                        last_error, last_kind = error, kind
+                    elif kind is ErrKind.ENDPOINT:
+                        self._handle_endpoint(
+                            provider_id=provider_id, credential_id=credential_id,
+                            error=error, tried=tried)
                         last_error, last_kind = error, kind
                     else:
                         logger.warning("上游 %s 错误（凭证 %s，kind=%s）: %s",
@@ -2118,14 +2163,15 @@ class Executor:
                         truncated: bool = False) -> None:
         state.recorded = True
         usage = state.translator.usage
+        abnormal_finish = _abnormal_finish_reason(state.finish_reason)
         fields: dict[str, Any] = {}
         if truncated:
-            # 只有截断才带 error_type：正常成功保持「无该键」（统计落库为 NULL），
-            # 与历史上成功行的形状一致。
             fields["error_type"] = "truncated_stream"
+        elif abnormal_finish:
+            fields["error_type"] = "upstream_error"
         self._deps.record(
             username=state.username, provider=provider_id, credential_id=credential_id,
-            model=target.model, ok=not truncated,
+            model=target.model, ok=not (truncated or abnormal_finish),
             **fields,
             input_tokens=_usage_field(usage, "input_tokens"),
             output_tokens=_usage_field(usage, "output_tokens"),
@@ -2353,6 +2399,11 @@ class Executor:
             payload = self._map_effort(provider_id, payload)
             payload = self._clamp_effort(payload, effort_cap)
             payload = self._redact_payload(payload, provider_id)
+            payload = sanitize_tool_patterns(payload, channel=provider_id or "-")
+            payload = strip_client_hint_fields(payload, channel=provider_id or "-")
+            image_error = self._unsupported_image_error(payload, provider_id)
+            if image_error is not None:
+                raise image_error
             self._debug_prefix(credential_id, provider_id, target.model, payload)
             events: list[Event] = []
             # 上游自报模型名（首个带 model 的事件）：只用于静默替换观测
@@ -2571,6 +2622,11 @@ class Executor:
                             username=username, started=started,
                             attributed=attributed, tried=tried)
                         last_error, last_kind = error, kind
+                    elif kind is ErrKind.ENDPOINT:
+                        self._handle_endpoint(
+                            provider_id=provider_id, credential_id=credential_id,
+                            error=error, tried=tried)
+                        last_error, last_kind = error, kind
                     else:
                         logger.warning("上游 %s 错误（凭证 %s，kind=%s）: %s",
                                        provider_id, credential_id, kind,
@@ -2613,6 +2669,11 @@ class Executor:
                             model=target.model, error=error,
                             username=username, started=started,
                             attributed=attributed, tried=tried)
+                        last_error, last_kind = error, kind
+                    elif kind is ErrKind.ENDPOINT:
+                        self._handle_endpoint(
+                            provider_id=provider_id, credential_id=credential_id,
+                            error=error, tried=tried)
                         last_error, last_kind = error, kind
                     else:
                         attributed = self._note_upstream_error(
@@ -3453,15 +3514,48 @@ class Executor:
         self._restricted_hits[provider_id] = (window_start, hit)
         if len(hit) < RESTRICTED_BURST_CREDENTIALS:
             return
-        until = now + RESTRICTED_PROVIDER_PAUSE_SECONDS
+        # 只有渠道当前可用凭证全部中招才升级整渠道暂停；读池失败保守不升级。
+        try:
+            pool = self._deps.credentials.candidates(
+                providers=[provider_id], selectable_only=True)
+        except Exception:  # noqa: BLE001 - 读不到池子就不升级
+            logger.warning("渠道 %s 整批暂停判定读池失败，跳过本次升级", provider_id,
+                           exc_info=True)
+            return
+        if len(hit) < len(pool):
+            return
+        pause = RESTRICTED_PROVIDER_PAUSE_BY_PROVIDER.get(
+            provider_id, RESTRICTED_PROVIDER_PAUSE_SECONDS)
+        until = now + pause
         paused = self._deps.credentials.cool_provider(provider_id, until=until)
         # 本地镜像：同请求的后续重试不该再从这条渠道里挑号（快照行还没被推后）
         if (scope := self._mutable_scope()) is not None:
             scope.exclude_provider(provider_id, until=until)
         logger.warning(
             "渠道 %s 在 %d 秒内被 %d 个凭证相继受限：整渠道暂停 %d 秒（%d 条凭证）",
-            provider_id, now - window_start, len(hit),
-            RESTRICTED_PROVIDER_PAUSE_SECONDS, paused)
+            provider_id, now - window_start, len(hit), pause, paused)
+
+    def _unsupported_image_error(self, payload: dict[str, Any],
+                                 provider_id: str | None) -> InvalidRequest | None:
+        """出站前拦掉渠道不收的图片格式（COD-107）。"""
+        provider = self._deps.providers.get(provider_id) if provider_id else None
+        allowed = getattr(provider, "image_mime_whitelist", None)
+        if not allowed:
+            return None
+        mimes = _image_mimes(payload)
+        bad = next((m for m in mimes if m not in allowed), None)
+        if bad is None:
+            return None
+        return InvalidRequest(
+            f"unsupported image format {bad!r}: this upstream only accepts "
+            f"{', '.join(sorted(allowed))}")
+
+    def _handle_endpoint(self, *, provider_id: str, credential_id: str,
+                         error: Exception, tried: set[str]) -> None:
+        """渠道端点级限流（TRAE 4011）：跳过整个渠道，零账号惩罚。"""
+        logger.warning("上游 %s 端点限流（凭证 %s 跳过该渠道，不罚号）: %s",
+                       provider_id, credential_id, _restricted_summary(error))
+        self._skip_provider(provider_id, tried)
 
     def _handle_restricted(self, *, provider_id: str, credential_id: str,
                            model: str, error: Exception, username: str,
@@ -3572,6 +3666,8 @@ class _StreamState:
     # 本次尝试是否见过终态事件（FINISH）：正常结束必须见过；没见过说明上游
     # 连接正常关闭但响应不完整（见 `_record_success` 的 truncated 口径）
     saw_finish: bool = False
+    # 本次尝试 FINISH 事件携带的 finish_reason（按尝试重置，供异常 finish_reason 判定）
+    finish_reason: str | None = None
     # 上游自报的模型名（首个带 model 的事件）：只用于「静默替换」观测
     observed_model: str | None = None
 
@@ -3979,7 +4075,62 @@ def _failure_type(kind: ErrKind | None, error: Exception | None = None, *,
         return "upstream_error"
     if kind is ErrKind.DEAD:
         kind = _dead_as_credit(quota_exhausted=quota_exhausted)
-    return _error_type_for(kind) if kind else "upstream_protocol"
+    return _error_type_for(kind) if kind else "unclassified_error"
+
+
+def _abnormal_finish_reason(reason: str | None) -> bool:
+    """finish_reason 是否命中异常名单（小写 + 去空白归一化后比较）。"""
+    return (reason is not None
+            and reason.strip().lower() in ABNORMAL_FINISH_REASONS)
+
+
+_DATA_URL_MIME = re.compile(r"^data:([^;,]+)", re.IGNORECASE)
+
+
+def _image_mimes(payload: dict[str, Any]) -> list[str]:
+    """载荷里所有 `image_url` 的 data URL mime（小写），按出现顺序。"""
+    messages = payload.get("messages")
+    if not isinstance(messages, list):
+        return []
+    mimes: list[str] = []
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if not isinstance(part, dict) or part.get("type") != "image_url":
+                continue
+            image = part.get("image_url")
+            url = image.get("url") if isinstance(image, dict) else None
+            if not isinstance(url, str):
+                continue
+            match = _DATA_URL_MIME.match(url)
+            if match is not None:
+                mimes.append(match.group(1).strip().lower())
+    return mimes
+
+
+def _endpoint_limited(error: Exception | None) -> bool:
+    """是不是整条通路被上游限流（TRAE 4011）。"""
+    if error is None:
+        return False
+    try:
+        return error.kind() is ErrKind.ENDPOINT
+    except Exception:  # noqa: BLE001 - kind() 是可选协议
+        return False
+
+
+def _endpoint_limited_message(last_error: Exception | None) -> str:
+    """端点级限流的 503 文案：换号/重登均无效。"""
+    message = ("upstream endpoint is rate limiting this deployment "
+               "(switching accounts does not help; retry later or use "
+               "another provider)")
+    summary = _error_summary(last_error)
+    if summary:
+        message += f": {summary}"
+    return message
 
 
 def _is_network_error(error: Exception | None) -> bool:
@@ -4022,6 +4173,8 @@ def _error_type_for(kind: ErrKind) -> str:
     """
     if kind is ErrKind.NETWORK:
         return "network_error"
+    if kind is ErrKind.ENDPOINT:
+        return "endpoint_rate_limited"
     if kind is ErrKind.UPSTREAM_PROTOCOL:
         # 上游响应不符合协议（非 JSON / 形状不符 / SSE 帧超限 / 会话票据
         # 失效）：既不是额度也不是请求参数写错，独立成「渠道响应异常」。
@@ -4050,9 +4203,9 @@ def _error_type_for(kind: ErrKind) -> str:
         # 「请求无效」）。独立成类才能让运维一眼看出是模型下线而非请求错。
         return "model_not_found"
     if kind is ErrKind.CONTEXT:
-        # 上下文超限（11115）：动作是「精简上下文 / 换长窗口模型」，
-        # 与「请求写错了」分开，否则运维会去查参数写法。
         return "context_overflow"
+    if kind is ErrKind.IMAGE_FORMAT:
+        return "image_format"
     if kind is ErrKind.CAPABILITY:
         # 模型能力不匹配（001001020 not multimodal）：动作是「换支持该形态的
         # 模型 / 渠道」，同样不能混进「请求无效」。

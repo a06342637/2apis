@@ -223,9 +223,14 @@ def create_router(services: Services) -> APIRouter:
         `limit` 夹到 `1..ERROR_MAX_GROUPS`，按失败数降序取前 N 组。
         """
         require_operator(principal)
-        return {"errors": stats_query.errors(
-            username=_scope(principal, username), since=since, until=until,
-            limit=max(1, min(limit, ERROR_MAX_GROUPS)))}
+        scope = _scope(principal, username)
+        return {
+            "errors": stats_query.errors(
+                username=scope, since=since, until=until,
+                limit=max(1, min(limit, ERROR_MAX_GROUPS))),
+            "client_disconnect": stats_query.client_disconnect_count(
+                username=scope, since=since, until=until),
+        }
 
     @router.get("/api/stats/events")
     async def stats_events(request: Request,
