@@ -363,6 +363,30 @@ def test_request_scope_restores_outer_scope(repo):
     assert executor._mutable_scope() is None    # noqa: SLF001 - 已还原
 
 
+def test_request_scope_survives_cross_context(repo):
+    """回归：生成器跨 Context 恢复时不能抛 created in a different Context。"""
+    credentials, _db = repo
+    _add(credentials, "a")
+    executor = _executor(credentials, [_good()])
+
+    async def frames():
+        with executor._request_scope():        # noqa: SLF001
+            yield executor._scope()             # noqa: SLF001
+            yield executor._scope()             # noqa: SLF001
+
+    async def drive() -> list[object]:
+        iterator = frames().__aiter__()
+        got = [await asyncio.ensure_future(anext(iterator))]
+        got.append(await asyncio.ensure_future(anext(iterator)))
+        with pytest.raises(StopAsyncIteration):
+            await asyncio.ensure_future(anext(iterator))
+        return got
+
+    scopes = asyncio.run(drive())
+    assert [len(scope.rows) for scope in scopes] == [1, 1]
+    assert executor._mutable_scope() is None    # noqa: SLF001 - 退出后不泄漏
+
+
 def test_scope_without_context_reads_live_state(repo):
     """无作用域（自检 / 单测直接调用）时现取一份：仍看到最新库状态。"""
     credentials, db = repo

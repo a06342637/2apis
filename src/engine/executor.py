@@ -470,7 +470,10 @@ class ExecutorDeps:
         try:
             self.stats.record(**fields)
         except Exception as error:  # noqa: BLE001
-            logger.warning("usage stats write failed: %s", error)
+            # 高并发写锁竞争（issue #305）下用量会静默丢失：告警带上凭证与
+            # 异常类型，排障时才能从日志区分 `database is locked` 等具体原因。
+            logger.warning("usage stats write failed (credential=%s, error=%s): %s",
+                           fields.get("credential_id"), type(error).__name__, error)
 
 
 @dataclass(slots=True)
@@ -744,15 +747,24 @@ class Executor:
                        credential_models: dict[str, dict[str, Model]] | None = None,
                        credential_model_policy: tuple[str, str] = ("", "")
                        ) -> Iterator[_CandidateSnapshot]:
-        """进入一次「请求 × 模型」作用域：取一次快照，退出时还原上层的（若有）。"""
+        """进入一次「请求 × 模型」作用域：取一次快照，退出时还原上层的（若有）。
+
+        **还原用 `set(previous)` 而不是 `reset(token)`**：流式出口每取一帧都由
+        `with_keepalive` 新建 Task 驱动（`ensure_future(anext(...))`，各自 copy
+        一份 Context），进入与退出落在不同 Context，`reset(token)` 会抛
+        `ValueError: ... was created in a different Context`。
+        `set()` 不校验 Context 归属：在哪个 Context 退出，就把那个 Context
+        还原成进入前读到的值。
+        """
         scope = self._new_scope(model, credential_ids=credential_ids,
                                 credential_models=credential_models,
                                 credential_model_policy=credential_model_policy)
-        token = _candidate_scope.set(scope)
+        previous = _candidate_scope.get()
+        _candidate_scope.set(scope)
         try:
             yield scope
         finally:
-            _candidate_scope.reset(token)
+            _candidate_scope.set(previous)
 
     def _record_invalid(self, username: str, provider_id: str, credential_id: str,
                         model: str, started: float, error: object,

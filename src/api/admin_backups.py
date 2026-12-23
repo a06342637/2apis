@@ -84,24 +84,35 @@ async def _stream_to_file(request: Request, target: Path, limit: int) -> int:
 
 
 def verify_and_stage(pending: Path, temp: Path, *, filename: str, size: int) -> dict:
-    """校验临时文件 → 原子换到 pending 位置 → 写 meta（形态同 `db.backup.stage_restore`）。
+    """校验临时文件 → meta 先写临时文件 → 原子换到 pending 位置（同 `db.backup.stage_restore`）。
 
     只差在数据来源：那边一次性收 bytes（全量进内存），这里收已经流式落盘的
-    临时文件。校验与 meta 字段必须与 `stage_restore` 完全一致，否则重启时
-    `pending_restore_info` / `apply_pending_restore` 的展示口径会漂移。
+    临时文件。meta 先写临时文件再先后 `os.replace`，任何一步失败都安全回滚：
+    未换 pending 前失败不误删上一次有效 pending；已换后失败才回收 pending。
     """
     secure_dir(pending.parent)
     secure_file(temp)
     verify_app_database(temp)
-    os.replace(temp, pending)
     meta = {
         "filename": Path(filename).name if filename else pending.name,
         "size": size,
         "uploaded_at": int(time.time()),
     }
     meta_path = pending.with_name(PENDING_META)
-    meta_path.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
-    secure_file(meta_path)
+    meta_temp = pending.with_name(f"{PENDING_META}.{uuid.uuid4().hex}.tmp")
+    staged = False
+    try:
+        meta_temp.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+        secure_file(meta_temp)
+        os.replace(temp, pending)
+        staged = True
+        os.replace(meta_temp, meta_path)
+    except BaseException:
+        if staged:
+            pending.unlink(missing_ok=True)
+            meta_path.unlink(missing_ok=True)
+        meta_temp.unlink(missing_ok=True)
+        raise
     return meta
 
 

@@ -86,7 +86,7 @@ from .config import (
     validate_zen_endpoint_allowed,
 )
 from .db.backup import apply_pending_restore
-from .db.conn import Database
+from .db.conn import Database, ReadOnlyPool
 from .db.crypto import CredentialCipher, CredentialDecryptError
 from .db.groups import CredentialGroupRepository
 from .db.key_usage import KeyUsageRepository
@@ -668,7 +668,11 @@ def build_app(settings: Settings | None = None, *, providers: dict | None = None
     # 都往 root 上叠一个（测试会反复建 app）。
     # 日志落库（E3 持久化）：与内存环共用容量热更项之外的另一条上限。
     # `LOG_PERSIST_LINES=0` 时只保留内存环（页面照常，重启即清空）。
-    log_repo = LogRepository(db, capacity=lambda: runtime.log_persist_lines)
+    # 日志/统计只读查询专用连接池（COD-321）：与主写连接隔离，避免高并发下
+    # 只读分析查询与写事务争同一把 SQLite 写锁（在 apply_schema 建库之后初始化）。
+    read_pool = ReadOnlyPool(db.path)
+    log_repo = LogRepository(db, capacity=lambda: runtime.log_persist_lines,
+                             read_pool=read_pool)
     log_buffer = LogBuffer(capacity=lambda: runtime.log_buffer_lines,
                            persist=log_repo)
     # 模型目录原始表的**同一引用**交给 executor（credit_rate 查询）与 Services
@@ -965,6 +969,7 @@ def build_app(settings: Settings | None = None, *, providers: dict | None = None
                               credit_events=credit_events,
                               checkin_events=checkin_events,
                               credential_events=credential_events,
+                              access_freezes=access_freezes,
                               audit=audit,
                               alerts=alerts,
                               logs=app_.state.services.log_repo,
@@ -1074,6 +1079,7 @@ def build_app(settings: Settings | None = None, *, providers: dict | None = None
             # 压缩收益的小时桶同理：正常路径有 60s 节流落盘，停机补一次，
             # 否则最后一次落盘到停机之间的收益会丢。
             compress_stats.flush()
+            read_pool.close()
             db.close()
 
     app = FastAPI(title="Neon2API", version=app_version(), lifespan=lifespan,
@@ -1101,7 +1107,7 @@ def build_app(settings: Settings | None = None, *, providers: dict | None = None
     app.state.growth_events = growth_events
     app.state.checkin_events = checkin_events
     app.state.credential_events = credential_events
-    app.state.stats_query = StatsQuery(db)
+    app.state.stats_query = StatsQuery(db, read_pool=read_pool)
     # SSE 实时流的订阅中心（与 StatsCollector 的 on_record 同源）
     app.state.live_events = live_events
     app.state.log_buffer = log_buffer

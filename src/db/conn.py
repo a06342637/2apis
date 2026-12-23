@@ -5,13 +5,23 @@
 
 from __future__ import annotations
 
+import os
+import queue
 import sqlite3
 import threading
+import weakref
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
 from ..security.private_files import secure_dir, secure_file
+
+#: 等锁上限（毫秒）：与 `db/backup.py` 的 `VACUUM INTO` 对齐取 30s。
+#:
+#: 此前是 5s：高并发收尾时 `save_success` / `record` / retention 批量 purge /
+#: 后台任务会同时抢同一把 SQLite 写锁，只要有一个写者持锁稍久，其余写者就
+#: 撞 `busy_timeout` 抛 `database is locked`（issue #305）。
+BUSY_TIMEOUT_MS = 30000
 
 PRAGMAS = (
     "PRAGMA journal_mode = WAL",
@@ -22,14 +32,14 @@ PRAGMAS = (
     # 统计是旁路数据，这个取舍是划算的；凭证/配额等强一致写入走的是同样的
     # 连接，但它们本身也是「提交即认为成功」的语义，不会读到半写状态。
     "PRAGMA synchronous = NORMAL",
-    "PRAGMA busy_timeout = 5000",
+    f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}",
     "PRAGMA foreign_keys = ON",
 )
 
 #: 只读连接的 pragma 子集：不设 `journal_mode`（那会**持久改写库头**并建
 #: `-wal`/`-shm`），只保证等锁与查询语义与读写连接一致。
 READ_ONLY_PRAGMAS = (
-    "PRAGMA busy_timeout = 5000",
+    f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}",
     "PRAGMA foreign_keys = ON",
 )
 
@@ -47,10 +57,16 @@ class Database:
         """
         # 线程本地必须按实例隔离：模块级变量会让不同 Database 共用同一连接
         self._local = threading.local()
-        # 所有线程建过的连接都登记在这里：`close()` 要能一次收干净。只关「当前
-        # 线程」的连接会在多线程（如 TestClient 的线程池、后台任务线程）下漏掉
-        # 其余连接，SQLite 文件句柄与 WAL 就永远不释放。
-        self._conns: list[sqlite3.Connection] = []
+        # 所有线程建过的连接都登记在这里：`close()` 要能一次收干净。登记的是
+        # **线程弱引用**而不是连接本身——sqlite3.Connection 不支持 weakref，若
+        # 只存强引用，线程退出后连接就永远没人关闭：log-persist 消费者空闲 30s
+        # 自行退出、下次写日志再拉起，每轮留下一个线程本地连接（主库 + WAL 共
+        # 两个 fd）。实测 33h 累积 500 个连接 = 1000 个 fd，打满容器 1024 的
+        # 上限后 `accept()` 报 EMFILE，整个服务拒绝新连接。
+        # 回收时机在建新连接时（连接增长的唯一入口）：先扫掉已退出线程的连接，
+        # 最多残留「上一轮退出」的那一个，不随运行时长累积。
+        self._conns: list[tuple[weakref.ref[threading.Thread],
+                               sqlite3.Connection]] = []
         self._lock = threading.Lock()
         # 连接「代」：`close()` 递增。各线程缓存的连接带着建立时的代号，代号
         # 落后即视为已失效并重连——这样 `close()` 关掉**所有**线程的连接之后，
@@ -103,6 +119,7 @@ class Database:
             conn = None  # 上一代连接已被 close() 关闭
             self._local.tx_depth = 0
         if conn is None:
+            self._reap_dead_conns()
             conn = sqlite3.connect(self._connect_uri(), check_same_thread=False,
                                    uri=self.read_only)
             conn.row_factory = sqlite3.Row
@@ -111,12 +128,35 @@ class Database:
             self._local.conn = conn
             self._local.generation = self._generation
             with self._lock:
-                self._conns.append(conn)
+                self._conns.append((weakref.ref(threading.current_thread()), conn))
             if not self.read_only:
                 # 新库就是在这里被 sqlite3 建出来的（权限随 umask，实测 0644），
                 # WAL/SHM 也在首个写事务里出现，所以建连后再收紧一次。
                 self._secure_files()
         return conn
+
+    def _reap_dead_conns(self) -> None:
+        """关闭已退出线程的连接（见 `_conns` 注释）。
+
+        已退出线程的连接不会再被任何线程使用，但登记表不主动回收就会一直占着
+        文件句柄。只读线程存活状态、不改当前线程；`is_alive()` 在 join 之后
+        必然为 False，弱引用失效（线程对象已被回收）同样按已退出处理。
+        """
+        dead: list[sqlite3.Connection] = []
+        with self._lock:
+            kept: list[tuple[weakref.ref[threading.Thread],
+                             sqlite3.Connection]] = []
+            for ref, conn in self._conns:
+                thread = ref()
+                if thread is None or not thread.is_alive():
+                    dead.append(conn)
+                else:
+                    kept.append((ref, conn))
+            self._conns = kept
+        # 关连接放在锁外：`Connection.close()` 要等 SQLite 释放文件锁，不该
+        # 挡住别的线程登记新连接。
+        for conn in dead:
+            conn.close()
 
     def close(self) -> None:
         """关闭**所有**线程连接（测试与停机用）。
@@ -125,9 +165,9 @@ class Database:
         连接被关，也不阻止后续 `connect()` 重连。
         """
         with self._lock:
-            conns, self._conns = self._conns, []
+            entries, self._conns = self._conns, []
             self._generation += 1
-        for conn in conns:
+        for _ref, conn in entries:
             conn.close()
 
     @contextmanager
@@ -162,3 +202,111 @@ class Database:
             self._local.tx_depth = depth
         if depth == 0:
             conn.commit()
+
+
+#: 只读池容量默认值：日志/统计查询并发度有限，4 条连接足够错开长查询，
+#: 又不至于把主库的只读 fd 放大太多。
+DEFAULT_READ_ONLY_POOL_SIZE = 4
+
+#: 只读池获取连接默认超时（秒）：与主连接 `BUSY_TIMEOUT_MS` 同量级，
+#: 拿不到连接说明只读池被慢查询占死，此时该查询按 503 快速失败而不是
+#: 无限排队把请求线程也堆住。
+DEFAULT_READ_ONLY_POOL_TIMEOUT = 30.0
+
+
+class ReadOnlyPoolUnavailable(Exception):
+    """只读池在超时内拿不到连接（被慢查询占满或池已关闭）→ 端点回 503。"""
+
+
+def _env_number(name: str, default: float, cast: type) -> float:
+    """读环境变量覆盖池参数；缺省/非法回落到默认（保证向后兼容）。"""
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return cast(raw)
+    except ValueError:
+        return default
+
+
+class ReadOnlyPool:
+    """日志/统计等只读查询用的有界连接池。
+
+    与写连接隔离：每条连接都以 `mode=ro` URI 打开，只读、不参与主写的
+    `BEGIN IMMEDIATE` 取锁，因此高并发下读查询不会再和写事务争同一把锁。
+    池在构造时一次性建好 `size` 条连接（库必须已存在），`connection()`
+    借出、退出时归还；超时拿不到抛 `ReadOnlyPoolUnavailable`。
+    """
+
+    def __init__(self, path: str | Path, *, size: int | None = None,
+                 acquire_timeout: float | None = None,
+                 strict_permissions: bool = True) -> None:
+        self.path = str(path)
+        self._size = max(1, int(size) if size is not None else int(
+            _env_number("READ_ONLY_POOL_SIZE", DEFAULT_READ_ONLY_POOL_SIZE, int)))
+        self._timeout = max(0.0, float(acquire_timeout) if acquire_timeout is not None
+                            else float(_env_number(
+                                "READ_ONLY_POOL_TIMEOUT", DEFAULT_READ_ONLY_POOL_TIMEOUT, float)))
+        self._strict_permissions = strict_permissions
+        self._closed = False
+        self._manage_lock = threading.Lock()
+        # 预建满池：借还走 Queue 的阻塞语义，逻辑最简、分支最少。
+        self._pool: queue.Queue[sqlite3.Connection] = queue.Queue(maxsize=self._size)
+        self._fill()
+
+    def _fill(self) -> None:
+        """把空闲池填满到 `_size`（首次构造与关闭后重新启用时用）。"""
+        for _ in range(self._size - self._pool.qsize()):
+            self._pool.put(self._new_conn())
+
+    def _new_conn(self) -> sqlite3.Connection:
+        """打开一条只读连接（不建目录、不改文件属性——只读无副作用）。"""
+        conn = sqlite3.connect(
+            f"file:{Path(self.path).resolve()}?mode=ro",
+            check_same_thread=False, uri=True)
+        conn.row_factory = sqlite3.Row
+        for pragma in READ_ONLY_PRAGMAS:
+            conn.execute(pragma)
+        return conn
+
+    @contextmanager
+    def connection(self) -> Iterator[sqlite3.Connection]:
+        """借出一条只读连接，退出时归还；超时/关闭则抛 503 异常。"""
+        with self._manage_lock:
+            if self._closed:
+                # 与 `Database.close()` 后的自动重连同口径：同一 app 被再次
+                # 进入 lifespan（测试常见形态）时池要在下次使用前重新填满，
+                # 否则会误报 503。
+                self._closed = False
+                self._fill()
+        try:
+            conn = self._pool.get(timeout=self._timeout)
+        except queue.Empty:
+            raise ReadOnlyPoolUnavailable(
+                "read-only connection pool exhausted") from None
+        try:
+            yield conn
+        finally:
+            if self._closed:
+                conn.close()
+            else:
+                self._pool.put(conn)
+
+    def close(self) -> None:
+        """关闭池中所有空闲连接，并标记关闭（在途连接归还时自行关闭）。"""
+        with self._manage_lock:
+            self._closed = True
+            while True:
+                try:
+                    conn = self._pool.get_nowait()
+                except queue.Empty:
+                    break
+                conn.close()
+
+    @property
+    def size(self) -> int:
+        return self._size
+
+    @property
+    def timeout(self) -> float:
+        return self._timeout

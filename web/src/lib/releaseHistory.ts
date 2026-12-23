@@ -9,6 +9,15 @@ export type ReleaseNote = {
 // Add one entry for every Neon2API release. Grouping and ordering are derived from the version.
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: "0.1.70", title: "P0 稳定性与安全修复：SQLite 只读池、FD 泄漏回收、跨 Context 崩溃与白名单越权修复",
+    categories: ["稳定性", "安全", "数据库"],
+    changes: [
+      "修复 SQLite 退出线程连接强引用导致的 FD 泄漏（防止长时运行触发 EMFILE），并将主连接 busy_timeout 提升至 30s、为日志与统计查询新增独立只读连接池（ReadOnlyPool + 503 过载保护）。",
+      "修复流式保活跨 asyncio Task 退出时 _candidate_scope.reset(token) 抛 ContextVar ValueError 崩溃。",
+      "修复模型白名单 glob 被分隔符变体放大导致的越权（deepseek-v4-* 不再命中 deepseek-v4.1-flash）、OTLP 导出禁用 trust_env、/metrics 走全站 request_ip、备份恢复 meta 原子落盘、脚本清理排除 WAL sidecar 与 access_freezes 留存/SQL 分页。",
+    ],
+  },
+  {
     version: "0.1.69", title: "API Key 多选渠道白名单与 Key 级模型别名",
     categories: ["API Key", "路由", "界面"],
     changes: [

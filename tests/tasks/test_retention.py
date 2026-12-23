@@ -104,3 +104,33 @@ def test_retention_prunes_checkin_events():
     # 老调用方（不传 checkin_events）不清理，报告里计 0
     bare = RetentionTask(_RecordingCollector()).run_once(now=1_700_000_000)
     assert bare["purged_checkin_events"] == 0
+    assert bare["purged_access_freezes"] == 0
+
+
+def test_retention_prunes_access_freezes_and_sql_pagination():
+    """access_freezes 纳入留存清理，且 subjects/count_subjects 支持 SQL 侧筛选分页。"""
+    from src.db.conn import Database
+    from src.db.migrate import apply_schema
+    from src.db.repo import AccessFreezeRepository
+
+    db = Database(":memory:")
+    apply_schema(db.connect())
+    try:
+        freezes = AccessFreezeRepository(db)
+        now = 1_700_000_000
+        freezes.record_hit(subject="alice", provider="codearts", reason="old",
+                           now=now - 100 * 86400)
+        freezes.record_hit(subject="alice", provider="codearts", reason="recent",
+                           now=now - 10)
+        freezes.record_hit(subject="bob", provider="miora", reason="recent",
+                           now=now - 5)
+        assert freezes.count_subjects() == 2
+        assert freezes.count_subjects(subject="alice", provider="codearts") == 1
+        page = freezes.subjects(subject="alice", provider="codearts", limit=10, offset=0)
+        assert len(page) == 1 and page[0]["hits"] == 2
+        report = RetentionTask(_RecordingCollector(), access_freezes=freezes,
+                               retention_days=90).run_once(now=now)
+        assert report["purged_access_freezes"] == 1
+        assert freezes.subjects(subject="alice", provider="codearts")[0]["hits"] == 1
+    finally:
+        db.close()

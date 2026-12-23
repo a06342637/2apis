@@ -248,6 +248,9 @@ _MIGRATION_INDEXES: tuple[tuple[str, str, str], ...] = (
     # 是 46k 次回表（实测 117ms → 79ms，约 1.5x）。这是**而不是**改写
     # `errors()` 的 SQL：改成先聚合成功集全表物化反而更慢（见该函数 docstring）。
     ("idx_usage_request_rescue", "usage_events", "request_id, username, ok"),
+    # 日志按渠道 / 凭证过滤（只读池查询，2 万行表 <50ms 建完，无需升 Schema 版本）
+    ("idx_log_events_provider", "log_events", "provider, seq"),
+    ("idx_log_events_credential", "log_events", "credential_id, seq"),
 )
 
 

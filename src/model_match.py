@@ -30,7 +30,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable, Mapping
 
-from .provider.naming import normalize_model_key
+from .provider.naming import model_key_variants, normalize_model_key
 
 # 显式等价规则：`(匹配前, 匹配后)`。**只在匹配链路上生效**，不参与
 # `normalize_model_key`（那里是合并键，改了会影响跨渠道合并与别名表）。
@@ -73,14 +73,6 @@ _DROPPABLE_TAIL = re.compile(rf"-(?:{'|'.join(sorted(_DROP_SUFFIXES))})$")
 # 安全性：互换后若两个键在表里都存在且值不同，`lookup` 的歧义判定直接拒配
 # （宁可没有分数也不错配）。实测对 OpenRouter 全表 458 个模型做互换，
 # 冲突 0 例——上游自身没把 `x-5.2` 与 `x-5-2` 当两个模型登记。
-_VERSION_SEP = re.compile(r"(?<=\d)[.-](?=\d)")
-
-
-def _version_variants(key: str) -> set[str]:
-    """版本分隔符互换键（点 ↔ 连字符）；没有版本段时返回空集。"""
-    return ({_VERSION_SEP.sub("-", key), _VERSION_SEP.sub(".", key)} - {key})
-
-
 def match_keys(*texts: str | None) -> set[str]:
     """任意写法（原代号 / 展示名 / 上游 id）→ 可匹配的候选键集合。
 
@@ -109,7 +101,7 @@ def match_keys(*texts: str | None) -> set[str]:
         # 版本号点 / 连字符互换键：`glm-5.2` 与 `glm-5-2`、`seed-2.1-turbo` 与
         # `seed-2-1-turbo` 是同一个模型在两种源里的写法。加在最后，与归一键并存。
         for candidate in list(keys):
-            keys |= _version_variants(candidate)
+            keys |= model_key_variants(candidate, include_separator_free=False)
     keys.discard("")
     return keys
 

@@ -17,7 +17,7 @@
 **写入必须不阻塞业务**：`append` 在日志处理器里被调用，而日志处理器常在
 **事件循环线程**上跑（`access_log` / 业务 `logger.info`）。早先的实现直接在该
 线程里 `BEGIN IMMEDIATE` + INSERT + 裁剪，后台任务持写锁时会把整个事件循环
-卡到 `busy_timeout`（5s）；异常被吞后还只在库忙时丢掉排障日志。现在的口径：
+卡到 `busy_timeout`（30s）；异常被吞后还只在库忙时丢掉排障日志。现在的口径：
 
 - `append` **只入队**：`queue.Queue(maxsize=QUEUE_MAXSIZE)` + `put_nowait`，
   队列满就丢掉该行并计数（日志是尽力而为，绝不能反压业务）；
@@ -75,8 +75,12 @@ class LogRepository:
                  batch_size: int = BATCH_SIZE,
                  flush_interval: float = FLUSH_INTERVAL,
                  idle_exit: float = IDLE_EXIT,
-                 autostart: bool = True) -> None:
+                 autostart: bool = True,
+                 read_pool: Any = None) -> None:
         self._db = db
+        # 读查询（`query`）走独立只读池；写/裁剪仍走主连接。None 时回退主连接
+        # （旧测试与未装配池的场景），不改变读写语义。
+        self._read_pool = read_pool
         self._capacity = capacity
         # 裁剪判断 + 删除仍在锁内（消费者线程与 `purge` 可能并发）。
         self._lock = threading.Lock()
@@ -285,10 +289,15 @@ class LogRepository:
             clauses.append("logger IN (" + ",".join("?" for _ in loggers) + ")")
             params.extend(loggers)
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
-        rows = self._db.connect().execute(
+        sql = (
             "SELECT seq, ts, level, logger, message, request_id, provider, credential_id "
-            f"FROM log_events{where} ORDER BY seq DESC LIMIT ?",
-            (*params, max(1, int(limit)))).fetchall()
+            f"FROM log_events{where} ORDER BY seq DESC LIMIT ?")
+        params_all = (*params, max(1, int(limit)))
+        if self._read_pool is not None:
+            with self._read_pool.connection() as conn:
+                rows = conn.execute(sql, params_all).fetchall()
+        else:
+            rows = self._db.connect().execute(sql, params_all).fetchall()
         result: list[dict[str, Any]] = []
         for row in reversed(rows):
             item: dict[str, Any] = {
