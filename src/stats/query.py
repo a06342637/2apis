@@ -1235,12 +1235,14 @@ class StatsQuery:
                 s_where, s_params = self._where(username=username, since=since, until=until,
                                                 alias="e.", **filters)
                 summary = self._events_summary(s_where, s_params)
-            return {
+            result: dict[str, Any] = {
                 "events": [self._event_row(row) for row in page],
                 "next_before": page[-1]["rowid"] if has_more and page else None,
                 "total": None,
-                "summary": summary,
             }
+            if summary is not None:
+                result["summary"] = summary
+            return result
         # offset 模式：before 不参与（游标语义仅对 rowid 降序成立）
         where, params = self._where(username=username, since=since, until=until,
                                     alias="e.", **filters)
@@ -1257,12 +1259,14 @@ class StatsQuery:
             {where}
             ORDER BY {clause} LIMIT ? OFFSET ?
             """, [*params, limit, max(0, offset)])
-        return {
+        result = {
             "events": [self._event_row(row) for row in rows],
             "next_before": None,
             "total": int(total),
-            "summary": summary,
         }
+        if summary is not None:
+            result["summary"] = summary
+        return result
 
     @staticmethod
     def _event_row(row) -> dict[str, Any]:

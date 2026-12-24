@@ -76,9 +76,9 @@ def _seed_db() -> tuple[Database, StatsQuery, int]:
 def test_query_events_filters_by_provider_key_group_status_and_error_type():
     db, query, now = _seed_db()
     try:
-        # 未筛选时 summary 为 None（保持零额外查询开销）
+        # 未筛选时不附带 summary 键（保持既有返回形状与零额外查询开销）
         plain = query.events(since=now - 60, include_credential_name=True)
-        assert plain["summary"] is None
+        assert "summary" not in plain
         assert len(plain["events"]) == 4
         by_req = {row["request_id"]: row for row in plain["events"]}
         assert by_req["req-1"]["api_key_id"] == "key_miora"

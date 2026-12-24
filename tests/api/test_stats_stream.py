@@ -36,9 +36,12 @@ def _app(tmp_path, users: list[tuple[str, str, bool]] | None = None):
 def _fake_stream(captured: dict):
     """替身生成器：记下调用参数，吐两帧就结束（端点逻辑不依赖真实推送）。"""
     async def stream(request, hub, subscription, *, username, provider, model,
-                     credential_id, ok, resolve_name):
+                     credential_id, ok, resolve_name,
+                     api_key_id=None, error_type=None, group_id=None):
         captured.update({"username": username, "provider": provider, "model": model,
                          "credential_id": credential_id, "ok": ok,
+                         "api_key_id": api_key_id, "error_type": error_type,
+                         "group_id": group_id,
                          "resolve_name": resolve_name,
                          "subscribers": hub.subscriber_count})
         yield ": connected\n\n"
