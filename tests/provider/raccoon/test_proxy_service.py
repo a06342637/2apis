@@ -395,6 +395,24 @@ def test_ssh_socks_tunnel_end_to_end_reconnect_and_errors():
     time.sleep(0.15)
     tunnel2.close()
 
+    # 6. Deterministic exception after channel open (covers channel is not None in except)
+    class BrokenChannel:
+        def fileno(self):
+            raise OSError("broken channel")
+
+        def close(self):
+            pass
+
+    tunnel3 = SshSocksTunnel("1.2.3.4", 22, "root", "pw", client_factory=lambda: FakeSSHClient())
+    tunnel3._open_channel = lambda *_a: BrokenChannel()  # type: ignore[method-assign]
+    s1, s2 = socket.socketpair()
+    host = b"xiaohuanxiong.com"
+    s2.sendall(
+        b"\x05\x01\x00" + b"\x05\x01\x00\x03" + bytes([len(host)]) + host + struct.pack("!H", 443)
+    )
+    tunnel3._handle_client(s1, ("127.0.0.1", 12345))
+    s2.close()
+
 
 def test_probe_egress_ip_and_default_probe(monkeypatch):
     class FakeResp:
