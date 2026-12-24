@@ -337,9 +337,7 @@ class AcpConnection:
         now = asyncio.get_running_loop().time
         started = now()
         idle_deadline = started + self.timeout
-        hard_deadline = started + (
-            max(PROMPT_MAX_SECONDS, self.timeout) if is_prompt else self.timeout
-        )
+        hard_deadline = started + (PROMPT_MAX_SECONDS if is_prompt else self.timeout)
         try:
             while True:
                 deadline = min(hard_deadline, idle_deadline)

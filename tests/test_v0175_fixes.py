@@ -161,7 +161,7 @@ async def test_miora_open_connection_propagates_stream_timeout(monkeypatch):
     captured: list[float] = []
 
     class FakeAcp:
-        def __init__(self, _stream, _endpoint, _token, *, timeout=300, **_kw):
+        def __init__(self, _stream, _endpoint, _token, *, timeout=None, **_kw):
             captured.append(timeout)
 
         async def __aenter__(self):
@@ -189,7 +189,7 @@ async def test_miora_open_connection_propagates_stream_timeout(monkeypatch):
         async with client._open_connection("https://rt.example", "tok"):
             pass
 
-    assert captured == [300.0, 300.0, 600.0]
+    assert captured == [None, None, 600.0]
 
 
 async def test_raccoon_waf_403_annotation_classification_and_info_timing_log(caplog):
