@@ -346,10 +346,9 @@ HOT_SETTINGS: tuple[HotSetting, ...] = (
                "绝不放宽云端输出拦截，也不影响同轮自愈与正常客户端工具调用。",
                minimum=0, maximum=3, group="miora_throttle"),
     HotSetting("miora_tool_stream_reasoning", bool, "Miora 工具对话流式透传思考",
-               "带客户端 tools 的请求实时流式透传模型思考过程（首字延迟可从整轮耗时降至数秒）；"
-               "正文与工具 JSON 仍完整校验后再下发，绝不泄露半包工具字段。"
-               "若已透传思考后该轮工具格式异常，将直接返回错误由客户端重试；"
-               "关闭则立刻回退整轮缓冲模式。",
+               "默认关闭（保住上游带 tools 回合高频 stop_reason=refusal 的自动重试与换号自愈）。"
+               "开启后将实时流式透传模型思考过程以压低首字，正文与工具 JSON 仍完整校验后下发；"
+               "但已吐出思考后若上游触发 refusal 或工具格式异常，将直接返回错误由客户端重试。",
                group="miora_throttle"),
     HotSetting("miora_chat_min_interval", float, "Miora 聊天最小间隔（秒）",
                "同账号请求起点至少相隔此秒数，并向上小幅抖动；默认 5，0 关闭间隔。"

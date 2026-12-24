@@ -350,9 +350,10 @@ def get_egress_breaker() -> EgressBreaker:
 # TCP+TLS 甚至代理 CONNECT）。3s 是折中：比一个「思考停顿」更短，突发流量
 # 仍能复用热连接。**它替代不了 PING**——连接在请求中途死掉仍然靠超时兜底，
 # 真正的心跳探测需要自建 HTTP/2 传输层（见交付说明的降级建议）。
-# 空闲保活 25s（覆盖编码代理执行本地工具的常规停顿，避免每次重做 TLS/SOCKS5 握手）；
+# 空闲保活 4.0s（低于 Miora/openresty ~5s 侧端关闭阈值，避免复用半开死连接触发
+# RemoteProtocolError，同时让背靠背连续请求仍可复用热连接）；
 # 连接上限 512 / 保活 128，为 100+ 账号池并行流式请求留足槽位，防止高并发 PoolTimeout。
-UPSTREAM_KEEPALIVE_EXPIRY_SECONDS = 25.0
+UPSTREAM_KEEPALIVE_EXPIRY_SECONDS = 4.0
 UPSTREAM_MAX_CONNECTIONS = 512
 UPSTREAM_MAX_KEEPALIVE_CONNECTIONS = 128
 UPSTREAM_LIMITS = httpx.Limits(

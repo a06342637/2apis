@@ -521,6 +521,21 @@ class _Account:
     users: int = 0
 
 
+def _reset_runtime(account: _Account) -> None:
+    account.runtime_id = ""
+    account.catalog_session_id = ""
+    account.applied_tier = ("", "")
+    account.applied_effort = ("", "")
+
+
+def _is_transient_runtime_prepare_error(error: MioraHTTPError) -> bool:
+    lower = error.body.lower()
+    return (
+        (error.status == 400 and b"set effort failed" in lower)
+        or (error.status >= 500 and b"runtime env sync failed" in lower)
+    )
+
+
 def _text(value: Any) -> str:
     return value.strip() if isinstance(value, str) else ""
 
@@ -897,18 +912,30 @@ class MioraClient(LazyClients):
     async def fetch_models(self, credential: MioraCredential) -> list[Model]:
         async with self._using_account(credential) as account, self._account_turn(account):
             tiers = await self._request(credential, "GET", f"{API}/public/cloud-agent/tiers")
-            try:
-                endpoint, token = await self._runtime(credential, account)
-                if not account.catalog_session_id:
-                    account.catalog_session_id = await self._session(credential, account)
-                async with self._connection(credential, account, endpoint, token) as connection:
-                    loaded = await self._initialize(connection, account.catalog_session_id)
-                models, selections = catalog_models(loaded, tiers)
-            except (UpstreamProtocolViolation, AcpHTTPError):
-                # 链路无效或目录快照缺失：只丢本地引用，下一轮按原规则重新校验。
-                account.catalog_session_id = ""
-                account.runtime_id = ""
-                raise
+            attempt = 0
+            while True:
+                try:
+                    endpoint, token = await self._runtime(credential, account)
+                    if not account.catalog_session_id:
+                        account.catalog_session_id = await self._session(credential, account)
+                    async with self._connection(credential, account, endpoint, token) as connection:
+                        loaded = await self._initialize(connection, account.catalog_session_id)
+                    models, selections = catalog_models(loaded, tiers)
+                    break
+                except AcpHTTPError as error:
+                    _reset_runtime(account)
+                    if attempt == 0 and error.status in (502, 503):
+                        attempt = 1
+                        logger.info(
+                            "Miora catalog ACP HTTP %d; retrying once with fresh runtime",
+                            error.status,
+                        )
+                        continue
+                    raise
+                except UpstreamProtocolViolation:
+                    # 链路无效或目录快照缺失：只丢本地引用，下一轮按原规则重新校验。
+                    _reset_runtime(account)
+                    raise
             account.models, account.selections = models, selections
             account.default_tier = default_tier(tiers)
             return list(models)
@@ -1122,6 +1149,77 @@ class MioraClient(LazyClients):
                 continue
             return
 
+    async def _prepare_turn(
+        self,
+        credential: MioraCredential,
+        account: _Account,
+        payload: dict,
+        tier: str,
+    ) -> tuple[str, str, str]:
+        """准备本轮 runtime/session/tier/effort；沙箱写档位瞬态错时清旧 runtime 自愈一次。"""
+        attempt = 0
+        while True:
+            endpoint, token = await self._runtime(credential, account)
+            try:
+                session = await self._session(credential, account)
+                desired_effort = payload.get("reasoning_effort") or "medium"
+                need_tier = bool(tier) and account.applied_tier != (account.runtime_id, tier)
+                need_effort = account.applied_effort != (account.runtime_id, desired_effort)
+                if need_tier and need_effort:
+                    await asyncio.gather(
+                        self._request(
+                            credential, "POST",
+                            f"{API}/cloud-agent/runtimes/{account.runtime_id}/update-subagent-models",
+                            body={"tierKey": tier},
+                        ),
+                        self._request(
+                            credential, "POST",
+                            f"{API}/cloud-agent/runtimes/{account.runtime_id}/update-effort",
+                            body={"effort": desired_effort},
+                        ),
+                    )
+                    account.applied_tier = (account.runtime_id, tier)
+                    account.applied_effort = (account.runtime_id, desired_effort)
+                elif need_tier:
+                    await self._request(
+                        credential, "POST",
+                        f"{API}/cloud-agent/runtimes/{account.runtime_id}/update-subagent-models",
+                        body={"tierKey": tier},
+                    )
+                    account.applied_tier = (account.runtime_id, tier)
+                elif need_effort:
+                    await self._request(
+                        credential, "POST",
+                        f"{API}/cloud-agent/runtimes/{account.runtime_id}/update-effort",
+                        body={"effort": desired_effort},
+                    )
+                    account.applied_effort = (account.runtime_id, desired_effort)
+                return endpoint, token, session
+            except MioraHTTPError as error:
+                if isinstance(error, MioraLifecycleBusy):
+                    raise
+                if _is_transient_runtime_prepare_error(error):
+                    # 沙箱运行时状态异常（set effort failed / env sync failed）：
+                    # 先清旧 runtime 现场重试一次，仍失败再按 502 软错换号，绝不归为模型不支持。
+                    _reset_runtime(account)
+                    if attempt == 0:
+                        attempt = 1
+                        logger.info(
+                            "Miora runtime prepare hit transient HTTP %d; "
+                            "retrying once with fresh runtime",
+                            error.status,
+                        )
+                        continue
+                    if error.status == 400:
+                        raise MioraHTTPError(502, error.body) from error
+                    raise
+                if error.status >= 500:
+                    _reset_runtime(account)
+                raise
+            except httpx.TimeoutException:
+                _reset_runtime(account)
+                raise
+
     async def _stream_session_once(
         self,
         credential: MioraCredential,
@@ -1140,61 +1238,6 @@ class MioraClient(LazyClients):
             True,
         )
         tier = tier or account.default_tier
-        endpoint, token = await self._runtime(credential, account)
-        try:
-            session = await self._session(credential, account)
-            desired_effort = payload.get("reasoning_effort") or "medium"
-            need_tier = bool(tier) and account.applied_tier != (account.runtime_id, tier)
-            need_effort = account.applied_effort != (account.runtime_id, desired_effort)
-            if need_tier and need_effort:
-                await asyncio.gather(
-                    self._request(
-                        credential, "POST",
-                        f"{API}/cloud-agent/runtimes/{account.runtime_id}/update-subagent-models",
-                        body={"tierKey": tier},
-                    ),
-                    self._request(
-                        credential, "POST",
-                        f"{API}/cloud-agent/runtimes/{account.runtime_id}/update-effort",
-                        body={"effort": desired_effort},
-                    ),
-                )
-                account.applied_tier = (account.runtime_id, tier)
-                account.applied_effort = (account.runtime_id, desired_effort)
-            elif need_tier:
-                await self._request(
-                    credential, "POST",
-                    f"{API}/cloud-agent/runtimes/{account.runtime_id}/update-subagent-models",
-                    body={"tierKey": tier},
-                )
-                account.applied_tier = (account.runtime_id, tier)
-            elif need_effort:
-                await self._request(
-                    credential, "POST",
-                    f"{API}/cloud-agent/runtimes/{account.runtime_id}/update-effort",
-                    body={"effort": desired_effort},
-                )
-                account.applied_effort = (account.runtime_id, desired_effort)
-        except MioraHTTPError as error:
-            if isinstance(error, MioraLifecycleBusy):
-                raise
-            if error.status == 400 and b"set effort failed" in error.body.lower():
-                # 沙箱运行时状态异常导致写档位失败：清掉本地缓存引用并按软错换号，
-                # 绝不能归为模型不支持而跳过整个 Miora 渠道。
-                account.runtime_id = ""
-                account.applied_tier = ("", "")
-                account.applied_effort = ("", "")
-                raise MioraHTTPError(502, error.body) from error
-            if error.status >= 500:
-                account.runtime_id = ""
-                account.applied_tier = ("", "")
-                account.applied_effort = ("", "")
-            raise
-        except httpx.TimeoutException:
-            account.runtime_id = ""
-            account.applied_tier = ("", "")
-            account.applied_effort = ("", "")
-            raise
         tools = bool(payload.get("tools"))
         handoff = _ToolHandoff(
             tools and payload.get("tool_choice") != "none",
@@ -1207,23 +1250,46 @@ class MioraClient(LazyClients):
         progressed = False
         yielded_visible = False
         finish: Event | None = None
-        async with self._connection(credential, account, endpoint, token) as connection:
-            try:
-                loaded = await self._initialize(connection, session)
-                model_selection = await connection.call(
-                    "session/set_model", {"sessionId": session, "modelId": raw_model}
+        async with AsyncExitStack() as stack:
+            connect_attempt = 0
+            while True:
+                endpoint, token, session = await self._prepare_turn(
+                    credential, account, payload, tier,
                 )
-                if cloud_tools_auto_approved(loaded) or cloud_tools_auto_approved(model_selection):
-                    # 切离 bypassPermissions/acceptEdits；实测沙箱在 default/plan 下仍可能免审
-                    # 执行部分内置工具，因此后文的 fail-closed 云端输出拦截仍是最终防线。
-                    mode = await connection.call("session/set_mode", {
-                        "sessionId": session, "modeId": "default",
-                    })
-                    if cloud_tools_auto_approved(mode):
-                        raise UpstreamProtocolViolation("Miora 未关闭云端工具自动审批")
-            except (UpstreamProtocolViolation, AcpHTTPError):
-                account.runtime_id = ""
-                raise
+                try:
+                    connection = await stack.enter_async_context(
+                        self._connection(credential, account, endpoint, token)
+                    )
+                    loaded = await self._initialize(connection, session)
+                    model_selection = await connection.call(
+                        "session/set_model", {"sessionId": session, "modelId": raw_model}
+                    )
+                    if cloud_tools_auto_approved(loaded) or cloud_tools_auto_approved(
+                        model_selection
+                    ):
+                        # 切离 bypassPermissions/acceptEdits；实测沙箱在 default/plan 下仍可能免审
+                        # 执行部分内置工具，因此后文的 fail-closed 云端输出拦截仍是最终防线。
+                        mode = await connection.call("session/set_mode", {
+                            "sessionId": session, "modeId": "default",
+                        })
+                        if cloud_tools_auto_approved(mode):
+                            raise UpstreamProtocolViolation("Miora 未关闭云端工具自动审批")
+                    break
+                except AcpHTTPError as error:
+                    await stack.aclose()
+                    _reset_runtime(account)
+                    if connect_attempt == 0 and error.status in (502, 503):
+                        connect_attempt = 1
+                        logger.info(
+                            "Miora ACP pre-prompt HTTP %d; retrying once with fresh runtime",
+                            error.status,
+                        )
+                        continue
+                    raise
+                except UpstreamProtocolViolation:
+                    await stack.aclose()
+                    _reset_runtime(account)
+                    raise
             try:
                 async with aclosing(connection.rpc_frames("session/prompt", {
                         "sessionId": session, "prompt": prompt})) as frames:

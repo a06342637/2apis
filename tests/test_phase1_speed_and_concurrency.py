@@ -28,7 +28,8 @@ from src.engine.inflight import InflightGuard
 from src.engine.scheduler import Candidate, Scheduler
 from src.provider.base import Event, EventKind, Model, Quota
 from src.provider.miora import MioraProvider
-from src.provider.miora.client import MioraClient, MioraCloudToolBlocked
+from src.provider.miora.acp import AcpHTTPError
+from src.provider.miora.client import MioraClient, MioraCloudToolBlocked, MioraHTTPError
 from src.provider.miora.credential import MioraCredential
 from src.provider.miora.tools import MioraToolResponseError
 from src.provider.proxy import (
@@ -58,7 +59,7 @@ def _legacy_estimate(text: str) -> float:
 
 def test_phase1_hot_settings_defaults_and_runtime_overrides():
     settings = Settings(app_secret="unit-test-secret-key-0123456789")
-    assert settings.miora_tool_stream_reasoning is True
+    assert settings.miora_tool_stream_reasoning is False
     assert settings.sticky_busy_spillover_enabled is True
     assert HOT_BY_KEY["miora_tool_stream_reasoning"].kind is bool
     assert HOT_BY_KEY["sticky_busy_spillover_enabled"].kind is bool
@@ -67,31 +68,31 @@ def test_phase1_hot_settings_defaults_and_runtime_overrides():
     try:
         apply_schema(db.connect())
         runtime = RuntimeSettings(settings, RuntimeSettingsRepository(db))
-        assert runtime.miora_tool_stream_reasoning is True
+        assert runtime.miora_tool_stream_reasoning is False
         assert runtime.sticky_busy_spillover_enabled is True
 
         runtime.set_many({
-            "miora_tool_stream_reasoning": False,
+            "miora_tool_stream_reasoning": True,
             "sticky_busy_spillover_enabled": False,
         })
-        assert runtime.miora_tool_stream_reasoning is False
+        assert runtime.miora_tool_stream_reasoning is True
         assert runtime.sticky_busy_spillover_enabled is False
 
         runtime.set_many({
             "miora_tool_stream_reasoning": None,
             "sticky_busy_spillover_enabled": None,
         })
-        assert runtime.miora_tool_stream_reasoning is True
+        assert runtime.miora_tool_stream_reasoning is False
         assert runtime.sticky_busy_spillover_enabled is True
     finally:
         db.close()
 
 
 def test_proxy_connection_pool_limits_tuned_for_high_concurrency():
-    assert UPSTREAM_KEEPALIVE_EXPIRY_SECONDS == 25.0
+    assert UPSTREAM_KEEPALIVE_EXPIRY_SECONDS == 4.0
     assert UPSTREAM_MAX_CONNECTIONS == 512
     assert UPSTREAM_MAX_KEEPALIVE_CONNECTIONS == 128
-    assert UPSTREAM_LIMITS.keepalive_expiry == 25.0
+    assert UPSTREAM_LIMITS.keepalive_expiry == 4.0
     assert UPSTREAM_LIMITS.max_connections == 512
     assert UPSTREAM_LIMITS.max_keepalive_connections == 128
 
@@ -523,3 +524,138 @@ async def test_executor_miora_queue_delay_helpers_and_busy_spillover(memory_repo
         assert miora_exec._sticky([c0, c1], set(), ids[0]) is None
         # _miora_ready 经 queue_delay_for 直接筛选出空闲的 c1
         assert [c.credential_id for c in miora_exec._miora_ready([c0, c1], set(), None)] == [ids[1]]
+
+
+async def test_miora_v0179_self_heal_for_fetch_models_503_prepare_and_pre_prompt_502(monkeypatch):
+    """覆盖 v0.1.79 自愈分支：fetch_models 503、set effort/env sync 500、发 prompt 前 502/503。"""
+    cred = MioraCredential(uid="u-heal", access_token="tok", project_id="proj-1")
+
+    # 1. fetch_models: 首次 503 instance is not forwardable → 清 runtime 重试成功
+    client = MioraClient()
+    calls = {"runtime": 0, "connect": 0}
+
+    async def fake_tiers(_cred, _method, _path, **_kw):
+        return []
+
+    async def fake_runtime(_cred, acc):
+        calls["runtime"] += 1
+        acc.runtime_id = f"rt-{calls['runtime']}"
+        return "https://rt.sandbox.cloudstudio.club/acp", "short"
+
+    async def fake_session(_cred, _acc):
+        return "cat-sess"
+
+    loaded_catalog = {
+        "models": {"_meta": {"codebuddy.ai": {"availableModels": [
+            {"id": "deepseek-v4.1-flash", "name": "DS"},
+        ]}}},
+    }
+
+    class CatalogConn:
+        def __init__(self, fail_status: int | None):
+            self.fail_status = fail_status
+
+        async def __aenter__(self):
+            if self.fail_status is not None:
+                raise AcpHTTPError(self.fail_status, b"instance is not forwardable")
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+        async def call(self, method: str, _params: dict):
+            return loaded_catalog if method == "session/load" else {}
+
+    def connect_once_503(*_a, **_kw):
+        calls["connect"] += 1
+        return CatalogConn(503 if calls["connect"] == 1 else None)
+
+    monkeypatch.setattr(client, "_request", fake_tiers)
+    monkeypatch.setattr(client, "_runtime", fake_runtime)
+    monkeypatch.setattr(client, "_session", fake_session)
+    monkeypatch.setattr(client, "_connection", connect_once_503)
+    models = await client.fetch_models(cred)
+    assert [m.id for m in models] == ["deepseek-v4.1-flash"]
+    assert calls["runtime"] == 2
+
+    # 2. fetch_models: 连续两次 503 → 耗尽重试原样抛出
+    monkeypatch.setattr(client, "_connection", lambda *_a, **_kw: CatalogConn(503))
+    with pytest.raises(AcpHTTPError):
+        await client.fetch_models(cred)
+
+    # 3. _prepare_turn: set effort failed 首次自愈成功；runtime env sync failed 两次失败重抛 500
+    client2 = MioraClient()
+    acc2 = client2._account(cred)
+    eff_calls = {"n": 0}
+
+    async def fake_rt2(_cred, acc):
+        acc.runtime_id = f"rt-{eff_calls['n']}"
+        return "https://rt.sandbox.cloudstudio.club/acp", "short"
+
+    async def fake_req_effort(_cred, _method, path, **_kw):
+        if path.endswith("/update-effort"):
+            eff_calls["n"] += 1
+            if eff_calls["n"] == 1:
+                raise MioraHTTPError(400, b'{"message":"set effort failed"}')
+        return {}
+
+    monkeypatch.setattr(client2, "_runtime", fake_rt2)
+    monkeypatch.setattr(client2, "_session", fake_session)
+    monkeypatch.setattr(client2, "_request", fake_req_effort)
+    _ep, _tok, sess = await client2._prepare_turn(cred, acc2, {"messages": []}, "")
+    assert sess == "cat-sess"
+    assert eff_calls["n"] == 2
+
+    async def always_env_sync_500(_cred, _method, path, **_kw):
+        if path.endswith("/update-effort"):
+            raise MioraHTTPError(500, b"Sandbox updated but runtime env sync failed")
+        return {}
+
+    acc2.applied_effort = ("", "")
+    monkeypatch.setattr(client2, "_request", always_env_sync_500)
+    with pytest.raises(MioraHTTPError) as env_err:
+        await client2._prepare_turn(cred, acc2, {"messages": []}, "")
+    assert env_err.value.status == 500
+
+    # 覆盖仅 need_tier 分支（effort 已匹配，仅切换 tier）
+    async def ok_req(_cred, _method, _path, **_kw):
+        return {}
+
+    monkeypatch.setattr(client2, "_request", ok_req)
+    acc2.runtime_id = f"rt-{eff_calls['n']}"
+    acc2.applied_effort = (acc2.runtime_id, "medium")
+    acc2.applied_tier = ("", "")
+    await client2._prepare_turn(cred, acc2, {"messages": []}, "pro")
+    assert acc2.applied_tier == (acc2.runtime_id, "pro")
+
+    # 4. _stream_session_once: 发 prompt 前 502 Bad Gateway 自愈一次成功；连续两次 502 抛出
+    plain_frames = [[
+        _update_frame("agent_message_chunk", "healed reply"),
+        _finish_frame(),
+    ]]
+    client3, cred3 = _setup_miora_client(monkeypatch, plain_frames)
+    monkeypatch.setattr(client3, "_request", ok_req)
+    ok_conn_cls = _fake_acp_connection(plain_frames)
+    pre_calls = {"n": 0}
+
+    def conn_502_then_ok(*_a, **_kw):
+        pre_calls["n"] += 1
+        if pre_calls["n"] == 1:
+            return CatalogConn(502)
+        return ok_conn_cls()
+
+    monkeypatch.setattr(client3, "_connection", conn_502_then_ok)
+    events = [
+        ev async for ev in client3.stream_chat(
+            cred3, {"messages": [{"role": "user", "content": "hi"}]}, "deepseek-v4.1-flash",
+        )
+    ]
+    assert [ev.kind for ev in events] == [EventKind.CONTENT, EventKind.FINISH]
+    assert pre_calls["n"] == 2
+
+    monkeypatch.setattr(client3, "_connection", lambda *_a, **_kw: CatalogConn(502))
+    with pytest.raises(AcpHTTPError):
+        async for _ in client3.stream_chat(
+            cred3, {"messages": [{"role": "user", "content": "hi"}]}, "deepseek-v4.1-flash",
+        ):
+            pass

@@ -129,9 +129,10 @@ class Settings(BaseSettings):
     miora_refresh_skew_hours: int = Field(default=0, ge=0, le=336)
     # Miora 云端工具拦截/工具 JSON 破损时，在未向客户端出帧前自动新开会话纠偏重试次数。
     miora_tool_block_retries: int = Field(default=2, ge=0, le=3)
-    # Miora 带客户端 tools 时实时流式透传模型思考过程（压低首字延迟）；
-    # 正文与工具 JSON 仍完整校验后下发，关闭可秒级回退整轮缓冲。
-    miora_tool_stream_reasoning: bool = True
+    # Miora 带客户端 tools 时是否实时流式透传模型思考过程（默认关：
+    # 上游带 tools 回合高频在思考后返回 stop_reason=refusal，提前吐出思考会
+    # 阻断网关自动重试与换号自愈；需要极限首字时可在管理台按需热开）。
+    miora_tool_stream_reasoning: bool = False
     # 小浣熊首次导入后自动领取桌面端 / 移动端新人积分（幂等，各 3000 分）。
     raccoon_auto_claim_points_on_import: bool = True
     # 小浣熊后台自动续签（仅在配置外部续签服务或凭证含账号密码时生效）。

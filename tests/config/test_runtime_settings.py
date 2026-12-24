@@ -575,7 +575,7 @@ def test_every_hot_setting_is_read_lazily_not_baked_at_startup(admin_app):
         "miora_auto_refresh_enabled": False,
         "miora_refresh_skew_hours": 48,
         "miora_tool_block_retries": 3,
-        "miora_tool_stream_reasoning": False,
+        "miora_tool_stream_reasoning": True,
         "sticky_busy_spillover_enabled": False,
         "growth_interval_minutes": 9,
         "activity_report_enabled": True,
@@ -593,7 +593,7 @@ def test_every_hot_setting_is_read_lazily_not_baked_at_startup(admin_app):
     # 调度器与粘性 TTL
     assert deps.affinity.ttl_seconds == 99
     assert deps.sticky_busy_spillover_enabled() is False
-    assert app.state.services.registry["miora"].client._tool_stream_reasoning() is False  # noqa: SLF001
+    assert app.state.services.registry["miora"].client._tool_stream_reasoning() is True  # noqa: SLF001
     assert deps.scheduler.routing_mode == "balanced"
     assert deps.scheduler.token_expiry_priority_seconds == 48 * 3600
     # 聊天节流器：CB/TRAE 共享同一个 Pacer 实例，但按凭证分桶、桶内允许并发
