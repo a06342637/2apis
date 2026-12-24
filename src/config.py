@@ -129,6 +129,9 @@ class Settings(BaseSettings):
     miora_refresh_skew_hours: int = Field(default=0, ge=0, le=336)
     # Miora 云端工具拦截/工具 JSON 破损时，在未向客户端出帧前自动新开会话纠偏重试次数。
     miora_tool_block_retries: int = Field(default=2, ge=0, le=3)
+    # Miora 带客户端 tools 时实时流式透传模型思考过程（压低首字延迟）；
+    # 正文与工具 JSON 仍完整校验后下发，关闭可秒级回退整轮缓冲。
+    miora_tool_stream_reasoning: bool = True
     # 小浣熊首次导入后自动领取桌面端 / 移动端新人积分（幂等，各 3000 分）。
     raccoon_auto_claim_points_on_import: bool = True
     # 小浣熊后台自动续签（仅在配置外部续签服务或凭证含账号密码时生效）。
@@ -597,6 +600,9 @@ class Settings(BaseSettings):
     # 避免把单账号打进上游限流/封号；0 = 不限。租约在请求结束后释放，另有
     # 600s TTL 兜底（见 src/engine/inflight.py）。
     max_inflight_per_credential: int = 0
+    # 粘性账号忙碌时自动溢出到空闲账号（多代理/子智能体并发防撞锁）：
+    # 原号空闲仍粘原号吃前缀缓存；原号正在途且池内有空闲号时 0 排队分流。
+    sticky_busy_spillover_enabled: bool = True
     # 上下文压缩：按模型目录里的输入上限裁剪过长对话，避免撞上游硬
     # 限制（CodeBuddy 11115 prompt is too long）。enabled=false 完全关闭；
     # 目录里查不到上限的模型不受影响（宁可不裁剪也不猜一个数字去砍上下文）。

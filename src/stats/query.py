@@ -516,6 +516,9 @@ class StatsQuery:
     def _where(*, username: str | None = None, provider: str | None = None,
                model: str | None = None, credential_id: str | None = None,
                ok: int | None = None,
+               api_key_id: str | None = None,
+               error_type: str | None = None,
+               group_id: str | None = None,
                since: int | None = None, since_col: str = "ts",
                until: int | None = None, until_col: str = "ts",
                before: int | None = None, before_col: str = "rowid",
@@ -530,6 +533,7 @@ class StatsQuery:
         与 90 天时间窗无关，故与 `until` 分开、各用一列。
 
         `ok`：只看成功（1）或只看失败（0）的明细。`None` = 不限制（历史行为）。
+        `api_key_id` / `error_type` / `group_id`：请求明细组合筛选（`AND` 语义）。
         """
         clauses: list[str] = []
         params: list[Any] = []
@@ -548,6 +552,17 @@ class StatsQuery:
         if ok is not None:
             clauses.append(f"{alias}ok = ?")
             params.append(ok)
+        if api_key_id is not None:
+            clauses.append(f"{alias}api_key_id = ?")
+            params.append(api_key_id)
+        if error_type is not None:
+            clauses.append(f"{alias}error_type = ?")
+            params.append(error_type)
+        if group_id is not None:
+            clauses.append(
+                f"EXISTS (SELECT 1 FROM json_each({alias}group_attribution) "
+                "WHERE json_extract(value, '$.id') = ?)")
+            params.append(group_id)
         if since is not None:
             clauses.append(f"{alias}{since_col} >= ?")
             params.append(since)
@@ -1030,6 +1045,120 @@ class StatsQuery:
         return 0 if METRIC_KINDS.get(metric) in ("sum_requests", "sum_tokens") else None
 
 
+    def _events_summary(self, where: str, params: list[Any]) -> dict[str, Any]:
+        """筛选命中范围的聚合汇总（直接读明细表，按每次上游尝试逐条记账）。"""
+        row = self._one(
+            f"""
+            SELECT COUNT(*) AS requests,
+                   COALESCE(SUM(e.ok), 0) AS ok_count,
+                   COALESCE(SUM(CASE WHEN e.ok = 0 THEN 1 ELSE 0 END), 0) AS failed_count,
+                   COALESCE(SUM(e.input_tokens), 0) AS input_tokens,
+                   COALESCE(SUM(e.output_tokens), 0) AS output_tokens,
+                   COALESCE(SUM(CASE WHEN e.cached_tokens IS NOT NULL
+                                     THEN e.cached_tokens ELSE 0 END), 0) AS cached_tokens,
+                   COALESCE(SUM(CASE WHEN e.cached_tokens IS NOT NULL
+                                     THEN 1 ELSE 0 END), 0) AS cached_known,
+                   COALESCE(SUM(CASE WHEN e.cost_cny IS NOT NULL
+                                     THEN e.cost_cny ELSE 0 END), 0) AS cost_cny_sum,
+                   COALESCE(SUM(CASE WHEN e.cost_cny IS NOT NULL
+                                     THEN 1 ELSE 0 END), 0) AS cost_known,
+                   COALESCE(SUM(CASE WHEN e.ok = 1 AND e.latency_ms IS NOT NULL
+                                     THEN e.latency_ms ELSE 0 END), 0) AS latency_sum,
+                   COALESCE(SUM(CASE WHEN e.ok = 1 AND e.latency_ms IS NOT NULL
+                                     THEN 1 ELSE 0 END), 0) AS latency_known,
+                   COALESCE(SUM(CASE WHEN e.ok = 1 AND e.ttfb_ms IS NOT NULL
+                                     THEN e.ttfb_ms ELSE 0 END), 0) AS ttfb_sum,
+                   COALESCE(SUM(CASE WHEN e.ok = 1 AND e.ttfb_ms IS NOT NULL
+                                     THEN 1 ELSE 0 END), 0) AS ttfb_known
+            FROM usage_events e {where}
+            """, params)
+        requests = int(row["requests"] or 0)
+        ok_count = int(row["ok_count"] or 0)
+        failed_count = int(row["failed_count"] or 0)
+        return {
+            "requests": requests,
+            "ok_count": ok_count,
+            "failed_count": failed_count,
+            "success_rate": round(ok_count / requests, 4) if requests else None,
+            "input_tokens": int(row["input_tokens"] or 0),
+            "output_tokens": int(row["output_tokens"] or 0),
+            "cached_tokens": int(row["cached_tokens"] or 0) if row["cached_known"] else None,
+            "cost_cny": round(float(row["cost_cny_sum"]), 6) if row["cost_known"] else None,
+            "avg_latency_ms": (round(row["latency_sum"] / row["latency_known"])
+                               if row["latency_known"] else None),
+            "avg_ttfb_ms": (round(row["ttfb_sum"] / row["ttfb_known"])
+                            if row["ttfb_known"] else None),
+        }
+
+    def filter_options(self, *, username: str | None = None,
+                       since: int | None = None,
+                       until: int | None = None) -> dict[str, Any]:
+        """明细筛选下拉候选项：按时间窗与权限作用域返回渠道、API Key、分组、模型与错误类型。"""
+        where, params = self._where(username=username, since=since, until=until)
+        providers = [
+            row["provider"] for row in self._all(
+                f"SELECT DISTINCT provider FROM usage_events {where} ORDER BY provider",
+                params)
+            if row["provider"]
+        ]
+        models = [
+            row["model"] for row in self._all(
+                f"SELECT DISTINCT model FROM usage_events {where} ORDER BY model",
+                params)
+            if row["model"]
+        ]
+        err_where = (f"{where} AND error_type IS NOT NULL"
+                     if where else "WHERE error_type IS NOT NULL")
+        error_types = [
+            row["error_type"] for row in self._all(
+                f"SELECT DISTINCT error_type FROM usage_events {err_where} ORDER BY error_type",
+                params)
+            if row["error_type"]
+        ]
+        key_rows = (
+            self._all("SELECT id, name, preview FROM api_keys ORDER BY name, id")
+            if username is None
+            else self._all(
+                "SELECT id, name, preview FROM api_keys WHERE username = ? ORDER BY name, id",
+                [username])
+        )
+        keys_by_id: dict[str, dict[str, str]] = {
+            row["id"]: {"id": row["id"], "name": row["name"] or "", "preview": row["preview"] or ""}
+            for row in key_rows
+        }
+        key_where = (f"{where} AND api_key_id IS NOT NULL"
+                     if where else "WHERE api_key_id IS NOT NULL")
+        for row in self._all(
+                f"SELECT DISTINCT api_key_id FROM usage_events {key_where} ORDER BY api_key_id",
+                params):
+            kid = row["api_key_id"]
+            if kid and kid not in keys_by_id:
+                keys_by_id[kid] = {"id": kid, "name": "", "preview": kid[:12]}
+        groups_by_id: dict[str, str] = {}
+        if username is None:
+            for row in self._all("SELECT id, name FROM credential_groups ORDER BY name, id"):
+                groups_by_id[row["id"]] = row["name"] or row["id"]
+        grp_where = (f"{where} AND group_attribution IS NOT NULL"
+                     if where else "WHERE group_attribution IS NOT NULL")
+        for row in self._all(
+                f"SELECT DISTINCT group_attribution FROM usage_events {grp_where}",
+                params):
+            for group in decode_group_attribution(row["group_attribution"]) or ():
+                groups_by_id.setdefault(group["id"], group["name"])
+        return {
+            "providers": providers,
+            "models": models,
+            "error_types": error_types,
+            "api_keys": sorted(
+                keys_by_id.values(),
+                key=lambda item: (item["name"].lower(), item["id"]),
+            ),
+            "groups": sorted(
+                [{"id": gid, "name": name} for gid, name in groups_by_id.items()],
+                key=lambda item: (item["name"].lower(), item["id"]),
+            ),
+        }
+
     def events(self, *, username: str | None = None, since: int | None = None,
                until: int | None = None,
                before: int | None = None, limit: int = 50,
@@ -1037,7 +1166,10 @@ class StatsQuery:
                order: str | None = None, offset: int = 0,
                provider: str | None = None, model: str | None = None,
                credential_id: str | None = None,
-               ok: int | None = None) -> dict[str, Any]:
+               ok: int | None = None,
+               api_key_id: str | None = None,
+               error_type: str | None = None,
+               group_id: str | None = None) -> dict[str, Any]:
         """逐请求明细（默认新→旧，rowid 游标分页）。明细仅保留 90 天。
 
         **两种分页模式**：
@@ -1051,11 +1183,9 @@ class StatsQuery:
         之所以分两套：任意列排序与「rowid 游标」不兼容（游标只在按 rowid 走时
         成立）。明细只留 90 天，offset 的深翻页成本可接受。
 
-        `provider` / `model` / `credential_id`：钻取过滤（分组表点行 → 只看该
-        渠道/模型/凭证的明细）。三者独立、可叠加，`AND` 语义。
-
-        `ok`：只看成功（1）/ 只看失败（0）的明细。失败归因卡片点行即带 `ok=0`
-        下钻——否则「失败 12 次」点进去会看到同一组的成功记录，对不上账。
+        `provider` / `model` / `credential_id` / `api_key_id` / `error_type` /
+        `group_id` / `ok`：明细组合过滤，全部独立、可叠加，`AND` 语义；任一条件
+        生效时同步返回 `summary`（当前筛选命中范围的聚合汇总）。
 
         `tps` / `tps_visible`：逐请求速度（tok/s，总产出 / 正文）。规则与分组表
         同一套（`_routed_guard`），但**只在路由口径成立时给值**：逐行没有相邻
@@ -1077,10 +1207,15 @@ class StatsQuery:
             "e.reasoning_tokens, e.cached_tokens, e.credit, e.credit_estimated, "
             "e.cost_usd, e.cost_cny, e.latency_ms, "
             f"e.ttfb_ms, e.request_id, {_ROW_SPEED_VISIBLE} AS tps_visible, "
-            f"{_ROW_SPEED_TOTAL} AS tps, {name_expr} AS credential_name, e.group_attribution"
+            f"{_ROW_SPEED_TOTAL} AS tps, {name_expr} AS credential_name, e.group_attribution, "
+            "e.api_key_id, NULLIF(k.name, '') AS api_key_name, k.preview AS api_key_preview"
         )
-        filters = {"provider": provider, "model": model, "credential_id": credential_id,
-                   "ok": ok}
+        filters = {
+            "provider": provider, "model": model, "credential_id": credential_id,
+            "ok": ok, "api_key_id": api_key_id, "error_type": error_type,
+            "group_id": group_id,
+        }
+        has_filter = any(value is not None for value in filters.values())
         if cursor_mode:
             where, params = self._where(username=username, since=since, until=until,
                                         before=before, alias="e.", **filters)
@@ -1089,26 +1224,36 @@ class StatsQuery:
                 SELECT {columns}
                 FROM usage_events e
                 LEFT JOIN credentials c ON c.id = e.credential_id
+                LEFT JOIN api_keys k ON k.id = e.api_key_id
                 {where}
                 ORDER BY {clause} LIMIT ?
                 """, [*params, limit + 1])
             has_more = len(rows) > limit
             page = rows[:limit]
+            summary = None
+            if has_filter:
+                s_where, s_params = self._where(username=username, since=since, until=until,
+                                                alias="e.", **filters)
+                summary = self._events_summary(s_where, s_params)
             return {
                 "events": [self._event_row(row) for row in page],
                 "next_before": page[-1]["rowid"] if has_more and page else None,
                 "total": None,
+                "summary": summary,
             }
         # offset 模式：before 不参与（游标语义仅对 rowid 降序成立）
         where, params = self._where(username=username, since=since, until=until,
                                     alias="e.", **filters)
-        total = self._one(
-            f"SELECT COUNT(*) AS n FROM usage_events e {where}", params)["n"]
+        summary = self._events_summary(where, params) if has_filter else None
+        total = (summary["requests"] if summary is not None
+                 else int(self._one(
+                     f"SELECT COUNT(*) AS n FROM usage_events e {where}", params)["n"]))
         rows = self._all(
             f"""
             SELECT {columns}
             FROM usage_events e
             LEFT JOIN credentials c ON c.id = e.credential_id
+            LEFT JOIN api_keys k ON k.id = e.api_key_id
             {where}
             ORDER BY {clause} LIMIT ? OFFSET ?
             """, [*params, limit, max(0, offset)])
@@ -1116,6 +1261,7 @@ class StatsQuery:
             "events": [self._event_row(row) for row in rows],
             "next_before": None,
             "total": int(total),
+            "summary": summary,
         }
 
     @staticmethod
@@ -1130,6 +1276,9 @@ class StatsQuery:
                       provider: str | None = None, model: str | None = None,
                       credential_id: str | None = None,
                       ok: int | None = None,
+                      api_key_id: str | None = None,
+                      error_type: str | None = None,
+                      group_id: str | None = None,
                       limit: int = EXPORT_MAX_ROWS) -> list[dict[str, Any]]:
         """导出用明细（旧→新，按 rowid 升序），最多 `limit + 1` 条。
 
@@ -1137,11 +1286,12 @@ class StatsQuery:
         分页、不带 `rowid` 语义。多取一条供调用方判断是否被截断（超上限时明确
         告知用户「收窄条件」，而不是静默给一份不全的文件）。
 
-        `ok`：与 `events()` 同义（失败归因下钻后导出，导出的就该是同一批失败）。
+        `ok` / `api_key_id` / `error_type` / `group_id`：与 `events()` 同口径。
         """
         where, params = self._where(
             username=username, since=since, until=until, alias="e.",
-            provider=provider, model=model, credential_id=credential_id, ok=ok)
+            provider=provider, model=model, credential_id=credential_id, ok=ok,
+            api_key_id=api_key_id, error_type=error_type, group_id=group_id)
         name_expr = ("NULLIF(c.nickname, '')" if include_credential_name else "NULL")
         rows = self._all(
             f"""

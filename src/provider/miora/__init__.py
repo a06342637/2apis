@@ -32,6 +32,7 @@ class MioraProvider:
     media_auto: Any | None = None
     reload_credential: CredentialReader | None = None
     before_inference: Callable[[], None] | None = None
+    _identity_by_cred: dict[str, str] = field(default_factory=dict, init=False)
     id: str = "miora"
 
     def __post_init__(self) -> None:
@@ -55,14 +56,32 @@ class MioraProvider:
     def disabled_reason(self, body: bytes) -> str:
         return "Miora 账号已被冻结" if is_frozen_body(body) else ""
 
-    def queue_delay(self, credential_data: dict) -> float | None:
-        """纯本地容量快照；相同账号的项目别名仍共享运行时锁。"""
-        identity = self.login_identity(credential_data)
+    def _queue_delay_for_identity(self, identity: str) -> float | None:
         if isinstance(self.client, MioraClient):
             lock = self.client._identity_locks.get(identity)
             if lock is not None and lock.locked():
                 return None
         return self.pacer.minimum_wait(identity) if isinstance(self.pacer, Pacer) else 0.0
+
+    def queue_delay(self, credential_data: dict) -> float | None:
+        """纯本地容量快照；相同账号的项目别名仍共享运行时锁。"""
+        return self._queue_delay_for_identity(self.login_identity(credential_data))
+
+    def queue_delay_for(
+        self,
+        credential_id: str,
+        load_data: Callable[[str], dict | None],
+    ) -> float | None:
+        """按 credential_id 查本地等待；缓存 uid 避免每次选号对全池查库与 Fernet 解密。"""
+        identity = self._identity_by_cred.get(credential_id)
+        if identity is None:
+            data = load_data(credential_id)
+            if data is None:
+                return None
+            identity = self.login_identity(data)
+            if identity:
+                self._identity_by_cred[credential_id] = identity
+        return self._queue_delay_for_identity(identity)
 
     async def refresh(self, credential_data: dict) -> dict:
         """仅 RefreshTask 持凭证编辑锁调用；调用者须先落盘轮转票据。"""

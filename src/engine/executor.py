@@ -189,6 +189,10 @@ CONTENT_REJECTION_CODES = frozenset({11128, 81011})
 _CONTENT_REJECTION_CODE_RE = re.compile(
     r"(?<!\d)(?:" + "|".join(str(code) for code in sorted(CONTENT_REJECTION_CODES))
     + r")(?!\d)")
+# 绑定分组内仍保留会话亲和的渠道：Miora 的工具上下文按账号隔离，
+# 小浣熊前缀缓存按账号隔离（不保留会在长对话中逐轮换号击穿缓存）；
+# 多子智能体并发撞号时由 `_sticky` 的忙碌秒溢出分流至空闲号。
+_BOUND_STICKY_PROVIDERS = frozenset({"miora", "raccoon"})
 
 
 @dataclass
@@ -412,6 +416,9 @@ class ExecutorDeps:
     # 会话粘性（ConversationAffinity）；None 表示关闭。对话进行中固定用原
     # 凭证，出错才轮换，成功后重新粘定实际服务的凭证
     affinity: Any | None = None
+    # 粘性账号忙碌时自动溢出到空闲账号（多代理/子智能体并发防撞锁）。
+    # 默认 False 保持独立单测语义；main.py 装配绑定 runtime（默认 True，可热更）。
+    sticky_busy_spillover_enabled: Any = False
     # 截断续写上限：上游 finish_reason=length 时同凭证续写，最多该次数；
     # 0 关闭。续写在事件流包装器内完成，不参与凭证轮换
     max_auto_continues: int = 0
@@ -541,6 +548,7 @@ class _CandidateSnapshot:
     upstream_models: dict[str, str] = field(default_factory=dict)
     credit_rates: dict[str, float | None] = field(default_factory=dict)
     excluded: dict[str, _LocalPenalty] = field(default_factory=dict)
+    spilled_from: str | None = None
 
     def all_rows(self, providers: Iterable[str] | None = None, *,
                  selectable_only: bool = False) -> list[Candidate]:
@@ -633,6 +641,7 @@ _candidate_scope: ContextVar[_CandidateSnapshot | None] = ContextVar(
 class Executor:
     def __init__(self, deps: ExecutorDeps) -> None:
         self._deps = deps
+        self._sticky_busy_spillover = live(deps.sticky_busy_spillover_enabled)
         # 流式超时的时钟：默认真实单调钟，测试可换成假时钟以精确断言
         # 「只有数据事件重置计时」而不必真的等满窗口（见 test_executor_stream_timeout）
         self._clock = time.monotonic
@@ -722,7 +731,6 @@ class Executor:
                 candidates = self._selectable(scope.all_rows(("miora",)), target, now, scope)
                 guard = self._deps.half_open
                 inflight = self._deps.inflight
-                delay_for = getattr(self._deps.providers.get("miora"), "queue_delay", None)
                 for candidate in candidates:
                     if inflight is not None and inflight.count(candidate.credential_id) > 0:
                         continue
@@ -730,11 +738,9 @@ class Executor:
                         key = self._half_open_key(candidate, target, now)
                         if key is not None and guard.acquired(key):
                             continue
-                    if delay_for is not None:
-                        data = self._safe_credential_data(candidate.credential_id)
-                        delay = None if data is None else delay_for(data)
-                        if delay is None or delay > 0:
-                            continue
+                    delay = self._miora_queue_delay(candidate.credential_id)
+                    if delay is None or delay > 0:
+                        continue
                     return True
             return False
 
@@ -1771,8 +1777,12 @@ class Executor:
                         credential_id,
                         model=self._model_scope(provider_id, target.model, credential_id))
                     self._confirm_probe(credential_id)
-                    self._remember(request, state.username, credential_id,
-                                   keep_existing=last_kind in STICKY_KEEP_KINDS)
+                    self._remember(
+                        request, state.username, credential_id,
+                        keep_existing=(
+                            last_kind in STICKY_KEEP_KINDS
+                            or self._was_spilled(state.affinity_id, credential_id)
+                        ))
                     truncated = not state.saw_finish
                     abnormal_finish = _abnormal_finish_reason(state.finish_reason)
                     if truncated:
@@ -2763,8 +2773,12 @@ class Executor:
                         credential_id,
                         model=self._model_scope(provider_id, target.model, credential_id))
                     self._confirm_probe(credential_id)
-                    self._remember(request, username, credential_id,
-                                   keep_existing=last_kind in STICKY_KEEP_KINDS)
+                    self._remember(
+                        request, username, credential_id,
+                        keep_existing=(
+                            last_kind in STICKY_KEEP_KINDS
+                            or self._was_spilled(affinity_id, credential_id)
+                        ))
                     usage = result.get("usage") or {}
                     # credit 不在对外响应里（客户端不需要，见 compat 出口），
                     # 但统计要记：从 USAGE 事件取，非流式路径否则会整条漏掉。
@@ -2999,6 +3013,40 @@ class Executor:
         await asyncio.sleep(remaining)
         return retry_id
 
+    @staticmethod
+    def _was_spilled(affinity_id: str | None, credential_id: str) -> bool:
+        """本次请求是否因粘性账号忙碌溢出至其他空闲账号：是则保住主会话原粘性。"""
+        scope = _candidate_scope.get()
+        return (
+            scope is not None
+            and affinity_id is not None
+            and scope.spilled_from == affinity_id
+            and credential_id != affinity_id
+        )
+
+    def _miora_queue_delay(self, credential_id: str) -> float | None:
+        """查询 Miora 凭证本地排队等待（优先走内存 uid 缓存，避免全池查库与 Fernet 解密）。"""
+        provider = self._deps.providers.get("miora")
+        if provider is None:
+            return 0.0
+        delay_by_id = getattr(provider, "queue_delay_for", None)
+        if delay_by_id is not None:
+            return delay_by_id(credential_id, self._safe_credential_data)
+        delay_for = getattr(provider, "queue_delay", None)
+        if delay_for is None:
+            return 0.0
+        data = self._safe_credential_data(credential_id)
+        return delay_for(data) if data is not None else None
+
+    def _candidate_busy(self, candidate: Candidate) -> bool:
+        """凭证当前是否有在途请求或 Miora 本地排队延迟（忙碌溢出判据）。"""
+        if candidate.inflight > 0:
+            return True
+        if candidate.provider == "miora":
+            delay = self._miora_queue_delay(candidate.credential_id)
+            return delay is None or delay > 0
+        return False
+
     def _sticky(self, candidates: list, tried: set[str],
                 affinity_id: str | None) -> str | None:
         """会话粘性：指纹命中的凭证仍可选时直接复用，不参与排序。
@@ -3010,6 +3058,11 @@ class Executor:
         手动 pin 优先于粘性（PROPOSAL §3.3「手动 pin 优先 → 过滤 healthy →
         到期积分」）：管理员显式指定了凭证时，粘性不得把它顶掉，否则"指定"
         在对话中途失效且无处可见。
+
+        开启「忙碌秒溢出」（`sticky_busy_spillover_enabled`）时：若粘性账号
+        当前正在途忙碌（如 dsh 并行子智能体撞号）且候选池内存在其他空闲可用
+        账号，立即放弃本次粘性并记录 `scope.spilled_from`，由常规调度 0 排队
+        分流至空闲账号，成功后保留原主会话粘性。
 
         入参 candidates 已由 `_select` 按模型作用域过滤过，这里不再重查
         模型级冷却——传归一模型名进来会与按上游原始名登记的冷却表对不上。
@@ -3024,6 +3077,19 @@ class Executor:
         match = next((c for c in candidates if c.credential_id == affinity_id), None)
         if match is None or not match.is_selectable(now):
             return None
+        if bool(self._sticky_busy_spillover()) and self._candidate_busy(match):
+            has_idle = any(
+                c.credential_id != affinity_id
+                and c.credential_id not in tried
+                and c.is_selectable(now)
+                and not self._candidate_busy(c)
+                for c in candidates
+            )
+            if has_idle:
+                scope = _candidate_scope.get()
+                if scope is not None:
+                    scope.spilled_from = affinity_id
+                return None
         return affinity_id
 
     def _registered(self, target: ModelTarget) -> list[str]:
@@ -3310,8 +3376,14 @@ class Executor:
             if miora_pool and any(c.pinned and c.credential_id not in tried for c in ready):
                 credential_id = self._deps.scheduler.select(ready, tried, now)
             elif scope is not None and scope.bound:
-                # Miora 的工具上下文按账号隔离；合法会话亲和不能被集合轮询打散。
-                credential_id = (self._sticky(ready, tried, affinity_id) if miora_pool else None)
+                # 绑定分组内 Miora 与小浣熊保留合法会话亲和（保工具上下文与前缀缓存）；
+                # 多代理并行撞号时由 `_sticky` 的忙碌秒溢出自动分流至空闲账号。
+                sticky_bound = all(
+                    candidate.provider in _BOUND_STICKY_PROVIDERS for candidate in pool
+                )
+                credential_id = (
+                    self._sticky(ready, tried, affinity_id) if sticky_bound else None
+                )
                 credential_id = credential_id or self._deps.scheduler.select(
                     ready, tried, now, round_robin=True)
             else:
@@ -3344,13 +3416,14 @@ class Executor:
         if (not eligible or any(candidate.pinned for candidate in eligible)
                 or self._sticky(usable, tried, affinity_id)):
             return usable
-        delay_for = getattr(self._deps.providers.get("miora"), "queue_delay", None)
-        if delay_for is None:
+        provider = self._deps.providers.get("miora")
+        if (getattr(provider, "queue_delay_for", None) is None
+                and getattr(provider, "queue_delay", None) is None):
             return usable
-        delays: dict[str, float | None] = {}
-        for candidate in eligible:
-            data = self._safe_credential_data(candidate.credential_id)
-            delays[candidate.credential_id] = delay_for(data) if data is not None else None
+        delays = {
+            candidate.credential_id: self._miora_queue_delay(candidate.credential_id)
+            for candidate in eligible
+        }
         shortest = min((delay for delay in delays.values() if delay is not None), default=None)
         if shortest is None:
             # 全池在途已满：沿用负载排序，有界等待，不把忙碌账号判为失效。

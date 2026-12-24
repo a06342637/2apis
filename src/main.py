@@ -652,6 +652,7 @@ def build_app(settings: Settings | None = None, *, providers: dict | None = None
                 host=_miora_endpoint(config),
                 proxy=proxies.get("miora"),
                 tool_block_retries=lambda: runtime.miora_tool_block_retries,
+                tool_stream_reasoning=lambda: runtime.miora_tool_stream_reasoning,
             ),
             pacer=miora_pacer),
         "officeace": OfficeAceProvider(
@@ -774,6 +775,8 @@ def build_app(settings: Settings | None = None, *, providers: dict | None = None
                                          runtime.short_cooldown_wait_seconds),
                                      affinity=ConversationAffinity(
                                          ttl_seconds=lambda: runtime.conversation_sticky_seconds),
+                                     sticky_busy_spillover_enabled=lambda: (
+                                         runtime.sticky_busy_spillover_enabled),
                                      upstream_model_name=lambda provider_id, model_name: (
                                          model_aliases.get(provider_id, {}).get(
                                              model_name.lower(), model_name)

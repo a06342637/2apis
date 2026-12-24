@@ -9,6 +9,7 @@ import {
   useStatsByCredential,
   useStatsEventStream,
   useStatsEvents,
+  useStatsFilterOptions,
   useStatsModelTimeline,
   useStatsOverview,
   useStatsPercentileTimeline,
@@ -20,6 +21,7 @@ import { PageHeader } from "../components/PageHeader";
 import { PageSkeleton } from "../components/PageSkeleton";
 import { chartProviders, hasData } from "../components/UsageChart";
 import { providerLabel } from "../api/providers";
+import { usageErrorLabel } from "../api/display";
 import { api } from "../api/client";
 import { buildCustomRange, toLocalInput } from "../lib/customRange";
 import type { StatsEventFilters, UsageEventRow } from "../api/types";
@@ -112,11 +114,21 @@ function StatsContent() {
   // 文案矛盾，又会在用户逐字编辑输入框时反复触发无时间窗的全表扫描。
   const rangeReady = !customInvalid;
 
+  const eventFilters: StatsEventFilters & { ok?: number } = {
+    provider: drill.provider,
+    model: drill.model,
+    credential_id: drill.credential_id,
+    api_key_id: drill.api_key_id,
+    error_type: drill.error_type,
+    group_id: drill.group_id,
+    ok: drill.ok,
+  };
+  const filterOptions = useStatsFilterOptions(
+    drill.username, effectiveSince, effectiveUntil, rangeReady, session.username);
   const events = useStatsEvents(
     drill.username, effectiveSince, effectiveUntil, eventBefore, pageSize,
     eventSort.sort, eventSort.order, eventOffset,
-    { provider: drill.provider, model: drill.model,
-      credential_id: drill.credential_id, ok: drill.ok },
+    eventFilters,
     rangeReady, session.username);
   const eventRows = events.data?.events ?? [];
   // 实时流：只保留最近 50 条（新→旧）。缓冲由前端自己管：页面长时间开着时
@@ -124,8 +136,7 @@ function StatsContent() {
   const liveStatus = useStatsEventStream({
     enabled: live,
     username: drill.username,
-    filters: { provider: drill.provider, model: drill.model,
-               credential_id: drill.credential_id, ok: drill.ok },
+    filters: eventFilters,
     onEvent: (row) => {
       setLiveRows((prev) => [row, ...prev].slice(0, LIVE_MAX_ROWS));
     },
@@ -204,9 +215,19 @@ function StatsContent() {
   const drillLabels: string[] = [];
   if (drill.username) drillLabels.push(`用户：${drill.username}`);
   if (drill.provider) drillLabels.push(`渠道：${providerLabel(drill.provider)}`);
+  if (drill.api_key_id) {
+    const matchedKey = filterOptions.data?.api_keys.find((item) => item.id === drill.api_key_id);
+    const keyLabel = matchedKey?.name || matchedKey?.preview || drill.api_key_id.slice(0, 12);
+    drillLabels.push(`Key：${keyLabel}`);
+  }
+  if (drill.group_id) {
+    const matchedGroup = filterOptions.data?.groups.find((item) => item.id === drill.group_id);
+    drillLabels.push(`分组：${matchedGroup?.name ?? drill.group_id.slice(0, 12)}`);
+  }
   if (drill.model) drillLabels.push(`模型：${drill.model}`);
   if (drill.credential_id) drillLabels.push(`凭证：${drill.credential_id.slice(0, 12)}`);
   if (drill.ok !== undefined) drillLabels.push(drill.ok === 0 ? "只看失败" : "只看成功");
+  if (drill.error_type) drillLabels.push(`错误：${usageErrorLabel(drill.error_type)}`);
 
   const exportCsv = async () => {
     if (!rangeReady) return;
@@ -216,8 +237,7 @@ function StatsContent() {
       const { blob, rowCount, truncated } = await api.statsEventsCsv(
         drill.username, effectiveSince, effectiveUntil,
         // `ok` 由 client 展开进 query（类型层面额外属性）
-        { provider: drill.provider, model: drill.model,
-          credential_id: drill.credential_id, ok: drill.ok } as StatsEventFilters);
+        eventFilters as StatsEventFilters);
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement("a");
       anchor.href = url;
@@ -353,6 +373,11 @@ function StatsContent() {
         exporting={exporting}
         exportCsv={exportCsv}
         exportNotice={exportNotice}
+        drill={drill}
+        filterOptions={filterOptions.data}
+        fallbackProviders={(byProvider.data?.providers ?? []).map((item) => item.provider)}
+        filteredSummary={events.data?.summary}
+        onFilterPatch={applyDrill}
         drillLabels={drillLabels}
         clearDrill={clearDrill}
         liveStatus={liveStatus}

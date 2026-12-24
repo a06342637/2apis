@@ -211,6 +211,11 @@ HOT_SETTINGS: tuple[HotSetting, ...] = (
     HotSetting("conversation_sticky_seconds", int, "会话粘性 TTL（秒）",
                "同一对话的多轮请求固定用同一凭证；≤0 关闭粘性。",
                group="affinity"),
+    HotSetting("sticky_busy_spillover_enabled", bool, "粘性账号忙碌时自动溢出空闲号",
+               "多代理/子智能体并发撞到同一粘性账号时，若该账号当前正在途且池内存在"
+               "空闲账号，立即分流至空闲账号实现 0 排队（主会话粘性保留不被覆盖）；"
+               "原账号空闲时仍继续粘定以保前缀缓存。关闭则严格等待原粘性账号。",
+               group="affinity"),
     HotSetting("max_inflight_per_credential", int, "单账号在途上限",
                "同一凭证的并发请求达到该值后不再参与选号，避免把单账号打进上游"
                "限流/封号（跨渠道全局生效）。0 = 不限。租约在请求结束后释放，"
@@ -340,6 +345,12 @@ HOT_SETTINGS: tuple[HotSetting, ...] = (
                "自动新开会话附加纠偏提示的重试次数（默认 2，可设 0–3；0 关闭）。"
                "绝不放宽云端输出拦截，也不影响同轮自愈与正常客户端工具调用。",
                minimum=0, maximum=3, group="miora_throttle"),
+    HotSetting("miora_tool_stream_reasoning", bool, "Miora 工具对话流式透传思考",
+               "带客户端 tools 的请求实时流式透传模型思考过程（首字延迟可从整轮耗时降至数秒）；"
+               "正文与工具 JSON 仍完整校验后再下发，绝不泄露半包工具字段。"
+               "若已透传思考后该轮工具格式异常，将直接返回错误由客户端重试；"
+               "关闭则立刻回退整轮缓冲模式。",
+               group="miora_throttle"),
     HotSetting("miora_chat_min_interval", float, "Miora 聊天最小间隔（秒）",
                "同账号请求起点至少相隔此秒数，并向上小幅抖动；默认 5，0 关闭间隔。"
                "多个账号各自排队，不共享等待。配合滚动窗口降低突发频率。",
@@ -1190,6 +1201,14 @@ class RuntimeSettings:
     @property
     def miora_tool_block_retries(self) -> int:
         return int(self.get("miora_tool_block_retries"))
+
+    @property
+    def miora_tool_stream_reasoning(self) -> bool:
+        return bool(self.get("miora_tool_stream_reasoning"))
+
+    @property
+    def sticky_busy_spillover_enabled(self) -> bool:
+        return bool(self.get("sticky_busy_spillover_enabled"))
 
     @property
     def resource_max_active_requests(self) -> int:

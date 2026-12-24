@@ -127,10 +127,17 @@ def prepare_body(payload: dict[str, Any], model: str) -> dict[str, Any]:
     无条件置 true——与其余渠道同口径，少一条分支。
     """
     body = dict(payload)
-    body["messages"] = copy.deepcopy(payload.get("messages"))
-    base.normalize_developer_role(body["messages"])
+    messages = copy.deepcopy(payload.get("messages"))
+    base.normalize_developer_role(messages)
+    if isinstance(messages, list):
+        for message in messages:
+            if isinstance(message, dict) and message.get("role") == "assistant":
+                message.pop("reasoning_content", None)
+    body["messages"] = messages
     body["model"] = model
     body["stream"] = True
+    if body.get("stream_options") is None:
+        body["stream_options"] = {"include_usage": True}
     _apply_sampling_constraints(body, model)
     return body
 

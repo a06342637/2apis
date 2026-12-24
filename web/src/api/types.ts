@@ -414,6 +414,24 @@ export interface UsageEventRow {
   tps_visible: number | null;
   /** 请求 ID（与响应头 X-Request-ID 同值）；老库历史行为 null */
   request_id: string | null;
+  /** 发起请求的 API Key 标识、名称与脱敏预览（Cookie 会话或旧记录为 null） */
+  api_key_id?: string | null;
+  api_key_name?: string | null;
+  api_key_preview?: string | null;
+}
+
+/** 筛选命中范围的明细聚合汇总（按每次上游尝试逐条记账）。 */
+export interface StatsEventsSummary {
+  requests: number;
+  ok_count: number;
+  failed_count: number;
+  success_rate: number | null;
+  input_tokens: number;
+  output_tokens: number;
+  cached_tokens: number | null;
+  cost_cny: number | null;
+  avg_latency_ms: number | null;
+  avg_ttfb_ms: number | null;
 }
 
 export interface StatsEventsResponse {
@@ -422,13 +440,37 @@ export interface StatsEventsResponse {
   next_before: number | null;
   /** offset 分页模式下的总条数；游标模式（默认时间降序）为 null */
   total: number | null;
+  /** 任一筛选条件生效时返回命中范围汇总；未筛选时为 null */
+  summary?: StatsEventsSummary | null;
 }
 
-/** 明细钻取过滤：分组表点行时带上，三者独立可叠加（AND）。 */
+export interface StatsFilterKeyOption {
+  id: string;
+  name: string;
+  preview: string;
+}
+
+export interface StatsFilterGroupOption {
+  id: string;
+  name: string;
+}
+
+export interface StatsFilterOptionsResponse {
+  providers: string[];
+  models: string[];
+  error_types: string[];
+  api_keys: StatsFilterKeyOption[];
+  groups: StatsFilterGroupOption[];
+}
+
+/** 明细钻取与筛选条件：全部独立可叠加（AND）。 */
 export interface StatsEventFilters {
   provider?: string;
   model?: string;
   credential_id?: string;
+  api_key_id?: string;
+  error_type?: string;
+  group_id?: string;
 }
 
 /**

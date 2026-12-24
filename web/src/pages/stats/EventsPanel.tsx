@@ -11,7 +11,11 @@ import { SortableHead } from "../../components/SortableHead";
 import { SortMenuHead } from "../../components/SortMenuHead";
 import { Download, X } from "lucide-react";
 import { formatNumber } from "../../api/display";
-import type { UsageEventRow } from "../../api/types";
+import type {
+  StatsEventsSummary,
+  StatsFilterOptionsResponse,
+  UsageEventRow,
+} from "../../api/types";
 import { eventRowCells, rowToneClass } from "./cells";
 import {
   LATENCY_COLUMNS,
@@ -19,8 +23,10 @@ import {
   SOURCE_COLUMNS,
   SPEED_COLUMNS,
   TOKEN_COLUMNS,
+  type PageDrill,
   type StatsSortState,
 } from "./constants";
+import { EventsFilterBar } from "./EventsFilterBar";
 
 interface EventsPanelProps {
   rangeReady: boolean;
@@ -31,6 +37,11 @@ interface EventsPanelProps {
   exporting: boolean;
   exportCsv: () => void;
   exportNotice: string | null;
+  drill: PageDrill;
+  filterOptions: StatsFilterOptionsResponse | undefined;
+  fallbackProviders: string[];
+  filteredSummary: StatsEventsSummary | null | undefined;
+  onFilterPatch: (patch: Partial<PageDrill>) => void;
   drillLabels: string[];
   clearDrill: () => void;
   liveStatus: "idle" | "live" | "error";
@@ -50,14 +61,20 @@ interface EventsPanelProps {
 export function EventsPanel(props: EventsPanelProps) {
   const {
     rangeReady, totalRequests, live, toggleLive, isOperator, exporting, exportCsv, exportNotice,
+    drill, filterOptions, fallbackProviders, filteredSummary, onFilterPatch,
     drillLabels, clearDrill, liveStatus, liveRows, isError, isFetching, eventRows,
     eventSort, toggleEventSort, pageIndex, pageSize, hasNextPage, changePageSize,
     onPageChange,
   } = props;
+  const hasActiveFilter = drillLabels.length > 0;
   return (
     <Panel data-testid="events-panel" title="请求明细" action={
       <div className="flex items-center gap-3 text-xs text-muted-foreground">
-        <span>共 {formatNumber(totalRequests)} 条 · 保留 90 天</span>
+        <span>
+          {filteredSummary
+            ? `筛选命中 ${formatNumber(filteredSummary.requests)} / 共 ${formatNumber(totalRequests)} 条 · 保留 90 天`
+            : `共 ${formatNumber(totalRequests)} 条 · 保留 90 天`}
+        </span>
         {/* 实时流：默认关闭（翻页看历史是常态），打开后追加「刚落库」的行 */}
         <Label className="w-fit cursor-pointer gap-1.5 text-xs font-normal text-muted-foreground">
           <Checkbox checked={live} data-testid="events-live-toggle"
@@ -74,6 +91,15 @@ export function EventsPanel(props: EventsPanelProps) {
         )}
       </div>
     }>
+      <EventsFilterBar
+        drill={drill}
+        options={filterOptions}
+        fallbackProviders={fallbackProviders}
+        summary={filteredSummary}
+        hasActiveFilter={hasActiveFilter}
+        onPatch={onFilterPatch}
+        onReset={clearDrill}
+      />
       {drillLabels.length > 0 && (
         <div className="mb-3 flex flex-wrap items-center gap-2" data-testid="drill-filters">
           <span className="text-xs text-muted-foreground">钻取过滤</span>
@@ -147,7 +173,14 @@ export function EventsPanel(props: EventsPanelProps) {
           请求明细加载失败，请刷新重试；若刚升级服务，请确认后端已重启加载新端点。
         </Notice>
       ) : eventRows.length === 0 ? (
-        <Empty data-testid="no-events">该范围内没有请求明细</Empty>
+        <Empty data-testid="no-events">
+          <span>{hasActiveFilter ? "当前筛选条件下没有匹配的请求明细" : "该范围内没有请求明细"}</span>
+          {hasActiveFilter && (
+            <Button size="sm" variant="ghost" className="ml-1" onClick={clearDrill}>
+              重置筛选
+            </Button>
+          )}
+        </Empty>
       ) : (
         <>
           {/* 明细表列多（时间/用户/渠道凭证/模型/状态/Token/Credit/成本/延迟/速度），
@@ -222,10 +255,12 @@ export function EventsPanel(props: EventsPanelProps) {
             onPageSizeChange={changePageSize}
             onPageChange={onPageChange}
           />
-          <Footnote summary="口径说明（速度的分子与分母）" testId="events-footnote">
-            速度 = 输出 token ÷ 生成时间（耗时 − 首字）：左侧正文（不含思考）、右侧总产出
-            （含思考），与分组表同规则（有输出 token、生成窗口 ≥200ms、单条 ≤1000 tok/s）。
-            逐行不按端到端耗时估算——单条样本摊不平首字等待，故无生成窗口的请求显示 —。
+          <Footnote summary="口径说明（速度、尝试记账与边界）" testId="events-footnote">
+            明细按每次上游尝试逐条记账（失败与换号重试各记一行，保留 90 天）；总览卡片与小时汇总中
+            内容安全拒绝（content_rejected）不计入成功率分母，客户端主动断连（client_disconnect）
+            不计入失败归因排行。速度 = 输出 token ÷ 生成时间（耗时 − 首字）：左侧正文（不含思考）、
+            右侧总产出（含思考），仅对有输出 token、生成窗口 ≥200ms 且 ≤1000 tok/s 的成功请求计算，
+            无生成窗口显示 —。
           </Footnote>
         </>
       )}

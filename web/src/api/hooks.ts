@@ -330,6 +330,18 @@ export function useStatsPercentileTimeline(username?: string, target?: string,
  *
  * `filters.ok`：只看成功（1）/ 只看失败（0）。失败归因卡片点行下钻时带 0——
  * 不进 query key 的话，切换失败过滤不会重新取数。 */
+export function useStatsFilterOptions(username?: string, since?: number, until?: number,
+                                      enabled = true, viewer?: string) {
+  const owner = viewer ?? username;
+  return useQuery({
+    queryKey: adminKey(owner, "stats-filter-options",
+                       ...(viewer === undefined ? [] : [username]), since, until),
+    queryFn: () => api.statsFilterOptions(username, since, until),
+    retry: false,
+    enabled,
+  });
+}
+
 export function useStatsEvents(username?: string, since?: number, until?: number,
                                before?: number, limit?: number, sort?: string,
                                order?: string, offset?: number,
@@ -338,19 +350,23 @@ export function useStatsEvents(username?: string, since?: number, until?: number
   const provider = filters?.provider;
   const model = filters?.model;
   const credentialId = filters?.credential_id;
+  const apiKeyId = filters?.api_key_id;
+  const errorType = filters?.error_type;
+  const groupId = filters?.group_id;
   const ok = filters?.ok;
   const owner = viewer ?? username;
   return useQuery({
     // viewer 是鉴权用户，username 是钻取目标；二者不能混成匿名缓存。
     queryKey: adminKey(owner, "stats-events", ...(viewer === undefined ? [] : [username]),
                        since, until, before, limit, sort, order,
-                       offset, provider, model, credentialId, ok),
+                       offset, provider, model, credentialId, apiKeyId, errorType, groupId, ok),
     queryFn: () => api.statsEvents(username, since, until, before, limit, sort, order,
                                    offset,
                                    // `ok` 不在 StatsEventFilters 里（那个类型描述分组表
                                    // 钻取）；client 会把对象整体展开进 query，故额外属性生效
                                    { provider, model, credential_id: credentialId,
-                                     ok } as StatsEventFilters),
+                                     api_key_id: apiKeyId, error_type: errorType,
+                                     group_id: groupId, ok } as StatsEventFilters),
     placeholderData: (previous, previousQuery) =>
       previousQuery?.queryKey[1] === (owner ?? "anonymous") ? previous : undefined,
     enabled,
@@ -376,6 +392,9 @@ export function useStatsEventStream(options: {
   const provider = filters?.provider;
   const model = filters?.model;
   const credentialId = filters?.credential_id;
+  const apiKeyId = filters?.api_key_id;
+  const errorType = filters?.error_type;
+  const groupId = filters?.group_id;
   const ok = filters?.ok;
   // 回调放 ref：调用方每次渲染都可能传新函数，不应触发重连
   const handler = useRef(onEvent);
@@ -394,7 +413,8 @@ export function useStatsEventStream(options: {
     }
     const url = api.statsEventsStreamUrl(username,
       // 同 `useStatsEvents`：`ok` 由 client 展开进 query，类型层面额外属性
-      { provider, model, credential_id: credentialId, ok } as StatsEventFilters);
+      { provider, model, credential_id: credentialId, api_key_id: apiKeyId,
+        error_type: errorType, group_id: groupId, ok } as StatsEventFilters);
     const source = new EventSource(url);
     let active = true;
     setStatus("live");
@@ -417,7 +437,7 @@ export function useStatsEventStream(options: {
       source.onerror = null;
       source.close();
     };
-  }, [enabled, username, provider, model, credentialId, ok]);
+  }, [enabled, username, provider, model, credentialId, apiKeyId, errorType, groupId, ok]);
 
   return status;
 }

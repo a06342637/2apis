@@ -27,12 +27,16 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 # token 估算权（实测口径，见模块 docstring）
 _CJK_WEIGHT = 1.0
 _DIGIT_WEIGHT = 0.33
 _OTHER_WEIGHT = 0.25
+# C 级正则匹配 CJK 统一表意文字 / CJK 标点 / 全角符号（与原 `_is_cjk` 码位完全等价）
+_CJK_RE = re.compile(r"[\u3000-\u303F\u4E00-\u9FFF\uFF00-\uFFEF]+")
+_ASCII_DIGITS = "0123456789"
 
 # 默认参数（可被热更覆盖）
 DEFAULT_RESERVE_FOR_OUTPUT = 4096
@@ -51,23 +55,23 @@ _OMIT_PLACEHOLDER = (
     "截断会破坏结构，已整条省略]")
 
 
-def _is_cjk(code: int) -> bool:
-    """中日韩统一表意文字 / CJK 标点 / 全角符号。"""
-    return (0x4E00 <= code <= 0x9FFF or 0x3000 <= code <= 0x303F
-            or 0xFF00 <= code <= 0xFFEF)
-
-
 def estimate_tokens(text: str) -> float:
-    """按字符类型加权的 token 估算（纯启发式，不引入分词器依赖）。"""
-    total = 0.0
-    for char in text:
-        if _is_cjk(ord(char)):
-            total += _CJK_WEIGHT
-        elif char.isdigit():
-            total += _DIGIT_WEIGHT
-        else:
-            total += _OTHER_WEIGHT
-    return total
+    """按字符类型加权的 token 估算（C 级快路径，与原逐字符口径一致）。
+
+    先用 `isascii()` 走纯 ASCII 零正则快路径，含非 ASCII 时用 C 级正则一次
+    剥离 CJK/全角字符再统计数字，避免在 160k–842k token 长会话上跑百万次
+    Python 字节码循环拖满单进程事件循环 CPU。
+    """
+    if not text:
+        return 0.0
+    if text.isascii():
+        digits = sum(text.count(d) for d in _ASCII_DIGITS)
+        return digits * _DIGIT_WEIGHT + (len(text) - digits) * _OTHER_WEIGHT
+    non_cjk = _CJK_RE.sub("", text)
+    cjk = len(text) - len(non_cjk)
+    digits = sum(non_cjk.count(d) for d in _ASCII_DIGITS)
+    other = len(non_cjk) - digits
+    return cjk * _CJK_WEIGHT + digits * _DIGIT_WEIGHT + other * _OTHER_WEIGHT
 
 
 def _part_text(part: Any) -> str:

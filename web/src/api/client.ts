@@ -43,6 +43,7 @@ import type {
   NavBadges,
   StatsEventsResponse,
   StatsEventFilters,
+  StatsFilterOptionsResponse,
   CsvExport,
   SettingsResponse,
   TasksResponse,
@@ -597,6 +598,9 @@ export const api = {
                             metric?: "latency" | "ttfb") =>
     request<PercentileTimelineResponse>(
       `/api/stats/percentile-timeline${query({ username, since, until, metric })}`),
+  statsFilterOptions: (username?: string, since?: number, until?: number) =>
+    request<StatsFilterOptionsResponse>(
+      `/api/stats/filter-options${query({ username, since, until })}`),
   statsEvents: (username?: string, since?: number, until?: number, before?: number,
                 limit?: number, sort?: string, order?: string, offset?: number,
                 filters?: StatsEventFilters) =>

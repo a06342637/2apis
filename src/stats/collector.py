@@ -488,6 +488,7 @@ class StatsCollector:
             "tps": total_tps,
             "tps_visible": visible_tps,
             "request_id": event.request_id,
+            "api_key_id": event.api_key_id,
             "credential_groups": decode_group_attribution(event.group_attribution),
         }
         try:

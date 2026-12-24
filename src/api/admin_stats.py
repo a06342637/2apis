@@ -65,7 +65,10 @@ def _csv_stream(rows: list[dict]) -> Iterator[str]:
 
 def _event_matches(event: dict[str, Any], *, username: str | None,
                    provider: str | None, model: str | None,
-                   credential_id: str | None, ok: int | None = None) -> bool:
+                   credential_id: str | None, ok: int | None = None,
+                   api_key_id: str | None = None,
+                   error_type: str | None = None,
+                   group_id: str | None = None) -> bool:
     """实时行是否属于该订阅者的过滤条件（与 `/api/stats/events` 同口径）。
 
     过滤放在**订阅者侧**而不是发布侧：一条事件可能同时被多个订阅者看到，
@@ -78,6 +81,15 @@ def _event_matches(event: dict[str, Any], *, username: str | None,
     if model is not None and event.get("model") != model:
         return False
     if ok is not None and event.get("ok") != ok:
+        return False
+    if api_key_id is not None and event.get("api_key_id") != api_key_id:
+        return False
+    if error_type is not None and event.get("error_type") != error_type:
+        return False
+    if group_id is not None and not any(
+        isinstance(group, dict) and group.get("id") == group_id
+        for group in (event.get("credential_groups") or ())
+    ):
         return False
     return not (credential_id is not None and event.get("credential_id") != credential_id)
 
@@ -97,6 +109,9 @@ async def _stream_events(request: Request, hub: LiveEventHub,
                          model: str | None, credential_id: str | None,
                          resolve_name: Callable[[str], str | None] | None,
                          ok: int | None = None,
+                         api_key_id: str | None = None,
+                         error_type: str | None = None,
+                         group_id: str | None = None,
                          heartbeat: float = HEARTBEAT_SECONDS) -> AsyncIterator[str]:
     """SSE 主体：订阅 → 逐条下发 → 心跳 → 断开即注销。
 
@@ -115,7 +130,8 @@ async def _stream_events(request: Request, hub: LiveEventHub,
                 for event in batch:
                     if not _event_matches(event, username=username, provider=provider,
                                           model=model, credential_id=credential_id,
-                                          ok=ok):
+                                          ok=ok, api_key_id=api_key_id,
+                                          error_type=error_type, group_id=group_id):
                         continue
                     if resolve_name is not None and event.get("credential_id"):
                         event = {**event,
@@ -232,6 +248,15 @@ def create_router(services: Services) -> APIRouter:
                 username=scope, since=since, until=until),
         }
 
+    @router.get("/api/stats/filter-options")
+    async def stats_filter_options(principal=Depends(principal_from_request),
+                                   username: str | None = None,
+                                   since: int | None = None,
+                                   until: int | None = None):
+        """请求明细筛选下拉候选项（按时间窗与权限作用域）。"""
+        return stats_query.filter_options(
+            username=_scope(principal, username), since=since, until=until)
+
     @router.get("/api/stats/events")
     async def stats_events(request: Request,
                            principal=Depends(principal_from_request),
@@ -243,6 +268,9 @@ def create_router(services: Services) -> APIRouter:
                            provider: str | None = None, model: str | None = None,
                            credential_id: str | None = None,
                            ok: int | None = None,
+                           api_key_id: str | None = None,
+                           error_type: str | None = None,
+                           group_id: str | None = None,
                            format: str = "json"):
         # 明细保留 90 天；单页上限 200，防止一次拉爆
         # 凭证昵称来自共享池：仅 admin/operator 可见，viewer 只看自己的记录
@@ -254,7 +282,8 @@ def create_router(services: Services) -> APIRouter:
             require_operator(principal)
             rows = stats_query.export_events(
                 username=scope, since=since, until=until, include_credential_name=names,
-                provider=provider, model=model, credential_id=credential_id, ok=ok)
+                provider=provider, model=model, credential_id=credential_id, ok=ok,
+                api_key_id=api_key_id, error_type=error_type, group_id=group_id)
             truncated = len(rows) > EXPORT_MAX_ROWS
             rows = rows[:EXPORT_MAX_ROWS]
             now = int(datetime.now(tz=UTC).timestamp())
@@ -279,6 +308,8 @@ def create_router(services: Services) -> APIRouter:
                                   offset=max(0, offset), sort=sort, order=order,
                                   provider=provider, model=model,
                                   credential_id=credential_id, ok=ok,
+                                  api_key_id=api_key_id, error_type=error_type,
+                                  group_id=group_id,
                                   include_credential_name=names)
 
     @router.get("/api/stats/events/stream")
@@ -288,13 +319,17 @@ def create_router(services: Services) -> APIRouter:
                                   provider: str | None = None,
                                   model: str | None = None,
                                   credential_id: str | None = None,
-                                  ok: int | None = None):
+                                  ok: int | None = None,
+                                  api_key_id: str | None = None,
+                                  error_type: str | None = None,
+                                  group_id: str | None = None):
         """明细实时流（SSE）：`StatsCollector.record` 落库后逐条推送。
 
         与 `/api/stats/events` 同一套作用域与过滤（`username` / `provider` /
-        `model` / `credential_id` / `ok`），只是「新记录主动推」而不是翻页拉。凭证
-        昵称仅 admin/operator 解析（与明细端点同口径）；`since`/`until` 不参与——
-        实时流没有时间窗语义，客户端自己按需丢弃。
+        `model` / `credential_id` / `ok` / `api_key_id` / `error_type` /
+        `group_id`），只是「新记录主动推」而不是翻页拉。凭证昵称仅 admin/operator
+        解析（与明细端点同口径）；`since`/`until` 不参与——实时流没有时间窗语义，
+        客户端自己按需丢弃。
 
         订阅数超上限回 429（不排队）：每个订阅者占一条长连接，静默接受会
         把内存和连接数拖到不可控。`Cache-Control: no-store` + `X-Accel-Buffering:
@@ -314,6 +349,8 @@ def create_router(services: Services) -> APIRouter:
             _stream_events(request, services.live_events, subscription,
                            username=scope, provider=provider, model=model,
                            credential_id=credential_id, ok=ok,
+                           api_key_id=api_key_id, error_type=error_type,
+                           group_id=group_id,
                            resolve_name=resolve_name),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no",

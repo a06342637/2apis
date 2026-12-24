@@ -640,7 +640,8 @@ class MioraClient(LazyClients):
     def __init__(self, host: str = "https://miora.design", *, proxy: str | None = None,
                  stream_client: httpx.AsyncClient | None = None,
                  short_client: httpx.AsyncClient | None = None,
-                 tool_block_retries: Callable[[], int] | int = 0) -> None:
+                 tool_block_retries: Callable[[], int] | int = 0,
+                 tool_stream_reasoning: Callable[[], bool] | bool = False) -> None:
         self.host = host.rstrip("/")
         self._proxy = proxy
         self._stream_client = stream_client
@@ -649,6 +650,11 @@ class MioraClient(LazyClients):
             tool_block_retries
             if callable(tool_block_retries)
             else (lambda: int(tool_block_retries))
+        )
+        self._tool_stream_reasoning = (
+            tool_stream_reasoning
+            if callable(tool_stream_reasoning)
+            else (lambda: bool(tool_stream_reasoning))
         )
         self._accounts: OrderedDict[str, _Account] = OrderedDict()
         self._identity_locks: dict[str, asyncio.Lock] = {}
@@ -1017,6 +1023,7 @@ class MioraClient(LazyClients):
     ) -> AsyncIterator[Event]:
         tools_active = bool(payload.get("tools")) and payload.get("tool_choice") != "none"
         max_retries = max(0, int(self._tool_block_retries())) if tools_active else 0
+        stream_reasoning = bool(self._tool_stream_reasoning()) if tools_active else False
         current_prompt = prompt
         attempt = 0
         refusal_retried = False
@@ -1025,17 +1032,21 @@ class MioraClient(LazyClients):
         while True:
             can_retry = attempt < max_retries
             retry_refusal = [False] if not refusal_retried else None
+            emitted = False
             try:
                 async with aclosing(
                     self._stream_session_once(
                         credential, account, payload, current_prompt, selected,
                         retry_refusal, buffer_for_retry=can_retry,
+                        stream_reasoning=stream_reasoning,
                     )
                 ) as stream:
                     async for event in stream:
+                        if event.kind != EventKind.USAGE:
+                            emitted = True
                         yield event
             except (MioraCloudToolBlocked, MioraToolResponseError) as error:
-                if not can_retry:
+                if not can_retry or emitted:
                     if (
                         not tools_active
                         and not plain_tool_retried
@@ -1121,6 +1132,7 @@ class MioraClient(LazyClients):
         retry_refusal: list[bool] | None = None,
         *,
         buffer_for_retry: bool = False,
+        stream_reasoning: bool = False,
     ) -> AsyncIterator[Event]:
         raw_model, tier = selected
         paid = next(
@@ -1290,7 +1302,11 @@ class MioraClient(LazyClients):
                                 text.append(event.content or "")
                             elif event.kind == EventKind.FINISH:
                                 finish = event
-                            elif tools and buffer_for_retry:
+                            elif (
+                                tools
+                                and buffer_for_retry
+                                and not (stream_reasoning and event.kind == EventKind.REASONING)
+                            ):
                                 buffered_events.append(event)
                             else:
                                 if (event.kind == EventKind.CONTENT
