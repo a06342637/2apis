@@ -18,6 +18,9 @@ from fastapi.testclient import TestClient
 
 from src.api import admin_raccoon_proxy
 from src.auth.rbac import ROLE_ADMIN, Principal
+from src.db.conn import Database
+from src.db.migrate import apply_schema
+from src.db.repo import AuditRepository
 from src.provider.raccoon.client import RaccoonClient
 from src.provider.raccoon.proxy_service import (
     RaccoonProxyConfig,
@@ -584,6 +587,8 @@ def test_raccoon_proxy_service_lifecycle_and_lazy_clients_override(tmp_path):
 
 
 def test_admin_raccoon_proxy_router(tmp_path):
+    db = Database(tmp_path / "audit.sqlite3", strict_permissions=False)
+    apply_schema(db.connect())
     store = RaccoonProxyStore(tmp_path, APP_SECRET)
     svc = RaccoonProxyService(
         store,
@@ -592,10 +597,10 @@ def test_admin_raccoon_proxy_router(tmp_path):
             "latency_ms": 20, "egress_ip": "121.40.1.1", "message": "ok",
         },
     )
-    audits: list[dict] = []
+    audit_repo = AuditRepository(db)
     services = SimpleNamespace(
         settings=SimpleNamespace(trust_proxy=False, trusted_proxies=""),
-        audit=SimpleNamespace(record=lambda **kw: audits.append(kw)),
+        audit=audit_repo,
     )
     app = FastAPI()
     register_exception_handlers(app)
@@ -623,13 +628,15 @@ def test_admin_raccoon_proxy_router(tmp_path):
     )
     assert r_bad2.status_code == 400
 
-    # Valid save -> 200 + audit recorded
+    # Valid save -> 200 + audit recorded in real SQLite AuditRepository
     r_put = client.put("/api/raccoon/proxy", json={
         "mode": "socks5", "scheme": "socks5h", "host": "1.2.3.4", "port": 1080,
     })
     assert r_put.status_code == 200
     assert r_put.json()["runtime"]["active"] is True
-    assert len(audits) == 1 and audits[0]["target"] == "raccoon_proxy"
+    rows = db.connect().execute("SELECT target, detail FROM audit_events").fetchall()
+    assert len(rows) == 1 and rows[0][0] == "raccoon_proxy"
+    assert '"mode": "socks5"' in (rows[0][1] or "")
 
     # Test saved & draft
     r_test = client.post("/api/raccoon/proxy/test", json={})
@@ -639,3 +646,4 @@ def test_admin_raccoon_proxy_router(tmp_path):
     svc.test = lambda *_a, **_kw: (_ for _ in ()).throw(RaccoonProxyError("boom"))  # type: ignore[method-assign]
     r_test_err = client.post("/api/raccoon/proxy/test", json={"mode": "off"})
     assert r_test_err.status_code == 400 and "boom" in r_test_err.text
+    db.close()

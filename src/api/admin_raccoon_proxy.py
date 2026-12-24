@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from typing import Any
 
@@ -63,7 +64,10 @@ def create_router(proxy_service: RaccoonProxyService, services: Services) -> API
             actor=principal.username,
             action=ACTION_SETTINGS_UPDATE,
             target="raccoon_proxy",
-            detail={"mode": runtime["mode"], "summary": runtime["summary"]},
+            detail=json.dumps(
+                {"mode": runtime["mode"], "summary": runtime["summary"]},
+                ensure_ascii=False,
+            ),
             ip=request_ip(request, services.settings),
         )
         return result
