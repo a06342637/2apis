@@ -73,7 +73,12 @@ class LazyClients:
     _proxy: str | None
 
     def _effective_proxy(self) -> str | None:
-        """当前请求的出口：凭证池分配优先，其次渠道级 `PROVIDER_PROXIES`。"""
+        """当前请求的出口：显式动态渠道代理优先，其次凭证池分配与渠道级 `PROVIDER_PROXIES`。"""
+        resolver = getattr(self, "_proxy_resolver", None)
+        if resolver is not None:
+            dynamic = resolver()
+            if dynamic is not None:
+                return dynamic
         return credential_proxy(get_credential_id()) or self._proxy
 
     def _pooled(self, timeout: httpx.Timeout, kind: str) -> httpx.AsyncClient:

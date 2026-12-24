@@ -286,11 +286,13 @@ class RaccoonClient(LazyClients):
         stream_client: httpx.AsyncClient | None = None,
         short_client: httpx.AsyncClient | None = None,
         proxy: str | None = None,
+        proxy_resolver: Callable[[], str | None] | None = None,
     ) -> None:
         self.host = host.rstrip("/")
         self._stream_client = stream_client
         self._short_client = short_client
         self._proxy = proxy
+        self._proxy_resolver = proxy_resolver
 
     async def stream_chat(self, payload: dict[str, Any], model: str,
                           token: str, device_id: str = "") -> AsyncIterator[Event]:
