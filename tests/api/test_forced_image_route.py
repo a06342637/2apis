@@ -53,6 +53,8 @@ def test_forced_generation_capability_conflicts_are_rejected_before_quota(
                 update={"media_enabled": False}))
         if conflict == "auto_off":
             services.settings.set("miora_auto_media_enabled", False)
+        else:
+            services.settings.set("miora_auto_media_enabled", True)
         request = body("glm-5.3@codearts" if conflict == "suffix" else "glm-5.3")
         response = client.post(
             "/v1/responses", headers={"Authorization": f"Bearer {key['api_key']}"}, json=request
@@ -63,6 +65,7 @@ def test_forced_generation_capability_conflicts_are_rejected_before_quota(
 
 def test_forced_generation_routes_miora_without_expanding_selected_accounts(miora_app):
     app, client, network = miora_app
+    app.state.services.settings.set("miora_auto_media_enabled", True)
     one = import_account(client)["id"]
     import_account(client, "other")
     key = app.state.api_keys.create("root", credential_ids=[one], allowed_models="glm-5.3")
@@ -85,6 +88,7 @@ def test_forced_generation_routes_miora_without_expanding_selected_accounts(mior
 
 def test_forced_default_provider_override_still_checks_key_whitelist(miora_app, monkeypatch):
     app, client, _network = miora_app
+    app.state.services.settings.set("miora_auto_media_enabled", True)
     import_account(client)
     app.state.services.settings.set("default_model", "glm-5.3@codearts")
     key = app.state.api_keys.create("root", allowed_models="*@codearts")

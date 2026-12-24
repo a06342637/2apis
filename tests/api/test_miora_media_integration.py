@@ -94,8 +94,15 @@ def media_gateway(tmp_path, monkeypatch):
     monkeypatch.setattr(main, "require_supported_platform", lambda: None)
     monkeypatch.setattr("src.db.conn.secure_dir", lambda *_a, **_k: True)
     provider = MioraProvider(client=TextBoundary())
-    app = main.build_app(isolated_settings(tmp_path, MODEL_BLOCKLIST="internal_*",
-        NONSTREAM_KEEPALIVE_SECONDS=0), providers={"miora": provider})
+    app = main.build_app(
+        isolated_settings(
+            tmp_path,
+            MODEL_BLOCKLIST="internal_*",
+            NONSTREAM_KEEPALIVE_SECONDS=0,
+            MIORA_AUTO_MEDIA_ENABLED=True,
+        ),
+        providers={"miora": provider},
+    )
     boundary = MediaBoundary()
     app.state.services.media.client = boundary
     app.state.services.media.downloader = DownloadBoundary()

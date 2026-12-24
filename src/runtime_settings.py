@@ -167,10 +167,11 @@ HOT_SETTINGS: tuple[HotSetting, ...] = (
                "不可回滚，换号会把两个账号的内容拼给客户端。默认 300；0 = 关闭。"
                "非流式尚未提交正文时可安全重试。",
                minimum=0.0, group="stream_thinking"),
-    HotSetting("model_idle_timeout_seconds", str, "按模型覆盖流式空闲超时",
-               "JSON 对象文本，键为 `model` 或 `model|effort`，值为正数秒（≤ 3600）；"
-               "`model|effort` 优先于 `model`，都未命中回落全局流式空闲超时。"
-               "默认空（不启用），行为与全局单值一致。",
+    HotSetting("model_idle_timeout_seconds", str, "按模型覆盖流式超时",
+               "支持 JSON（`{\"gpt-6-astra|high\": 600}`）或键值列表（`gpt-6-astra:high=600`），"
+               "键为 `model` / `model|effort` / `model:effort`，值为正数秒（≤ 3600）。"
+               "命中时除覆盖已出帧空闲超时外，也会拉升首事件超时与 Miora ACP 传输上限；"
+               "默认空（不启用），沿用全局值。",
                group="stream_thinking"),
     HotSetting("short_cooldown_wait_seconds", float, "短冷却等待上限（秒）",
                "全池都在短冷却、没有任何立即可用候选时，最短剩余冷却不超过该值"
@@ -320,9 +321,9 @@ HOT_SETTINGS: tuple[HotSetting, ...] = (
                "user_model_rate_limited）。默认 2 留余量；0 关闭上限。",
                minimum=0, group="raccoon_account"),
     HotSetting("miora_auto_media_enabled", bool, "Miora 对话自动生成媒体",
-               "允许 Miora 对话模型在用户要求生成图片或视频时调用网关媒体工具，"
-               "返回可下载的资源链接。仅使用此 Key 获准的账号与媒体模型；"
-               "会消耗上游媒体额度。关闭后仍可调用标准生图和视频接口。",
+               "默认关闭（保持纯文本对话真流式）。开启后会向无 tools 的 Miora 纯文本请求"
+               "自动注入网关媒体工具以支持对话内生图/生视频，但会触发工具桥整轮缓冲并消耗"
+               "上游媒体额度。关闭后仍可正常调用标准 /v1/images/generations 与 /v1/videos 接口。",
                group="miora_throttle"),
     HotSetting("miora_auto_refresh_enabled", bool, "Miora 自动续签",
                "开启后后台预刷新任务会为含 refresh_token 的 Miora 账号在到期前自动续签；"

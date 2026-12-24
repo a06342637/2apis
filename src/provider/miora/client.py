@@ -24,7 +24,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from ...media.auto import NAMES as GATEWAY_MEDIA_TOOLS
-from ...request_context import reset_first_event_deadline
+from ...request_context import get_stream_timeout, reset_first_event_deadline
 from ..base import (
     ErrKind,
     Event,
@@ -775,10 +775,12 @@ class MioraClient(LazyClients):
     @asynccontextmanager
     async def _open_connection(self, endpoint: str, token: str) -> AsyncIterator[AcpConnection]:
         stream, rpc, control = self._stream, self._rpc, self._control
+        configured_timeout = get_stream_timeout()
+        acp_kwargs: dict[str, Any] = {"post_client": rpc, "control_client": control}
+        if configured_timeout is not None and configured_timeout > 300.0:
+            acp_kwargs["timeout"] = configured_timeout
         async with self._lease_pool_clients(stream, rpc, control):
-            connection = AcpConnection(
-                stream, endpoint, token, post_client=rpc, control_client=control
-            )
+            connection = AcpConnection(stream, endpoint, token, **acp_kwargs)
             try:
                 await connection.__aenter__()
             except httpx.PoolTimeout:
