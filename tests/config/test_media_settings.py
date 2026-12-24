@@ -23,8 +23,8 @@ def test_media_defaults_and_runtime_switch():
     from tests.helpers.stores import MemoryStore
 
     settings = settings_with()
-    assert settings.media_enabled and settings.miora_auto_media_enabled
+    assert settings.media_enabled and not settings.miora_auto_media_enabled
     assert settings.media_poll_seconds == 2
     runtime = RuntimeSettings(settings, MemoryStore())
-    runtime.set("miora_auto_media_enabled", False)
-    assert runtime.miora_auto_media_enabled is False
+    runtime.set("miora_auto_media_enabled", True)
+    assert runtime.miora_auto_media_enabled is True

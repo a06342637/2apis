@@ -52,6 +52,8 @@ _IDENTITY_MARKERS = ("identity could not be verified", "invalid token",
 _IDENTITY_PHRASES = ("登录态已失效", "凭证已失效", "请重新登录")
 #: 登录态/凭证失效业务码（只认 `"code": N` 键值形态）。
 _SESSION_DEAD_CODES = frozenset({200009})
+#: 火山引擎 WAF / 边缘拦截特征（空体 403 或经客户端标注的 WAF 诊断文案）。
+_WAF_BLOCK_MARKERS = ("waf/edge blocked", "x-tt-system-error")
 #: 额度/积分耗尽业务码与文案。
 _CREDIT_CODES = frozenset({1000007})
 _CREDIT_MARKERS = ("insufficient", "balance", "points", "积分", "余额")
@@ -142,6 +144,8 @@ def classify_status(status: int, body: bytes = b"") -> ErrKind:
     if status in (401, 403):
         if status == 401 or _is_identity_failure(text, status):
             return ErrKind.DEAD
+        if not text.strip() or any(marker in text for marker in _WAF_BLOCK_MARKERS):
+            return ErrKind.OTHER
         return ErrKind.REQUEST
     if status == 402 or codes & _CREDIT_CODES:
         return ErrKind.CREDIT

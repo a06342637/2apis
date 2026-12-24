@@ -234,3 +234,23 @@ def reset_first_event_deadline() -> None:
     if callback is not None:
         callback()
 
+
+_stream_timeout_seconds: ContextVar[float | None] = ContextVar(
+    "stream_timeout_seconds", default=None,
+)
+
+
+@contextmanager
+def stream_timeout_scope(seconds: float | None) -> Iterator[None]:
+    """传递本次上游尝试生效的流式超时上限，供底层传输层（如 Miora ACP）对齐。"""
+    token = _stream_timeout_seconds.set(seconds)
+    try:
+        yield
+    finally:
+        _stream_timeout_seconds.reset(token)
+
+
+def get_stream_timeout() -> float | None:
+    """读取当前上下文生效的流式超时上限（秒）；未设置返回 None。"""
+    return _stream_timeout_seconds.get()
+

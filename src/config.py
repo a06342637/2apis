@@ -119,7 +119,10 @@ class Settings(BaseSettings):
     media_signed_url_seconds: int = Field(default=3600, ge=1, le=86400)
     media_poll_seconds: float = Field(default=2, ge=1, le=60)
     media_io_concurrency: int = Field(default=2, ge=1, le=8)
-    miora_auto_media_enabled: bool = True
+    # 默认关：开启会给所有无 tools 的 Miora 纯文本请求注入媒体工具，从而触发
+    # 工具桥整轮缓冲（破坏纯文本真流式并增加首事件超时风险）；标准 /v1/images/*
+    # 与 /v1/videos 媒体接口不受此开关影响。
+    miora_auto_media_enabled: bool = False
     miora_auto_refresh_enabled: bool = True
     # Miora 独立提前续签窗口（小时）：0 = 沿用全局 REFRESH_SKEW_HOURS（默认 24h）；
     # Miora JWT 有效期 15 天（360h），可单独设为 48 / 72 等提前续签。

@@ -245,6 +245,37 @@ def _bind_lock(key: str) -> asyncio.Lock:
     return lock
 
 
+def _annotate_waf_403(response: Any, raw: bytes) -> bytes:
+    """火山引擎 WAF 拦截（空体 403 + x-tt-system-error）补可读诊断，避免日志只剩空冒号。"""
+    if response.status_code != 403 or raw.strip():
+        return raw
+    headers = getattr(response, "headers", None) or {}
+    tt_err = headers.get("x-tt-system-error", "")
+    proxy_status = headers.get("proxy-status", "")
+    details = [
+        part for part in (
+            f"x-tt-system-error={tt_err}" if tt_err else "",
+            f"proxy-status={proxy_status}" if proxy_status else "",
+        )
+        if part
+    ]
+    suffix = f" ({', '.join(details)})" if details else ""
+    return (
+        f"upstream WAF/edge blocked{suffix}; "
+        "configure mainland China egress via PROVIDER_PROXIES (raccoon=...)"
+    ).encode()
+
+
+async def _raccoon_json_or_raise(response: Any, label: str, *,
+                                 message: str | None = None) -> Any:
+    if response.status_code == 403:
+        raw = await base.read_body_bounded(response)
+        raise UpstreamHTTPError(403, _annotate_waf_403(response, raw))
+    return await json_or_raise(
+        response, UpstreamHTTPError, label,
+        message=message, violation_cls=UpstreamProtocolViolation)
+
+
 class RaccoonClient(LazyClients):
     """上游 HTTP 客户端。host 可覆盖，便于测试与灰度。"""
 
@@ -276,7 +307,7 @@ class RaccoonClient(LazyClients):
             headers=request_headers(token, device_id=device_id, origin=self.host),
         ) as response:
             if response.status_code >= 400:
-                raw = await base.read_body_bounded(response)
+                raw = _annotate_waf_403(response, await base.read_body_bounded(response))
                 raise UpstreamHTTPError(response.status_code, raw,
                                         **base.retry_hints(response.headers))
             async for frame in iter_frames(response.aiter_bytes()):
@@ -294,10 +325,8 @@ class RaccoonClient(LazyClients):
         response = await self._short.get(
             f"{self.host}{EP_MODELS}",
             headers=request_headers(token, accept="application/json"))
-        data = await json_or_raise(
-            response, UpstreamHTTPError, "models",
-            message="non-JSON models response",
-            violation_cls=UpstreamProtocolViolation)
+        data = await _raccoon_json_or_raise(
+            response, "models", message="non-JSON models response")
         payload = data.get("data") if isinstance(data, dict) else None
         categories = payload.get("categories") if isinstance(payload, dict) else None
         if not isinstance(categories, list):
@@ -332,10 +361,8 @@ class RaccoonClient(LazyClients):
         response = await self._short.get(
             f"{self.host}{EP_BALANCE}",
             headers=request_headers(token, accept="application/json"))
-        data = await json_or_raise(
-            response, UpstreamHTTPError, "balance",
-            message="non-JSON balance response",
-            violation_cls=UpstreamProtocolViolation)
+        data = await _raccoon_json_or_raise(
+            response, "balance", message="non-JSON balance response")
         payload = data.get("data") if isinstance(data, dict) else None
         points = payload.get("available_points") if isinstance(payload, dict) else None
         if not isinstance(points, (int, float)) or isinstance(points, bool):
@@ -376,10 +403,8 @@ class RaccoonClient(LazyClients):
             f"{self.host}{EP_BILLS}",
             params={"paging.limit": limit, "type": bill_type},
             headers=request_headers(token, accept="application/json"))
-        data = await json_or_raise(
-            response, UpstreamHTTPError, "bills",
-            message="non-JSON bills response",
-            violation_cls=UpstreamProtocolViolation)
+        data = await _raccoon_json_or_raise(
+            response, "bills", message="non-JSON bills response")
         payload = data.get("data") if isinstance(data, dict) else None
         items = payload.get("items") if isinstance(payload, dict) else None
         if not isinstance(items, list):
@@ -398,10 +423,8 @@ class RaccoonClient(LazyClients):
         response = await self._short.get(
             f"{self.host}{EP_USER_INFO}",
             headers=request_headers(token, accept="application/json"))
-        data = await json_or_raise(
-            response, UpstreamHTTPError, "user_info",
-            message="non-JSON user_info response",
-            violation_cls=UpstreamProtocolViolation)
+        data = await _raccoon_json_or_raise(
+            response, "user_info", message="non-JSON user_info response")
         payload = data.get("data") if isinstance(data, dict) else None
         return payload if isinstance(payload, dict) else {}
 
@@ -415,10 +438,8 @@ class RaccoonClient(LazyClients):
         headers.update(raccoon_activity.heartbeat_headers(device_id))
         response = await self._short.post(
             f"{self.host}{EP_HEARTBEAT}", headers=headers)
-        data = await json_or_raise(
-            response, UpstreamHTTPError, "heartbeat",
-            message="non-JSON heartbeat response",
-            violation_cls=UpstreamProtocolViolation)
+        data = await _raccoon_json_or_raise(
+            response, "heartbeat", message="non-JSON heartbeat response")
         if isinstance(data, dict) and data.get("code", 0) != 0:
             raise UpstreamProtocolViolation("heartbeat returned a business error")
         payload = data.get("data") if isinstance(data, dict) else None
@@ -434,10 +455,8 @@ class RaccoonClient(LazyClients):
             "Referer": f"{self.host}/events/tasks",
         }
         response = await self._short.get(f"{self.host}{EP_POINTS_TASKS}", headers=headers)
-        data = await json_or_raise(
-            response, UpstreamHTTPError, "points/tasks",
-            message="non-JSON points tasks response",
-            violation_cls=UpstreamProtocolViolation)
+        data = await _raccoon_json_or_raise(
+            response, "points/tasks", message="non-JSON points tasks response")
         payload = data.get("data") if isinstance(data, dict) else None
         raw_states = (payload.get("new_user_task_states")
                       if isinstance(payload, dict) else None)
@@ -480,10 +499,9 @@ class RaccoonClient(LazyClients):
             "Referer": f"{self.host}/events/tasks",
         }
         response = await self._short.post(f"{self.host}{meta['endpoint']}", headers=headers)
-        data = await json_or_raise(
-            response, UpstreamHTTPError, f"points/grant/{target}",
-            message="non-JSON points grant response",
-            violation_cls=UpstreamProtocolViolation)
+        data = await _raccoon_json_or_raise(
+            response, f"points/grant/{target}",
+            message="non-JSON points grant response")
         if not isinstance(data, dict) or data.get("code", 0) != 0:
             raise UpstreamProtocolViolation(
                 f"raccoon grant {target} returned a business error")
@@ -523,10 +541,9 @@ class RaccoonClient(LazyClients):
                 "Referer": f"{self.host}/authorize",
             },
         )
-        data = await json_or_raise(
-            response, UpstreamHTTPError, "login_with_authorization_code",
-            message="non-JSON authorization code exchange response",
-            violation_cls=UpstreamProtocolViolation)
+        data = await _raccoon_json_or_raise(
+            response, "login_with_authorization_code",
+            message="non-JSON authorization code exchange response")
         if not isinstance(data, dict) or data.get("code", 0) != 0:
             raise UpstreamProtocolViolation(
                 "raccoon authorization code exchange returned a business error")
@@ -554,10 +571,9 @@ class RaccoonClient(LazyClients):
             headers["Authorization"] = f"Bearer {bearer_token}"
         response = await self._short.post(
             endpoint, json=payload, headers=headers, timeout=timeout)
-        data = await json_or_raise(
-            response, UpstreamHTTPError, "external_renew",
-            message="non-JSON external renew response",
-            violation_cls=UpstreamProtocolViolation)
+        data = await _raccoon_json_or_raise(
+            response, "external_renew",
+            message="non-JSON external renew response")
         if not isinstance(data, dict):
             raise UpstreamProtocolViolation("external renew response must be a JSON object")
         inner = data.get("data") if isinstance(data.get("data"), dict) else data
@@ -575,8 +591,7 @@ class RaccoonClient(LazyClients):
         """仅提交刷新票据；不把访问令牌当成刷新失败时的隐式替代。"""
         response = await self._short.post(
             f"{self.host}{EP_REFRESH}", json={"refresh_token": refresh_token})
-        data = await json_or_raise(response, UpstreamHTTPError, "refresh",
-                                   violation_cls=UpstreamProtocolViolation)
+        data = await _raccoon_json_or_raise(response, "refresh")
         if not isinstance(data, dict) or data.get("code", 0) != 0:
             raise UpstreamProtocolViolation("raccoon refresh returned a business error")
         payload = data.get("data")
@@ -1310,7 +1325,7 @@ class RaccoonProvider:
                 if not first_logged:
                     first_logged = True
                     upstream_ttfb_ms = int((time.monotonic() - stream_started) * 1000)
-                    logger.debug(
+                    logger.info(
                         "raccoon stream_chat timing model=%s pacer_wait_ms=%d upstream_ttfb_ms=%d",
                         model, pacer_wait_ms, upstream_ttfb_ms,
                     )

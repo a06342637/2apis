@@ -65,6 +65,7 @@ from ..request_context import (
     log_provider_scope,
     set_credential_id,
     set_log_provider,
+    stream_timeout_scope,
 )
 from ..stats.query import CONTENT_REJECTED_ERROR_TYPE
 from . import privacy
@@ -1633,8 +1634,16 @@ class Executor:
             state.finish_reason = None
             broken = False
             queued_wait: float | None = None
-            with first_event_reset_scope(
-                functools.partial(self._reset_first_event, state)
+            eff_first, eff_idle = self._effective_timeouts(target.model, outbound_effort)
+            eff_transport = max(eff_first, eff_idle)
+            with (
+                first_event_reset_scope(
+                    functools.partial(
+                        self._reset_first_event, state,
+                        model=target.model, effort=outbound_effort,
+                    )
+                ),
+                stream_timeout_scope(eff_transport if eff_transport > 0 else None),
             ):
                 reader = _TimedReader(iterator)
             try:
@@ -1979,11 +1988,35 @@ class Executor:
                                "no_healthy_credential")
                 return
 
-    def _reset_first_event(self, state: _StreamState) -> None:
+    def _effective_timeouts(self, model: str | None = None,
+                            effort: str | None = None) -> tuple[float, float]:
+        """解析本次尝试生效的 `(first_event, idle)` 超时（秒）。
+
+        命中 `model_idle_timeout_overrides` 时除覆盖 `idle` 外，若全局 `first > 0`
+        且覆盖值更大，也同步将 `first` 拉升到覆盖值——长思考档位在未出帧前同样不该
+        被更短的全局首事件超时误杀。
+        """
+        first = float(live(self._deps.first_event_timeout_seconds)() or 0)
+        idle = float(live(self._deps.stream_idle_timeout_seconds)() or 0)
+        if self._deps.model_idle_timeout_overrides is not None:
+            overrides = live(self._deps.model_idle_timeout_overrides)() or {}
+            if overrides:
+                from .idle_timeout import match_idle_timeout
+
+                matched = match_idle_timeout(overrides, model, effort)
+                if matched is not None:
+                    idle = float(matched)
+                    if first > 0 and idle > first:
+                        first = idle
+        return first, idle
+
+    def _reset_first_event(self, state: _StreamState,
+                           model: str | None = None,
+                           effort: str | None = None) -> None:
         """渠道开启内部新会话重试时，刷新未出帧阶段的首事件等待截止时刻。"""
         if not state.in_first_event:
             return
-        first = float(live(self._deps.first_event_timeout_seconds)() or 0)
+        first, _ = self._effective_timeouts(model, effort)
         if first > 0 and state.deadline is not None:
             state.deadline = self._clock() + first
 
@@ -2019,14 +2052,7 @@ class Executor:
         重新计首事件」，故每次进入新凭证时由 `_stream_loop` 重置）。
         """
         state.in_first_event = not emitted
-        first = float(live(self._deps.first_event_timeout_seconds)() or 0)
-        idle = float(live(self._deps.stream_idle_timeout_seconds)() or 0)
-        if self._deps.model_idle_timeout_overrides is not None:
-            overrides = live(self._deps.model_idle_timeout_overrides)() or {}
-            if overrides:
-                from .idle_timeout import resolve_idle_timeout
-
-                idle = float(resolve_idle_timeout(overrides, model, effort, idle))
+        first, idle = self._effective_timeouts(model, effort)
         timeout = idle if emitted else first
         phase = "idle" if emitted else "first_event"
         while True:
@@ -2460,8 +2486,17 @@ class Executor:
                                       started=started, username=username)
             progressed = False
             queued_wait: float | None = None
-            with first_event_reset_scope(
-                functools.partial(self._reset_first_event, read_state)
+            outbound_effort = self._outbound_effort(provider_id, payload)
+            eff_first, eff_idle = self._effective_timeouts(target.model, outbound_effort)
+            eff_transport = max(eff_first, eff_idle)
+            with (
+                first_event_reset_scope(
+                    functools.partial(
+                        self._reset_first_event, read_state,
+                        model=target.model, effort=outbound_effort,
+                    )
+                ),
+                stream_timeout_scope(eff_transport if eff_transport > 0 else None),
             ):
                 reader = _TimedReader(iterator)
             try:
@@ -2474,7 +2509,9 @@ class Executor:
                             if self._deps.complete_timeout_seconds > 0
                             else contextlib.nullcontext()):
                     while True:
-                        event = await self._next_event(reader, read_state, progressed)
+                        event = await self._next_event(
+                            reader, read_state, progressed,
+                            model=target.model, effort=outbound_effort)
                         if event is None:
                             break
                         progressed = progressed or _is_data_event(event)
