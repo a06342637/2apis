@@ -202,10 +202,11 @@ async def test_tools_with_dates_and_fetch_alias_route():
     app.include_router(router)
 
 
-async def test_miora_caches_applied_tier_and_effort_and_parallelizes_cold_updates():
+async def test_miora_caches_confirmed_settings_and_reapplies_effort_after_tier_change():
     from src.provider.miora.client import MioraClient, _Account
 
     calls: list[tuple[str, dict]] = []
+    runtime_control: dict[str, str | None] = {"tier": None, "effort": None}
 
     class FakeConn:
         async def __aenter__(self):
@@ -231,10 +232,20 @@ async def test_miora_caches_applied_tier_and_effort_and_parallelizes_cold_update
         return "https://rt.example", "tok"
 
     async def fake_session(cred, account):
+        # This turn's session is created only after both runtime controls are ready.
+        assert runtime_control["tier"] is not None
+        assert runtime_control["effort"] is not None
         return "sess_1"
 
     async def fake_request(cred, method, url, body=None, **kwargs):
-        calls.append((url.rsplit("/", 1)[-1], dict(body or {})))
+        stage = url.rsplit("/", 1)[-1]
+        assert method == "POST" and stage in {"update-subagent-models", "update-effort"}
+        calls.append((stage, dict(body or {})))
+        if stage == "update-subagent-models":
+            runtime_control["tier"] = body["tierKey"]
+            runtime_control["effort"] = None
+        else:
+            runtime_control["effort"] = body["effort"]
         return {}
 
     async def fake_init(conn, session):
@@ -251,12 +262,16 @@ async def test_miora_caches_applied_tier_and_effort_and_parallelizes_cold_update
 
     prompt = [{"type": "text", "text": "hi"}]
 
-    # Turn 1: both tier and effort needed -> both called (in parallel)
+    # Turn 1: confirm tier, then the requested effort, before creating the session.
     async for _ in provider._stream_session_once(
         cred, account, {"reasoning_effort": "medium"}, prompt, ("m1", "pro"),
     ):
         pass
-    assert sorted(name for name, _ in calls) == ["update-effort", "update-subagent-models"]
+    assert calls == [
+        ("update-subagent-models", {"tierKey": "pro"}),
+        ("update-effort", {"effort": "medium"}),
+    ]
+    assert runtime_control == {"tier": "pro", "effort": "medium"}
 
     # Turn 2: same tier & effort -> 0 REST calls
     calls.clear()
@@ -266,12 +281,16 @@ async def test_miora_caches_applied_tier_and_effort_and_parallelizes_cold_update
         pass
     assert calls == []
 
-    # Turn 3: only tier changes -> only update-subagent-models
+    # Turn 3: changing tier invalidates effort; reapply exactly the requested value.
     async for _ in provider._stream_session_once(
         cred, account, {"reasoning_effort": "medium"}, prompt, ("m1", "max"),
     ):
         pass
-    assert [name for name, _ in calls] == ["update-subagent-models"]
+    assert calls == [
+        ("update-subagent-models", {"tierKey": "max"}),
+        ("update-effort", {"effort": "medium"}),
+    ]
+    assert runtime_control == {"tier": "max", "effort": "medium"}
 
     # Turn 4: only effort changes -> only update-effort
     calls.clear()
@@ -279,7 +298,17 @@ async def test_miora_caches_applied_tier_and_effort_and_parallelizes_cold_update
         cred, account, {"reasoning_effort": "high"}, prompt, ("m1", "max"),
     ):
         pass
-    assert [name for name, _ in calls] == ["update-effort"]
+    assert calls == [("update-effort", {"effort": "high"})]
+    assert runtime_control == {"tier": "max", "effort": "high"}
+
+    # Turn 5: unchanged confirmed controls still skip all redundant REST writes.
+    calls.clear()
+    async for _ in provider._stream_session_once(
+        cred, account, {"reasoning_effort": "high"}, prompt, ("m1", "max"),
+    ):
+        pass
+    assert calls == []
+    assert runtime_control == {"tier": "max", "effort": "high"}
 
 
 async def test_v0174_edge_branches_for_100_coverage(memory_repo):
