@@ -105,6 +105,14 @@ HOT_SETTINGS: tuple[HotSetting, ...] = (
                "1 核 1GB 建议 16；超过预算的单个请求返回 413。"
                "0 关闭此预算，并发限制仍生效。",
                minimum=0, maximum=512, group="resources"),
+    HotSetting("account_admission_timeout_seconds", float, "账号执行槽等待上限（秒）",
+               "Miora/小浣熊真实账号名额暂忙时本地等待，默认 60 秒；0 立即返回繁忙。"
+               "等待不占账号执行租约，不解除真实冷却，输入内存预算仍保留。",
+               minimum=0, maximum=300, group="resources"),
+    HotSetting("account_admission_max_queued_requests", int, "账号执行槽等待请求上限",
+               "默认 32，0 表示不排队；所有 Key 共享真实账号名额，不增加上游配额。"
+               "队列满返回本地繁忙，不暂停或冷却账号。",
+               minimum=0, maximum=256, group="resources"),
     HotSetting("default_model", str, "默认模型",
                "请求未指定 model（或为 auto/空）时使用的模型名。",
                group="model_routing"),
@@ -1220,6 +1228,14 @@ class RuntimeSettings:
     @property
     def resource_queue_timeout_seconds(self) -> float:
         return float(self.get("resource_queue_timeout_seconds"))
+
+    @property
+    def account_admission_timeout_seconds(self) -> float:
+        return float(self.get("account_admission_timeout_seconds"))
+
+    @property
+    def account_admission_max_queued_requests(self) -> int:
+        return int(self.get("account_admission_max_queued_requests"))
 
     @property
     def resource_input_budget_mb(self) -> int:

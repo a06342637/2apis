@@ -61,12 +61,13 @@ class _Collector:
         self.events.append(fields)
 
 
-def _executor(repo, provider: _Provider, collector: _Collector) -> Executor:
-    credentials, _db = repo
+def _executor(memory_repo, provider: _Provider, collector: _Collector) -> Executor:
+    credentials, _db = memory_repo
     credentials.add(provider="codebuddy", credential_data={"bearer_token": "t"})
     return Executor(ExecutorDeps(
         providers={"codebuddy": provider}, credentials=credentials,
-        scheduler=Scheduler(), default_model="glm-5.2", stats=collector))
+        scheduler=Scheduler(), default_model="glm-5.2", stats=collector,
+        effort_downgrade_enabled=True))
 
 
 _GOOD = [Event(kind=EventKind.CONTENT, content="ok"),
@@ -117,10 +118,10 @@ def test_is_effort_rejection_matches_only_explicit_markers():
 
 # ---------------------------------------------------------------- 流式：异常
 
-async def test_stream_http_effort_rejection_retries_lower_on_same_credential(repo):
+async def test_stream_http_effort_rejection_retries_lower_on_same_credential(memory_repo):
     provider = _Provider([_REJECT, _GOOD])
     collector = _Collector()
-    executor = _executor(repo, provider, collector)
+    executor = _executor(memory_repo, provider, collector)
 
     frames = [f async for f in executor.stream(_request("high"), username="alice")]
 
@@ -131,10 +132,10 @@ async def test_stream_http_effort_rejection_retries_lower_on_same_credential(rep
     assert collector.events[-1].get("error_type") is None
 
 
-async def test_stream_effort_rejection_at_lowest_effort_is_not_retried(repo):
+async def test_stream_effort_rejection_at_lowest_effort_is_not_retried(memory_repo):
     provider = _Provider([[_EffortRejected("bad effort")], _GOOD])
     collector = _Collector()
-    executor = _executor(repo, provider, collector)
+    executor = _executor(memory_repo, provider, collector)
 
     frames = [f async for f in executor.stream(_request("minimal"), username="alice")]
 
@@ -143,10 +144,10 @@ async def test_stream_effort_rejection_at_lowest_effort_is_not_retried(repo):
     assert b"invalid_request" in b"".join(frames)
 
 
-async def test_stream_effort_rejection_retries_only_once(repo):
+async def test_stream_effort_rejection_retries_only_once(memory_repo):
     provider = _Provider([[_EffortRejected("unsupported reasoning_effort")]] * 2)
     collector = _Collector()
-    executor = _executor(repo, provider, collector)
+    executor = _executor(memory_repo, provider, collector)
 
     frames = [f async for f in executor.stream(_request("high"), username="alice")]
 
@@ -155,10 +156,10 @@ async def test_stream_effort_rejection_retries_only_once(repo):
     assert b"invalid_request" in b"".join(frames)
 
 
-async def test_stream_invalid_without_effort_is_not_retried(repo):
+async def test_stream_invalid_without_effort_is_not_retried(memory_repo):
     provider = _Provider([[_EffortRejected("unsupported reasoning_effort")], _GOOD])
     collector = _Collector()
-    executor = _executor(repo, provider, collector)
+    executor = _executor(memory_repo, provider, collector)
 
     await anext(executor.stream(_request(None), username="alice"))
 
@@ -166,10 +167,10 @@ async def test_stream_invalid_without_effort_is_not_retried(repo):
     assert provider.efforts == [None]
 
 
-async def test_stream_invalid_non_effort_message_is_not_retried(repo):
+async def test_stream_invalid_non_effort_message_is_not_retried(memory_repo):
     provider = _Provider([[_EffortRejected("model not found")], _GOOD])
     collector = _Collector()
-    executor = _executor(repo, provider, collector)
+    executor = _executor(memory_repo, provider, collector)
 
     frames = [f async for f in executor.stream(_request("high"), username="alice")]
 
@@ -179,10 +180,10 @@ async def test_stream_invalid_non_effort_message_is_not_retried(repo):
 
 # ------------------------------------------------------------ 流式：error 事件
 
-async def test_stream_event_effort_rejection_retries_lower(repo):
+async def test_stream_event_effort_rejection_retries_lower(memory_repo):
     provider = _Provider([_STREAM_REJECT, _GOOD])
     collector = _Collector()
-    executor = _executor(repo, provider, collector)
+    executor = _executor(memory_repo, provider, collector)
 
     frames = [f async for f in executor.stream(_request("medium"), username="alice")]
 
@@ -193,10 +194,10 @@ async def test_stream_event_effort_rejection_retries_lower(repo):
 
 # -------------------------------------------------------------------- 非流式
 
-async def test_complete_http_effort_rejection_retries_lower(repo):
+async def test_complete_http_effort_rejection_retries_lower(memory_repo):
     provider = _Provider([_REJECT, _GOOD])
     collector = _Collector()
-    executor = _executor(repo, provider, collector)
+    executor = _executor(memory_repo, provider, collector)
 
     result = await executor.complete(_request("high", stream=False), username="alice")
 
@@ -205,10 +206,10 @@ async def test_complete_http_effort_rejection_retries_lower(repo):
     assert collector.events[-1]["ok"] is True
 
 
-async def test_complete_event_effort_rejection_retries_lower(repo):
+async def test_complete_event_effort_rejection_retries_lower(memory_repo):
     provider = _Provider([_STREAM_REJECT, _GOOD])
     collector = _Collector()
-    executor = _executor(repo, provider, collector)
+    executor = _executor(memory_repo, provider, collector)
 
     result = await executor.complete(_request("high", stream=False), username="alice")
 
@@ -216,10 +217,10 @@ async def test_complete_event_effort_rejection_retries_lower(repo):
     assert result["choices"][0]["message"]["content"] == "ok"
 
 
-async def test_complete_effort_rejection_retries_only_once(repo):
+async def test_complete_effort_rejection_retries_only_once(memory_repo):
     provider = _Provider([_REJECT] * 2)
     collector = _Collector()
-    executor = _executor(repo, provider, collector)
+    executor = _executor(memory_repo, provider, collector)
 
     from src.compat.openai.request import InvalidRequest
 
@@ -231,10 +232,10 @@ async def test_complete_effort_rejection_retries_only_once(repo):
 
 # ------------------------------------------------------------ 私有口径直测
 
-def test_clamp_effort_ignores_missing_or_equal_effort(repo):
+def test_clamp_effort_ignores_missing_or_equal_effort(memory_repo):
     collector = _Collector()
     provider = _Provider([_GOOD])
-    executor = _executor(repo, provider, collector)
+    executor = _executor(memory_repo, provider, collector)
     payload = {"reasoning_effort": "high"}
 
     assert executor._clamp_effort(payload, None) is payload

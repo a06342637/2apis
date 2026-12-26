@@ -241,7 +241,8 @@ async def respond_with_stream_start(frames: AsyncIterator[bytes],
     SDK 把「内容风控 / 上下文超限 / 坏图 / 工具 schema 拒收」当成成功响应继续重试。
 
     改判 `invalid_request` 为 400、`service_paused` 为 503，已提交的上游回合明确失败时
-    按原因返回 422（云端工具被拦截）或 502（上游空回复、回合未完成或工具响应无效）；
+    按原因返回 403（上游拒绝访问）、400（上游拒答）、422（云端工具被拦截）
+    或 502（上游空回复、回合未完成或工具响应无效）；
     其余终态（`no_healthy_credential` 等）维持 200 错误帧，
     避免改掉既有 503 / 排队语义。宽限内无首帧 → 照旧发头，取帧任务保留。
     """
@@ -271,6 +272,8 @@ async def respond_with_stream_start(frames: AsyncIterator[bytes],
         status = {"invalid_request": 400, "service_paused": 503,
                   "upstream_tool_blocked": 422, "upstream_empty_response": 502,
                   "upstream_incomplete_response": 502,
+                  "upstream_access_denied": 403, "upstream_refusal": 400,
+                  "account_queue_full": 503, "account_queue_timeout": 503,
                   "upstream_invalid_tool_response": 502,
                   "upstream_upload_timeout": 504, "upstream_upload_repeat": 422,
                   "upstream_upload_too_large": 413}.get(code)

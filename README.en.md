@@ -1,4 +1,6 @@
-# 2apis · v0.1.0
+# 2apis · v0.1.80
+
+Current source update: account-identity concurrency, bounded local admission, request-owned leases, and filtered-selection bulk group changes. A source version bump does not itself publish an image or deploy a server.
 
 Fork of [RobbsLuo/coding2api](https://github.com/RobbsLuo/coding2api), with Miora multi-account credentials, dynamic models, token refresh, and OpenAI/Anthropic endpoints. See the [Miora setup and protocol limitations](README.md#miora-接入). Client tools use a validated JSON bridge; output token limits are best effort. Original MIT attribution is retained.
 

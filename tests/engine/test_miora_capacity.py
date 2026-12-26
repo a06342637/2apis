@@ -63,3 +63,9 @@ def test_busy_half_open_probe_still_tries_slower_healthy_account(repo):
     assert selected == ids[1]
     assert executor._pending_probe == {}
     guard.release(key)
+
+
+@pytest.fixture()
+def repo(memory_repo):
+    """These SQL/scheduling cases do not test disk permissions or file locking."""
+    return memory_repo

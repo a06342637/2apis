@@ -570,7 +570,7 @@ def test_sandbox_notice_classifiers_reject_non_workspace_or_malformed_lists():
     assert handoff.attempts == {"unknown_notice:0": "failed"}
 
 
-async def test_unknown_caller_attempt_allows_final_text_summary_and_retries_unyielded_refusal(
+async def test_unknown_caller_attempt_allows_summary_and_retries_unmarked_failure(
     acp, api, monkeypatch,
 ):
     from src.provider.base import UpstreamIncompleteResponse
@@ -593,7 +593,7 @@ async def test_unknown_caller_attempt_allows_final_text_summary_and_retries_unyi
     with pytest.raises(MioraCloudToolBlocked):
         await collect(acp, api, [native(tool_id="virt-empty", title="caller__read"), FINISH])
 
-    # 2. Repeated unknown tool notice + stopReason="refusal" without visible output retries once.
+    # 2. Unknown tool notice + unmarked legacy failure without visible output retries once.
     prompts_seen: list[list[dict]] = []
 
     async def retry_rpc_frames(self, method, params):
@@ -609,8 +609,9 @@ async def test_unknown_caller_attempt_allows_final_text_summary_and_retries_unyi
             usage_frame = update("usage_update")
             usage_frame["params"]["update"]["usage"] = {"inputTokens": 10, "outputTokens": 2}
             yield usage_frame
-            yield {"result": {"stopReason": "refusal"}}
-            return
+            raise UpstreamIncompleteResponse(
+                "legacy unmarked failure", retryable_before_output=True,
+            )
         yield update("agent_message_chunk", PROPOSAL)
         yield FINISH
 
@@ -637,7 +638,7 @@ async def test_unknown_caller_attempt_allows_final_text_summary_and_retries_unyi
             "agent_message_chunk",
             'Tool "read" does not exist in the current tool set.',
         )
-        yield {"result": {"stopReason": "refusal"}}
+        raise UpstreamIncompleteResponse("legacy unmarked failure")
 
     monkeypatch.setattr(FakeAcp, "rpc_frames", double_refusal_frames)
     with pytest.raises(UpstreamIncompleteResponse):
@@ -656,7 +657,7 @@ async def test_unknown_caller_attempt_allows_final_text_summary_and_retries_unyi
             "agent_message_chunk",
             'Tool "read" does not exist in the current tool set.',
         )
-        yield {"result": {"stopReason": "refusal"}}
+        raise UpstreamIncompleteResponse("legacy unmarked failure")
 
     monkeypatch.setattr(FakeAcp, "rpc_frames", thought_then_refusal)
     with pytest.raises(UpstreamIncompleteResponse):
@@ -786,7 +787,7 @@ async def test_tool_block_retries_buffer_reasoning_and_self_heal_in_fresh_sessio
     assert len(prompts_seen) == 2
 
 
-async def test_refusal_retry_keeps_tool_block_retry_budget_and_caps_refusal_to_once(
+async def test_unmarked_failure_retry_keeps_tool_block_budget_and_caps_retry_to_once(
     acp, api, monkeypatch,
 ):
     from src.provider.base import UpstreamIncompleteResponse
@@ -808,8 +809,9 @@ async def test_refusal_retry_keeps_tool_block_retry_budget_and_caps_refusal_to_o
                 "agent_message_chunk",
                 'Tool "caller__read" does not exist in the current tool set.',
             )
-            yield {"result": {"stopReason": "refusal"}}
-            return
+            raise UpstreamIncompleteResponse(
+                "legacy unmarked failure", retryable_before_output=True,
+            )
         if len(prompts_seen) == 2:
             yield update("agent_thought_chunk", "discarded blocked thought")
             yield native(tool_id="exec-refusal-1", tool_kind="execute")
@@ -864,7 +866,9 @@ async def test_refusal_retry_keeps_tool_block_retry_budget_and_caps_refusal_to_o
             "agent_message_chunk",
             'Tool "caller__read" does not exist in the current tool set.',
         )
-        yield {"result": {"stopReason": "refusal"}}
+        raise UpstreamIncompleteResponse(
+            "legacy unmarked failure", retryable_before_output=True,
+        )
 
     monkeypatch.setattr(FakeAcp, "rpc_frames", always_refusal)
     async with httpx.AsyncClient(transport=transport) as http:
