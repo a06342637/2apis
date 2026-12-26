@@ -22,6 +22,7 @@ class PrepareProbe:
         self.resets = []
         self.runtime_calls = 0
         self.runtime_creations = 0
+        self.sessions = 0
         self.on_write = None
         self.on_session = None
         monkeypatch.setattr(self.client, "_runtime", self.runtime)
@@ -52,6 +53,7 @@ class PrepareProbe:
 
     async def session(self, credential, account):
         assert credential is self.credential and account is self.account
+        self.sessions += 1
         if self.on_session is not None:
             await self.on_session()
         if not account.catalog_session_id:
@@ -123,7 +125,7 @@ async def test_double_write_confirms_tier_before_starting_effort(probe):
 
 @pytest.mark.parametrize(("tier", "applied_tier", "applied_effort", "stages"), [
     ("pro", ("rt-1", "pro"), ("", ""), ["effort"]),
-    ("pro", ("", ""), ("rt-1", "medium"), ["tier"]),
+    ("pro", ("", ""), ("rt-1", "medium"), ["tier", "effort"]),
     ("pro", ("rt-1", "pro"), ("rt-1", "medium"), []),
     ("", ("rt-1", "existing"), ("", ""), ["effort"]),
     ("", ("rt-1", "existing"), ("rt-1", "medium"), []),
@@ -181,23 +183,21 @@ async def test_failed_stage_never_commits_unconfirmed_state(probe, stage, failur
     assert caught.value is error
     assert probe.runtime_calls == 1
     assert [write[0] for write in probe.writes] == {
-        "session": [], "tier": ["tier"], "effort": ["tier", "effort"],
+        "session": ["tier", "effort"], "tier": ["tier"], "effort": ["tier", "effort"],
     }[stage]
+    confirmed_tier = ("", "") if stage == "tier" else ("rt-1", "pro")
+    confirmed_effort = ("rt-1", "medium") if stage == "session" else ("", "")
+    assert probe.sessions == (1 if stage == "session" else 0)
     if failure in {"ordinary-503", "timeout"}:
         assert len(probe.resets) == 1
         assert probe.account.runtime_id == probe.account.catalog_session_id == ""
         assert probe.account.applied_tier == probe.account.applied_effort == ("", "")
-        assert probe.resets[0][2] == (
-            ("rt-1", "pro") if stage == "effort" else ("old-runtime", "old-tier")
-        )
-        assert probe.resets[0][3] == ("old-runtime", "high")
+        assert probe.resets[0][2:] == (confirmed_tier, confirmed_effort)
     else:
         assert not probe.resets
         assert probe.account.runtime_id == "rt-1"
-        assert probe.account.applied_tier == (
-            ("rt-1", "pro") if stage == "effort" else ("old-runtime", "old-tier")
-        )
-        assert probe.account.applied_effort == ("old-runtime", "high")
+        assert probe.account.applied_tier == confirmed_tier
+        assert probe.account.applied_effort == confirmed_effort
     assert not probe.active
 
 
@@ -207,7 +207,7 @@ async def test_failed_stage_never_commits_unconfirmed_state(probe, stage, failur
     (500, b"Sandbox updated but runtime env sync failed"),
 ])
 @pytest.mark.parametrize("persistent", [False, True])
-async def test_transient_prepare_retries_only_once_on_fresh_runtime(
+async def test_transient_prepare_retries_only_once_with_revalidation(
     probe, stage, status, body, persistent,
 ):
     error = MioraHTTPError(status, body)
@@ -233,6 +233,9 @@ async def test_transient_prepare_retries_only_once_on_fresh_runtime(
             await probe.prepare(payload={"messages": [], "reasoning_effort": "high"})
         assert caught.value.status == (502 if status == 400 else status)
         assert caught.value.body == body
+        assert caught.value.prepare_stage == {
+            "tier": "update-subagent-models", "effort": "update-effort", "session": "session",
+        }[stage]
         assert len(probe.resets) == 2
         assert probe.account.runtime_id == probe.account.catalog_session_id == ""
         assert probe.account.applied_tier == probe.account.applied_effort == ("", "")
@@ -246,9 +249,11 @@ async def test_transient_prepare_retries_only_once_on_fresh_runtime(
     assert probe.runtime_calls == probe.runtime_creations == 2
     assert not probe.active
     first_writes = [write[0] for write in probe.writes if write[1] == "rt-1"]
-    assert first_writes == {"session": [], "tier": ["tier"], "effort": ["tier", "effort"]}[stage]
-    assert probe.resets[0][2] == (("rt-1", "pro") if stage == "effort" else ("", ""))
-    assert probe.resets[0][3] == ("", "")
+    assert first_writes == {
+        "session": ["tier", "effort"], "tier": ["tier"], "effort": ["tier", "effort"],
+    }[stage]
+    assert probe.resets[0][2] == (("rt-1", "pro") if stage != "tier" else ("", ""))
+    assert probe.resets[0][3] == (("rt-1", "high") if stage == "session" else ("", ""))
     assert all(write[2] == {"effort": "high"} for write in probe.writes if write[0] == "effort")
     # No old-runtime write can wake up after reset or after prepare has returned.
     writes = list(probe.writes)
@@ -285,12 +290,33 @@ async def test_cancelled_prepare_leaves_no_background_write_or_retry(probe, stag
         await asyncio.gather(task, return_exceptions=True)
     assert not probe.active
     assert probe.runtime_calls == 1 and not probe.resets
-    assert probe.account.applied_tier == (("rt-1", "pro") if stage == "effort" else ("", ""))
-    assert probe.account.applied_effort == ("", "")
+    assert probe.account.applied_tier == (("rt-1", "pro") if stage != "tier" else ("", ""))
+    assert probe.account.applied_effort == (("rt-1", "medium") if stage == "session" else ("", ""))
+    assert probe.sessions == (1 if stage == "session" else 0)
     writes = list(probe.writes)
     release.set()
     await asyncio.sleep(0)
     assert probe.writes == writes
     assert [write[0] for write in writes] == {
-        "session": [], "tier": ["tier"], "effort": ["tier", "effort"],
+        "session": ["tier", "effort"], "tier": ["tier"], "effort": ["tier", "effort"],
     }[stage]
+
+
+@pytest.mark.parametrize("failure", ["http", "timeout", "cancel"])
+async def test_runtime_failure_creates_no_session_or_writes(probe, failure, monkeypatch):
+    async def failed_runtime(_credential, _account):
+        assert not probe.active
+        probe.runtime_calls += 1
+        if failure == "http":
+            raise MioraHTTPError(500, b"runtime unavailable")
+        if failure == "timeout":
+            raise httpx.ReadTimeout("runtime lookup timeout")
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(probe.client, "_runtime", failed_runtime)
+    exception = {"http": MioraHTTPError, "timeout": httpx.ReadTimeout,
+                 "cancel": asyncio.CancelledError}[failure]
+    with pytest.raises(exception):
+        await probe.prepare()
+    assert probe.runtime_calls == 1
+    assert probe.sessions == 0 and not probe.writes and not probe.active and not probe.resets

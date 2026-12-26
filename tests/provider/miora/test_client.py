@@ -553,7 +553,7 @@ async def test_same_account_project_aliases_share_lock_and_effort_is_reset(acp, 
             for request in requests
             if request.url.path.endswith("/update-subagent-models")
         ]
-        assert tier_bodies == [{"tierKey": "observed-default"}] * 2
+        assert tier_bodies == [{"tierKey": "observed-default"}]
 
 
 async def test_idle_project_alias_eviction_keeps_shared_identity_lock(monkeypatch):
@@ -1572,3 +1572,20 @@ async def test_lifecycle_business_error_http_200_is_retried(monkeypatch):
         assert await client._session(MioraCredential("long"), account) == "session"
         assert len(calls) == 2 and account.runtime_id == "runtime"
         await client.aclose()
+
+
+async def test_locked_stream_fetches_empty_catalog_without_reacquiring_identity(acp, api):
+    _requests, transport = api
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = MioraClient(short_client=http, stream_client=http)
+        credential = MioraCredential("long", uid="locked-catalog-user")
+        account = client._account(credential)
+        assert not account.models
+        async with client._account_turn(account):
+            events = [event async for event in client.stream_chat_locked(
+                credential, {"messages": []}, "primary-model", account,
+            )]
+        assert account.models
+        assert [event.kind for event in events] == [EventKind.CONTENT, EventKind.FINISH]
+        assert events[0].content == "answer"
+        assert not account.lock.locked()

@@ -22,6 +22,7 @@ from ..model_alias import parse_model_aliases
 from ..provider.base import Model
 from ..provider.miora.subscription import subscription_signature
 from ..provider.naming import normalize_model_key
+from ..provider.proxy import EgressUnavailable
 from ..request_context import credential_scope, log_provider_scope
 from .deps import Services
 from .model_merge import _build_aliases, _merge_provider, _model_label, _sort_key, _visible
@@ -37,6 +38,7 @@ MIORA_ACCOUNT_CATALOG_BUDGET_SECONDS = 25.0
 MIORA_CATALOG_TIMEOUT_RETRY_SECONDS = 15.0
 MIORA_CATALOG_SETTLE_SECONDS = 0.5
 MIORA_WARMUP_COOLDOWN_SECONDS = 60.0
+RACCOON_CATALOG_WORKERS = 4
 
 
 async def _ready_miora_tables(
@@ -82,6 +84,46 @@ def _remember(services: Services, account_id: str, entry: tuple[float, dict[str,
     services.credential_model_display_cache[account_id] = display
     while len(services.credential_model_cache) > MAX_ACCOUNT_MODEL_CACHES:
         _forget(services, next(iter(services.credential_model_cache)))
+
+
+def _raccoon_snapshot(
+    services: Services, account_id: str,
+) -> tuple[dict[str, Any], str] | None:
+    """在 CID 锁内校验现存账号；等待槽位与 HTTP 后均不可沿用旧票据/成员状态。"""
+    try:
+        candidate = next((row for row in services.credentials.candidates()
+                          if row.credential_id == account_id), None)
+        if (candidate is None or candidate.provider != "raccoon"
+                or not candidate.enabled or candidate.disabled
+                or "raccoon" not in services.registry
+                or candidate.is_token_expired_unrefreshable(int(time.time()))):
+            _forget(services, account_id)
+            return None
+        data = services.credentials.credential_data(account_id)
+        if data is None:
+            _forget(services, account_id)
+            return None
+        version = hashlib.sha256(json.dumps(data, sort_keys=True,
+            separators=(",", ":")).encode()).hexdigest()
+        return data, version
+    except Exception as error:  # noqa: BLE001 - 读票失败不能复用或发布旧账号目录
+        reason = ("凭证解密失败" if isinstance(error, CredentialDecryptError)
+                  else type(error).__name__)
+        logger.warning("绑定账号目录凭证读取失败 %s: %s", account_id, reason)
+        _forget(services, account_id)
+        return None
+
+
+def _raccoon_version_matches(services: Services, account_id: str, version: str) -> bool:
+    snapshot = _raccoon_snapshot(services, account_id)
+    if snapshot is None:
+        return False
+    if snapshot[1] != version:
+        # 全池收齐前，另一个请求可能已缓存了新票；只丢仍非当前版本的旧表。
+        if services.credential_model_versions.get(account_id) != snapshot[1]:
+            _forget(services, account_id)
+        return False
+    return True
 
 
 def _interleave_buckets(
@@ -178,6 +220,7 @@ async def account_model_tables(
     ready_for_chat: Callable[[dict[str, dict[str, Model]]], bool] | None = None,
     exact_chat_model: str | None = None,
     fast_listing: bool = False,
+    raccoon_parallel: bool = False,
 ) -> dict[str, dict[str, Model]]:
     """仅加载已选启用账号；聊天可提前结束，显式目录读取仍收集所有就绪结果。"""
     if parse_provider_bindings(provider_binding) != ("miora",) or include_unavailable or force:
@@ -194,6 +237,7 @@ async def account_model_tables(
     cached = dict(services.credential_model_cache)
     versions = dict(services.credential_model_versions)
     displays = dict(services.credential_model_display_cache)
+    raccoon_versions: dict[str, str] = {}
     now_ts = int(time.time())
     candidates = []
     for candidate in current:
@@ -217,6 +261,10 @@ async def account_model_tables(
             return None
         # 缓存路径只做同步校验，不抢已解锁但仍有排队者的编辑锁。
         async with (nullcontext() if cached_only else lock):
+            raccoon_chat = raccoon_parallel and candidate.provider == "raccoon"
+            snapshot = _raccoon_snapshot(services, account_id) if raccoon_chat else None
+            if raccoon_chat and snapshot is None:
+                return None
             previous = services.credential_model_cache.get(account_id, cached.get(account_id))
             previous_version = services.credential_model_versions.get(
                 account_id, versions.get(account_id))
@@ -225,7 +273,8 @@ async def account_model_tables(
             if cached_only and (previous is None or now - previous[0] >= max_age):
                 return None
             try:
-                data = services.credentials.credential_data(account_id)
+                data = snapshot[0] if snapshot is not None else (
+                    services.credentials.credential_data(account_id))
                 if data is None:
                     _forget(services, account_id)
                     return None
@@ -250,6 +299,8 @@ async def account_model_tables(
                     and (previous_display is not None or exact_chat_model in previous[1])):
                 if not allow_stale:
                     _remember(services, account_id, previous, version, previous_display)
+                if raccoon_chat:
+                    raccoon_versions[account_id] = version
                 return previous_display if include_unavailable else previous[1]
             if cached_only:
                 return None
@@ -265,6 +316,15 @@ async def account_model_tables(
                                     models, media_skipped = await for_chat(data, exact_chat_model)
                                 else:
                                     models = await provider.list_models(data)
+                    elif raccoon_chat:
+                        # 必须先拿 CID 锁、验证热缓存，再占全局 HTTP 槽；followers 不占槽。
+                        async with services.raccoon_catalog_slots:
+                            snapshot = _raccoon_snapshot(services, account_id)
+                            if snapshot is None:
+                                return None
+                            data, version = snapshot
+                            same = previous_version == version
+                            models = await provider.list_models(data)
                     else:
                         models = await provider.list_models(data)
                     entries = {model.id.lower(): model for model in models}
@@ -272,6 +332,11 @@ async def account_model_tables(
                              if model.account_available is not False}
                     display = None if media_skipped else entries
                 except Exception as error:  # noqa: BLE001 - 单账号失败不能扩大账号范围
+                    if raccoon_chat and isinstance(error, EgressUnavailable):
+                        # 显式出口未就绪是本地故障，不能记负缓存/续 TTL 或惩罚账号。
+                        raise
+                    if raccoon_chat and not _raccoon_version_matches(services, account_id, version):
+                        return None
                     detail = error_text(error)
                     logger.warning("绑定账号目录拉取失败 %s: %s", account_id, detail)
                     body = getattr(error, "body", None)
@@ -299,7 +364,11 @@ async def account_model_tables(
                         # 仅对瞬时超时做 15s 快速重试；协议异常走 5m TTL，避免打爆目录槽位。
                         now = (time.monotonic() + MIORA_CATALOG_TIMEOUT_RETRY_SECONDS
                                - ACCOUNT_MODEL_TTL_SECONDS)
+            if raccoon_chat and not _raccoon_version_matches(services, account_id, version):
+                return None
             _remember(services, account_id, (now, table), version, display)
+            if raccoon_chat:
+                raccoon_versions[account_id] = version
             return display if include_unavailable else table
 
     async def load_miora(candidate: Candidate) -> dict[str, Model] | None:
@@ -371,21 +440,40 @@ async def account_model_tables(
             _schedule_miora_chat_warmup(services, missing, exact_chat_model=exact_chat_model)
         return warm_miora
 
+    raccoon_candidates = [candidate for candidate in other_candidates
+                          if raccoon_parallel and candidate.provider == "raccoon"]
+    sequential_candidates = [candidate for candidate in other_candidates
+                             if not raccoon_parallel or candidate.provider != "raccoon"]
+    raccoon_values: dict[str, dict[str, Model] | None] = {}
+    queue = iter(raccoon_candidates)
+
+    async def raccoon_worker() -> None:
+        # request-owned 固定 worker，不为每个 CID 创建任务，也不提前丢掉合法池。
+        for candidate in queue:
+            raccoon_values[candidate.credential_id] = await load(candidate)
+
     # 账号锁仍去重；不同 Miora 账号不再串行等待前一个运行时。
-    # 其他渠道保持原有顺序，同一 HTTP 请求被取消时同时关闭所有子任务。
-    async with asyncio.TaskGroup() as group:
-        miora_tasks = (
-            {}
-            if warm_miora is not None
-            else {candidate.credential_id: group.create_task(load_miora(candidate))
-                  for candidate in miora_candidates}
-        )
-        other = {candidate.credential_id: await load(candidate) for candidate in other_candidates}
-        partial = (
-            await _ready_miora_tables(miora_tasks, ready_check)
-            if ready_check is not None and miora_tasks
-            else None
-        )
+    # 其他渠道保持原有顺序，同一 HTTP 请求被取消时同时关闭并 await 所有子任务。
+    try:
+        async with asyncio.TaskGroup() as group:
+            for _ in range(min(RACCOON_CATALOG_WORKERS, len(raccoon_candidates))):
+                group.create_task(raccoon_worker())
+            miora_tasks = (
+                {}
+                if warm_miora is not None
+                else {candidate.credential_id: group.create_task(load_miora(candidate))
+                      for candidate in miora_candidates}
+            )
+            other = {candidate.credential_id: await load(candidate)
+                     for candidate in sequential_candidates}
+            partial = (
+                await _ready_miora_tables(miora_tasks, ready_check)
+                if ready_check is not None and miora_tasks
+                else None
+            )
+    except* EgressUnavailable as errors:
+        # TaskGroup 已取消并 await 所有兄弟；保留原类供既有 503/Retry-After handler 识别。
+        raise errors.exceptions[0] from None
     miora_values = (
         warm_miora
         if warm_miora is not None
@@ -399,7 +487,13 @@ async def account_model_tables(
             if candidate.credential_id not in miora_values
         )
         _schedule_miora_chat_warmup(services, missing, exact_chat_model=exact_chat_model)
-    values = {**other, **miora_values}
+    # 某个 worker 完成后，等待其余合法池期间账号仍可能被删除/暂停/换票。
+    for account_id, table in raccoon_values.items():
+        if table is not None and not _raccoon_version_matches(
+            services, account_id, raccoon_versions[account_id],
+        ):
+            raccoon_values[account_id] = None
+    values = {**other, **raccoon_values, **miora_values}
     return {row.credential_id: table for row in candidates
             if (table := values.get(row.credential_id)) is not None}
 

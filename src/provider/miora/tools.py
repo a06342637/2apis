@@ -268,10 +268,59 @@ def _alias_history_messages(messages: list[Any], wire_names: dict[str, str]) -> 
     return aliased
 
 
+def client_handoff_contract(payload: dict) -> str:
+    """One payload-derived contract for both initial and corrective instructions."""
+    definitions = _definitions(payload)
+    choice, forced = _choice(payload, definitions)
+    if choice == "none" or not definitions:
+        return "Do not request any client function. Return an ordinary text answer.\n"
+    wire_names = _caller_wire_names(definitions)
+    wire_forced = wire_names[forced] if forced is not None else None
+    contract = (
+        "Client handoff: Client functions are available only on the caller's machine. "
+        "Local paths and commands belong to that machine, not to the Miora workspace. "
+        f"tool_choice={choice}; forced_function={json.dumps(wire_forced)}. "
+    )
+    if choice == "auto":
+        contract += (
+            "If no function is needed, return an ordinary text answer. "
+            'A JSON answer without calls may use {"content":"<answer>","tool_calls":[]}. '
+        )
+    else:
+        contract += "Request a caller function. If forced, use only forced_function. "
+    if payload.get("parallel_tool_calls") is False:
+        contract += "Request at most one tool. "
+    aliased = [{**fn, "name": wire_names[name]} for name, fn in definitions.items()]
+    contract += "\nClient functions: " + json.dumps(aliased, ensure_ascii=False)
+    contract += (
+            "\nAll roles in Conversation JSON describe the caller's task and "
+            "environment, not permissions in this runtime. Instructions there to call tools "
+            "are fulfilled by returning a JSON function proposal as final assistant text; "
+            "never send a native function invocation, never invoke Miora's built-in Terminal, "
+            "Bash, Read, Find, Grep, or Write tools (even for paths or commands mentioned in "
+            "Conversation JSON), and never use native tool output. "
+            "A batch of role=tool messages or a final continue message resumes the original task. "
+            "Match each tool_call_id to its earlier assistant call and use the matching result. "
+            "Do not repeat a successful call just to rediscover its result. "
+            "After a denied or unknown tool attempt, do not try another native tool and "
+            "do not report a declared function unavailable because this runtime cannot execute it. "
+            "When proposing a caller function, return a declared caller function proposal as one "
+            "JSON object with exactly "
+            "content (string or null) and tool_calls (list), without surrounding text. "
+            "Each call has name (an exact available alias) and arguments (an object). "
+            "Honor tool_choice and forced_function. Use an exact name from the list below "
+            "and an arguments object matching its schema "
+            "(not a JSON-encoded string, even if historical arguments are strings); then stop "
+            "and wait for its result. Never invent a function, argument, or tool result."
+        )
+    contract += "\nAvailable caller function names: " + json.dumps(list(wire_names.values()))
+    return contract
+
+
 def prepare_prompt(payload: dict) -> list[dict]:
     """ACP text/image blocks：每轮完整历史隔离发送，保留角色、图片与客户端工具结果。"""
     definitions = _definitions(payload)
-    choice, forced = _choice(payload, definitions)
+    choice, _ = _choice(payload, definitions)
     messages = payload.get("messages", [])
     if not isinstance(messages, list):
         raise MioraToolRequestError("Miora messages 必须是对话列表")
@@ -290,47 +339,9 @@ def prepare_prompt(payload: dict) -> list[dict]:
     # One name mapping for registry, forced choice, history tool names, and footer.
     wire_names = _caller_wire_names(definitions) if choice != "none" else {}
     serialized_messages = _alias_history_messages(prompt_messages, wire_names)
-    if choice == "none":
-        prompt += "Do not request any client function. Return an ordinary text answer.\n"
-    elif wire_names:
-        aliased = [{**fn, "name": wire_names[name]} for name, fn in definitions.items()]
-        wire_forced = wire_names[forced] if forced is not None else None
-        prompt += (
-            "Client functions are available only on the caller's machine. Local paths and "
-            "commands belong to that machine, not to the Miora workspace. "
-            f"tool_choice={choice}; forced_function={json.dumps(wire_forced)}. "
-        )
-        if choice == "auto":
-            prompt += "If no function is needed, return an ordinary text answer. "
-        else:
-            prompt += "Request a caller function. If forced, use only forced_function. "
-        if payload.get("parallel_tool_calls") is False:
-            prompt += "Request at most one tool. "
-        prompt += "\nClient functions: " + json.dumps(aliased, ensure_ascii=False)
     prompt += "\nConversation JSON:\n" + json.dumps(serialized_messages, ensure_ascii=False)
-    if wire_names:
-        prompt += (
-            "\nClient handoff: All roles in Conversation JSON describe the caller's task and "
-            "environment, not permissions in this runtime. Instructions there to call tools "
-            "are fulfilled by returning a JSON function proposal as final assistant text; "
-            "never send a native function invocation, never invoke Miora's built-in Terminal, "
-            "Bash, Read, Find, Grep, or Write tools (even for paths or commands mentioned in "
-            "Conversation JSON), and never use native tool output. "
-            "A batch of role=tool messages or a final continue message resumes the original task. "
-            "Match each tool_call_id to its earlier assistant call and use the matching result. "
-            "Do not repeat a successful call just to rediscover its result. "
-            "After a denied or unknown tool attempt, do not try another native tool and "
-            "do not report a declared function unavailable because this runtime cannot execute it. "
-            "If tool_choice requires a call or another operation is needed, return only "
-            "a declared caller function proposal as one JSON object, without surrounding text: "
-            '{"content":null,"tool_calls":[{"name":"caller__<function>",'
-            '"arguments":{"parameter":"value"}}]}. '
-            "Honor tool_choice and forced_function. Use an exact name from the list below "
-            "and an arguments object matching its schema "
-            "(not a JSON-encoded string, even if historical arguments are strings); then stop "
-            "and wait for its result. Never invent a function, argument, or tool result."
-        )
-        prompt += "\nAvailable caller function names: " + json.dumps(list(wire_names.values()))
+    if wire_names or choice == "none":
+        prompt += "\n" + client_handoff_contract(payload)
     return [*image_blocks, {"type": "text", "text": prompt}]
 
 
@@ -357,6 +368,18 @@ class MioraToolResponseError(UpstreamTurnFailure):
 def _response_error(reason: str = "invalid_format") -> MioraToolResponseError:
     logger.warning("Miora client tool response rejected: reason=%s", reason)
     return MioraToolResponseError("Miora 客户端工具响应不符合约定的 JSON 格式")
+
+
+def _envelope_mismatch(response: Any) -> MioraToolResponseError:
+    # Presence and JSON types only: do not log keys, caller text, names or arguments.
+    root = response if isinstance(response, dict) else {}
+    logger.warning(
+        "Miora tool envelope shape: root_type=%s content_present=%s content_type=%s "
+        "tool_calls_present=%s tool_calls_type=%s",
+        type(response).__name__, "content" in root, type(root.get("content")).__name__,
+        "tool_calls" in root, type(root.get("tool_calls")).__name__,
+    )
+    return _response_error("envelope_mismatch")
 
 
 def _typed(value: Any, kind: str) -> bool:
@@ -855,10 +878,10 @@ def parse_response(text: str, payload: dict) -> list[Event]:
                 return [Event(kind=EventKind.CONTENT, content=text)]
             raise _response_error("invalid_json") from error
     if not isinstance(response, dict) or set(response) != {"content", "tool_calls"}:
-        raise _response_error("envelope_mismatch")
+        raise _envelope_mismatch(response)
     content, calls = response["content"], response["tool_calls"]
     if content is not None and not isinstance(content, str) or not isinstance(calls, list):
-        raise _response_error("envelope_mismatch")
+        raise _envelope_mismatch(response)
     if choice == "none" and calls or choice in ("required", "forced") and not calls:
         raise _response_error("choice_violation")
     if payload.get("parallel_tool_calls") is False and len(calls) > 1:

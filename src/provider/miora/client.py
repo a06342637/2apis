@@ -57,6 +57,7 @@ from .tools import (
     MioraCapabilityError,
     MioraToolRequestError,
     MioraToolResponseError,
+    client_handoff_contract,
     declared_tool_names,
     parse_image_block,
     parse_response,
@@ -528,12 +529,45 @@ def _reset_runtime(account: _Account) -> None:
     account.applied_effort = ("", "")
 
 
-def _is_transient_runtime_prepare_error(error: MioraHTTPError) -> bool:
+def _prepare_error_data(body: bytes) -> dict:
+    """Read only the observed bounded REST envelope, never arbitrary nested text."""
+    if len(body) > 8192:
+        return {}
+    try:
+        data = json.loads(body)
+    except (ValueError, RecursionError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _prepare_error_diagnostic(data: dict) -> tuple[int | None, int | None, bool | None, bool]:
+    status, code, created = data.get("httpStatus"), data.get("code"), data.get("taskCreated")
+    status = status if type(status) is int and 400 <= status <= 599 else None
+    code = code if type(code) is int and code in (10005, 10106) else None
+    created = created if type(created) is bool else None
+    message = data.get("message")
+    prefix = "Runtime API HTTP error 409: "
+    conflict = False
+    if isinstance(message, str) and message.startswith(prefix):
+        inner = _prepare_error_data(message[len(prefix):].encode(errors="replace"))
+        conflict = type(inner.get("code")) is int and inner.get("code") == 10106
+    return status, code, created, conflict
+
+
+def _is_transient_runtime_prepare_error(error: MioraHTTPError, stage: str) -> bool:
     lower = error.body.lower()
-    return (
-        (error.status == 400 and b"set effort failed" in lower)
-        or (error.status >= 500 and b"runtime env sync failed" in lower)
-    )
+    # Preserve the existing known direct failures; the observed outer-502 wrapper
+    # is accepted only at update-effort, before session creation or any prompt.
+    if ((error.status == 400 and b"set effort failed" in lower)
+            or (error.status >= 500 and b"runtime env sync failed" in lower)):
+        return True
+    data = _prepare_error_data(error.body)
+    return (stage == "update-effort" and error.status == 502
+            and type(data.get("code")) is int and data.get("code") == 10005
+            and data.get("failed") is True and "data" in data and data["data"] is None
+            and type(data.get("httpStatus")) is int and data.get("httpStatus") == 400
+            and data.get("taskCreated") is False
+            and data.get("message") == "set effort failed")
 
 
 def _text(value: Any) -> str:
@@ -706,6 +740,25 @@ class MioraClient(LazyClients):
             self._accounts.move_to_end(key)
         return account
 
+    def _runtime_aliases(self, account: _Account) -> list[_Account]:
+        """The identity lock owns all bounded account aliases of a real runtime."""
+        return [account, *(other for other in self._accounts.values()
+                           if other is not account and account.runtime_id
+                           and other.identity == account.identity
+                           and other.runtime_id == account.runtime_id)]
+
+    def _invalidate_runtime(self, account: _Account) -> None:
+        # Capture aliases before clearing the ID: by-project may return the same ID.
+        for alias in self._runtime_aliases(account):
+            _reset_runtime(alias)
+
+    def _invalidate_confirmation(self, account: _Account, *, tier: bool) -> None:
+        for alias in self._runtime_aliases(account):
+            if tier:
+                alias.applied_tier = ("", "")
+            # A tier write may also reset the runtime's effort configuration.
+            alias.applied_effort = ("", "")
+
     def _trim_accounts(self) -> None:
         for key, account in list(self._accounts.items()):
             if len(self._accounts) <= MAX_ACCOUNTS:
@@ -877,8 +930,7 @@ class MioraClient(LazyClients):
             if isinstance(runtime, dict) and not (
                 isinstance(runtime.get("links"), dict) and runtime["links"].get("acpLink")
             ):
-                account.runtime_id = ""
-                account.catalog_session_id = ""
+                self._invalidate_runtime(account)
         if not account.runtime_id:
             runtime = await self._request(
                 credential, "POST", f"{API}/cloud-agent/runtimes", body={"projectId": project}
@@ -928,18 +980,18 @@ class MioraClient(LazyClients):
                 models, selections = catalog_models(loaded, tiers)
                 break
             except AcpHTTPError as error:
-                _reset_runtime(account)
+                self._invalidate_runtime(account)
                 if attempt == 0 and error.status in (502, 503):
                     attempt = 1
                     logger.info(
-                        "Miora catalog ACP HTTP %d; retrying once with fresh runtime",
+                        "Miora catalog ACP HTTP %d; retrying once with runtime revalidation",
                         error.status,
                     )
                     continue
                 raise
             except UpstreamProtocolViolation:
                 # 链路无效或目录快照缺失：只丢本地引用，下一轮按原规则重新校验。
-                _reset_runtime(account)
+                self._invalidate_runtime(account)
                 raise
         account.models, account.selections = models, selections
         account.default_tier = default_tier(tiers)
@@ -1130,9 +1182,8 @@ class MioraClient(LazyClients):
                             "\nCorrection: Your previous attempt invoked a forbidden Miora "
                             "built-in cloud tool or returned malformed JSON. Never invoke "
                             "Terminal, Bash, Read, Find, Grep, Write, or any native tool. "
-                            "Return ONLY one valid JSON object matching "
-                            '{"content":null,"tool_calls":[{"name":"caller__<function>",'
-                            '"arguments":{"parameter":"value"}}]} as final assistant text.'
+                            "Follow the same caller contract as the original request.\n"
+                            + client_handoff_contract(payload)
                         ),
                     },
                 ]
@@ -1171,55 +1222,77 @@ class MioraClient(LazyClients):
         payload: dict,
         tier: str,
     ) -> tuple[str, str, str]:
-        """准备本轮 runtime/session/tier/effort；沙箱写档位瞬态错时清旧 runtime 自愈一次。"""
+        """Confirm runtime/tier/effort before creating this turn's isolated session."""
         attempt = 0
         while True:
             endpoint, token = await self._runtime(credential, account)
+            stage = "update-subagent-models"
             try:
-                session = await self._session(credential, account)
                 desired_effort = payload.get("reasoning_effort") or "medium"
+                # Reuse only successful matching confirmations under the shared identity
+                # lock. Every runtime write revokes all aliases before awaiting upstream.
+                for alias in self._runtime_aliases(account):
+                    if alias.applied_tier == (account.runtime_id, tier):
+                        account.applied_tier = alias.applied_tier
+                    if alias.applied_effort == (account.runtime_id, desired_effort):
+                        account.applied_effort = alias.applied_effort
                 need_tier = bool(tier) and account.applied_tier != (account.runtime_id, tier)
-                need_effort = account.applied_effort != (account.runtime_id, desired_effort)
                 # Both writes mutate the same runtime: confirm tier before effort,
                 # with no sibling task left writing after a failure/reset.
                 if need_tier:
+                    self._invalidate_confirmation(account, tier=True)
                     await self._request(
                         credential, "POST",
                         f"{API}/cloud-agent/runtimes/{account.runtime_id}/update-subagent-models",
                         body={"tierKey": tier},
                     )
                     account.applied_tier = (account.runtime_id, tier)
-                if need_effort:
+                stage = "update-effort"
+                if account.applied_effort != (account.runtime_id, desired_effort):
+                    self._invalidate_confirmation(account, tier=False)
                     await self._request(
                         credential, "POST",
                         f"{API}/cloud-agent/runtimes/{account.runtime_id}/update-effort",
                         body={"effort": desired_effort},
                     )
                     account.applied_effort = (account.runtime_id, desired_effort)
+                stage = "session"
+                session = await self._session(credential, account)
                 return endpoint, token, session
             except MioraHTTPError as error:
+                error.prepare_stage = stage
+                status, code, created, conflict = _prepare_error_diagnostic(
+                    _prepare_error_data(error.body)
+                )
+                logger.warning(
+                    "Miora preparation failed: stage=%s outer_status=%d business_status=%s "
+                    "business_code=%s task_created=%s session_conflict=%s attempt=%d",
+                    stage, error.status, status, code, created, conflict, attempt,
+                )
                 if isinstance(error, MioraLifecycleBusy):
                     raise
-                if _is_transient_runtime_prepare_error(error):
-                    # 沙箱运行时状态异常（set effort failed / env sync failed）：
-                    # 先清旧 runtime 现场重试一次，仍失败再按 502 软错换号，绝不归为模型不支持。
-                    _reset_runtime(account)
+                if _is_transient_runtime_prepare_error(error, stage):
+                    # Revalidate once via the existing by-project/detail/create protocol.
+                    # It may return the same runtime; never claim a fresh cloud instance.
+                    self._invalidate_runtime(account)
                     if attempt == 0:
                         attempt = 1
                         logger.info(
                             "Miora runtime prepare hit transient HTTP %d; "
-                            "retrying once with fresh runtime",
+                            "retrying once with runtime revalidation",
                             error.status,
                         )
                         continue
                     if error.status == 400:
-                        raise MioraHTTPError(502, error.body) from error
+                        wrapped = MioraHTTPError(502, error.body)
+                        wrapped.prepare_stage = stage
+                        raise wrapped from error
                     raise
                 if error.status >= 500:
-                    _reset_runtime(account)
+                    self._invalidate_runtime(account)
                 raise
             except httpx.TimeoutException:
-                _reset_runtime(account)
+                self._invalidate_runtime(account)
                 raise
 
     async def _stream_session_once(
@@ -1279,18 +1352,18 @@ class MioraClient(LazyClients):
                     break
                 except AcpHTTPError as error:
                     await stack.aclose()
-                    _reset_runtime(account)
+                    self._invalidate_runtime(account)
                     if connect_attempt == 0 and error.status in (502, 503):
                         connect_attempt = 1
                         logger.info(
-                            "Miora ACP pre-prompt HTTP %d; retrying once with fresh runtime",
+                            "Miora ACP pre-prompt HTTP %d; retrying once with runtime revalidation",
                             error.status,
                         )
                         continue
                     raise
                 except UpstreamProtocolViolation:
                     await stack.aclose()
-                    _reset_runtime(account)
+                    self._invalidate_runtime(account)
                     raise
             try:
                 async with aclosing(connection.rpc_frames("session/prompt", {
@@ -1403,8 +1476,8 @@ class MioraClient(LazyClients):
                 ):
                     retry_refusal[0] = True
                     return
-                if not progressed:
-                    account.runtime_id = ""
+                if not progressed and getattr(error, "stop_reason", None) != "refusal":
+                    self._invalidate_runtime(account)
                 if not paid or progressed:
                     error.may_be_credit_exhausted = False
                 if error.retryable_before_output and (

@@ -25,6 +25,7 @@ import threading
 import time
 from collections.abc import Callable
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import quote
@@ -35,6 +36,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from ...db.crypto import CredentialCipher, CredentialDecryptError
 from ...remote_backup.config import write_private
+from ..proxy import EgressUnavailable
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +46,8 @@ TUNNEL_CONNECT_TIMEOUT = 15.0
 PROBE_TIMEOUT = 15.0
 EGRESS_IP_TIMEOUT = 4.0
 SOCKS_RELAY_IDLE_SECONDS = 30.0
+MAINTENANCE_INTERVAL = 1.0
+MAINTENANCE_MAX_BACKOFF = 30.0
 _PROBE_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -345,31 +349,46 @@ class SshSocksTunnel:
         self.host_fingerprint = policy.seen_fingerprint or self.fingerprint
         return client
 
+    def _repair_ssh_unlocked(self) -> Any:
+        if self._closed.is_set():
+            raise RaccoonProxyError("SSH 隧道已关闭")
+        transport = self._ssh.get_transport() if self._ssh is not None else None
+        if transport is None or not transport.is_active():
+            old, self._ssh = self._ssh, None
+            if old is not None:
+                with suppress(Exception):
+                    old.close()
+            client = self._connect_ssh_unlocked()
+            if self._closed.is_set():
+                client.close()
+                raise RaccoonProxyError("SSH 隧道已关闭")
+            self._ssh = client
+            transport = client.get_transport()
+        return transport
+
+    def repair(self) -> None:
+        """仅修复 SSH transport，保留本地 listener 与连接池使用的 URL。"""
+        with self._ssh_lock:
+            self._repair_ssh_unlocked()
+
     def start(self) -> None:
         with self._ssh_lock:
-            self._ssh = self._connect_ssh_unlocked()
-        server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        server.bind(("127.0.0.1", 0))
-        server.listen(64)
-        server.settimeout(0.1)
-        self._server = server
-        self.local_port = int(server.getsockname()[1])
-        self._accept_thread = threading.Thread(
-            target=self._accept_loop, name=f"raccoon-ssh-{self.local_port}", daemon=True
-        )
-        self._accept_thread.start()
+            self._repair_ssh_unlocked()
+            server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            server.bind(("127.0.0.1", 0))
+            server.listen(64)
+            server.settimeout(0.1)
+            self._server = server
+            self.local_port = int(server.getsockname()[1])
+            self._accept_thread = threading.Thread(
+                target=self._accept_loop, name=f"raccoon-ssh-{self.local_port}", daemon=True
+            )
+            self._accept_thread.start()
 
     def _open_channel(self, dest_host: str, dest_port: int, peer_addr: tuple[str, int]) -> Any:
         with self._ssh_lock:
-            transport = self._ssh.get_transport() if self._ssh is not None else None
-            if transport is None or not transport.is_active():
-                old, self._ssh = self._ssh, None
-                if old is not None:
-                    with suppress(Exception):
-                        old.close()
-                self._ssh = self._connect_ssh_unlocked()
-                transport = self._ssh.get_transport()
+            transport = self._repair_ssh_unlocked()
             channel = transport.open_channel(
                 "direct-tcpip",
                 (dest_host, dest_port),
@@ -517,8 +536,16 @@ def _default_probe(
     }
 
 
+@dataclass(frozen=True, slots=True)
+class _ProxyRoute:
+    mode: str
+    url: str | None
+    local_port: int | None = None
+    alive: bool = False
+
+
 class RaccoonProxyService:
-    """小浣熊出口代理管理器：持久化、热切换、SSH 隧道生命周期与连通性检测。"""
+    """管理写入与 SSH 维护在线程中执行；聊天只读不可变出口快照。"""
 
     def __init__(
         self,
@@ -537,74 +564,111 @@ class RaccoonProxyService:
         self._probe_fn = probe_fn
         self._on_change = on_change
         self._lock = threading.Lock()
+        self._save_lock = threading.Lock()
+        self._maintenance_lock = threading.Lock()
         self._config = self.store.load()
         self._tunnel: SshSocksTunnel | None = None
+        self._route = _ProxyRoute(self._config.mode, self._config.build_direct_proxy_url())
+        self._generation = 0
+        self._closing = False
+        self._retry_at = 0.0
+        self._backoff = MAINTENANCE_INTERVAL
         self._last_error = ""
         self._last_test: dict[str, Any] | None = None
 
+    def _new_tunnel(self, config: RaccoonProxyConfig) -> SshSocksTunnel:
+        return self._tunnel_factory(
+            config.ssh_host, config.ssh_port, config.ssh_username,
+            config.ssh_password, config.ssh_fingerprint,
+        )
+
     def start(self) -> None:
+        self.maintain()
+
+    def begin_close(self) -> None:
+        """先关发布闸门；取消 to_thread 的 await 并不能停止其工作线程。"""
         with self._lock:
-            self._apply_unlocked(raise_on_ssh_error=False)
+            self._closing = True
+            self._generation += 1
+            self._route = _ProxyRoute(self._config.mode, None)
 
     def stop(self) -> None:
+        self.begin_close()
         with self._lock:
-            self._stop_tunnel_unlocked()
-
-    def _stop_tunnel_unlocked(self) -> None:
-        tunnel, self._tunnel = self._tunnel, None
+            tunnel, self._tunnel = self._tunnel, None
         if tunnel is not None:
             tunnel.close()
 
-    def _apply_unlocked(self, *, raise_on_ssh_error: bool) -> None:
-        self._stop_tunnel_unlocked()
-        self._last_error = ""
-        if self._config.mode != "ssh":
+    def maintain(self) -> None:
+        """单项有界 SSH 维护，不探测上游/IP，不持状态锁进行慢网络操作。"""
+        if not self._maintenance_lock.acquire(blocking=False):
             return
-        tunnel = self._tunnel_factory(
-            self._config.ssh_host,
-            self._config.ssh_port,
-            self._config.ssh_username,
-            self._config.ssh_password,
-            self._config.ssh_fingerprint,
-        )
         try:
-            tunnel.start()
-        except Exception as error:
-            tunnel.close()
-            self._last_error = str(error)
-            logger.warning("小浣熊 SSH 代理隧道启动失败：%s", self._last_error)
-            if raise_on_ssh_error:
-                raise
-            return
-        self._tunnel = tunnel
-
-    def _resolve_proxy_unlocked(self, *, include_env: bool) -> str | None:
-        mode = self._config.mode
-        if mode == "off":
-            return self.env_proxy if include_env else None
-        if mode in ("http", "socks5"):
-            return self._config.build_direct_proxy_url()
-        if self._tunnel is None or not self._tunnel.is_alive():
-            self._apply_unlocked(raise_on_ssh_error=False)
-        return self._tunnel.proxy_url if self._tunnel is not None else None
+            with self._lock:
+                if self._closing or self._config.mode != "ssh" or time.monotonic() < self._retry_at:
+                    return
+                generation, config, tunnel = self._generation, self._config, self._tunnel
+            candidate = None
+            error_message = ""
+            try:
+                candidate = tunnel if tunnel is not None else self._new_tunnel(config)
+                if tunnel is None:
+                    candidate.start()
+                else:
+                    candidate.repair()
+            except Exception as error:
+                error_message = (
+                    str(error) if isinstance(error, RaccoonProxyError)
+                    else f"SSH 连接失败：{type(error).__name__}"
+                )
+            with self._lock:
+                current = generation == self._generation and not self._closing
+                if current:
+                    self._last_error = error_message
+                    if error_message:
+                        self._retry_at = time.monotonic() + self._backoff
+                        self._backoff = min(self._backoff * 2, MAINTENANCE_MAX_BACKOFF)
+                    else:
+                        self._tunnel = candidate
+                        self._retry_at = 0.0
+                        self._backoff = MAINTENANCE_INTERVAL
+                    published = self._tunnel
+                    self._route = _ProxyRoute(
+                        "ssh", published.proxy_url if published is not None else None,
+                        published.local_port if published is not None else None,
+                        not error_message,
+                    )
+                retained = candidate is self._tunnel
+            if candidate is not None and not retained:
+                candidate.close()
+            if current and error_message:
+                logger.warning("小浣熊 SSH 出口维护失败：%s", error_message)
+        finally:
+            self._maintenance_lock.release()
 
     def effective_proxy(self) -> str | None:
-        with self._lock:
-            return self._resolve_proxy_unlocked(include_env=True)
+        route = self._route
+        if route.mode == "off":
+            return self.env_proxy
+        return self._route_url(route)
+
+    @staticmethod
+    def _route_url(route: _ProxyRoute) -> str:
+        if route.url is None:
+            raise EgressUnavailable("raccoon-managed-" + route.mode, retry_after=1)
+        return route.url
 
     def override_proxy(self) -> str | None:
-        """返回管理台显式代理 URL；未启用（mode=off）返回 None，回落 .env/池代理。"""
-        with self._lock:
-            return self._resolve_proxy_unlocked(include_env=False)
+        """无锁读一次快照；显式出口缺失时失败，唯有 off 可回落环境/凭证池。"""
+        route = self._route
+        return None if route.mode == "off" else self._route_url(route)
 
     def status(self) -> dict[str, Any]:
         with self._lock:
-            cfg = self._config
-            local_port = self._tunnel.local_port if self._tunnel is not None else None
-            tunnel_alive = self._tunnel.is_alive() if self._tunnel is not None else False
+            cfg, route = self._config, self._route
             active = (
-                (cfg.mode in ("http", "socks5"))
-                or (cfg.mode == "ssh" and tunnel_alive)
+                cfg.mode in ("http", "socks5")
+                or (cfg.mode == "ssh" and route.alive)
                 or (cfg.mode == "off" and bool(self.env_proxy))
             )
             return {
@@ -612,27 +676,55 @@ class RaccoonProxyService:
                 "runtime": {
                     "active": active,
                     "mode": cfg.mode,
-                    "summary": cfg.summary(env_proxy=self.env_proxy, local_port=local_port),
+                    "summary": cfg.summary(env_proxy=self.env_proxy, local_port=route.local_port),
                     "env_proxy_configured": bool(self.env_proxy),
-                    "local_port": local_port,
-                    "tunnel_alive": tunnel_alive,
+                    "local_port": route.local_port,
+                    "tunnel_alive": route.alive,
                     "last_error": self._last_error,
                     "last_test": self._last_test,
                 },
             }
 
     def save(self, payload: dict[str, Any]) -> dict[str, Any]:
-        with self._lock:
-            updated = merge_config(self._config, payload)
-            old_config = self._config
-            self._config = updated
+        with self._save_lock:
+            with self._lock:
+                if self._closing:
+                    raise RaccoonProxyError("代理服务已关闭")
+                updated = merge_config(self._config, payload)
+                unchanged = updated == self._config
+                if not unchanged:
+                    self._generation += 1
+                    generation = self._generation
+            if unchanged:
+                return self.status()
+            candidate = None
             try:
-                self._apply_unlocked(raise_on_ssh_error=True)
+                if updated.mode == "ssh":
+                    candidate = self._new_tunnel(updated)
+                    candidate.start()
+                with self._lock:
+                    if self._closing or generation != self._generation:
+                        raise RaccoonProxyError("代理配置已失效或服务已关闭")
+                    # 先落盘再发布；失败保留旧配置、旧 listener 与路由，不重连旧隧道。
+                    self.store.save(updated)
+                    old, self._tunnel = self._tunnel, candidate
+                    self._config = updated
+                    self._route = _ProxyRoute(
+                        updated.mode,
+                        candidate.proxy_url if candidate is not None
+                        else updated.build_direct_proxy_url(),
+                        candidate.local_port if candidate is not None else None,
+                        candidate is not None,
+                    )
+                    self._last_error = ""
+                    self._retry_at = 0.0
+                    self._backoff = MAINTENANCE_INTERVAL
             except Exception:
-                self._config = old_config
-                self._apply_unlocked(raise_on_ssh_error=False)
+                if candidate is not None:
+                    candidate.close()
                 raise
-            self.store.save(updated)
+            if old is not None:
+                old.close()
         if self._on_change is not None:
             self._on_change()
         return self.status()

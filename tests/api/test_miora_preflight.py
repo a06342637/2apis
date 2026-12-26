@@ -234,7 +234,9 @@ def test_slow_miora_account_catalog_returns_503_before_start(gateway, monkeypatc
     app, client, boundary, _provider, headers, key = gateway
     closed = []
 
-    async def slow_catalog(_services, ids, binding, *, ready_for_chat, exact_chat_model):
+    async def slow_catalog(_services, ids, binding, *, ready_for_chat, exact_chat_model,
+                           raccoon_parallel):
+        assert raccoon_parallel is True
         assert ids and binding == "miora" and callable(ready_for_chat)
         assert exact_chat_model == "glm-5.3"
         try:
@@ -347,7 +349,8 @@ def test_non_miora_bound_compat_request_keeps_account_catalog_scope(gateway, mon
     key = app.state.api_keys.create("root", provider_binding="raccoon", credential_ids=[account])
     found = []
 
-    async def catalog(_services, ids, binding):
+    async def catalog(_services, ids, binding, *, raccoon_parallel):
+        assert raccoon_parallel is True
         found.append((ids, binding))
         raise InvalidRequest("reached selected non-Miora catalog")
 

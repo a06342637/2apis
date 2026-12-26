@@ -1,5 +1,15 @@
 # Neon2API 设计文档
 
+## v0.1.81：Miora 运行时配置修复与小浣熊原版核心保留
+
+- **同运行时配置确认**：在现有真实 identity 锁内，使同 runtime 的项目别名失效彼此的旧 tier／effort 确认；写入前撤销旧确认，成功才提交，tier 变化后重确认目标 effort。404／无 acpLink／必要失效入口统一处理，同 ID 重取也不能复用旧确认；不同 identity／runtime 不污染。
+- **准备顺序与恢复**：runtime → tier → effort → 独立本轮 session，配置失败不创建推理会话或发 prompt。已知 pre-prompt update-effort 失败的实际 outer 502／inner 400、code 10005、taskCreated=false 结构纳入原有一次 revalidate，不引入删除 runtime、复用目录 session、任意 409／10106 或 prompt 后重试。重新校验可能取回同 runtime，日志不能称云端换新；持续故障仍失败。
+- **工具桥接契约**：初次与纠正共享实际 alias、forced、auto／required／none、parallel 限制；维持严格 JSON 根信封、函数白名单／schema、拒绝 ACK、失败缓冲及原生云端工具隔离，不新增推测补参／模型 formatter。明确 refusal 不是 runtime 失效证据，终态拒绝保护与真实 CREDIT 处理不变。
+- **小浣熊原版借鉴**：固定参考 RobbsLuo/Coding2API v0.18.0／ba78c0a4e32c；保留原版稳定设备头、直接 SSE、池复用与 UID pacing，并保留本项目单次 admission／精确释放。不同 UID 合法分流，同 UID 别名不虚增容量，默认单身份 2 不变；不改生产热值，不新增第三套调度器或强制模型降档。
+- **绑定聊天冷目录**：内部 raccoon_parallel 仅在绑定账号聊天启用；最多 4 个请求所有的 worker 与共享 4 个真实目录 HTTP 槽。编辑锁 → 当前凭证／版本／热缓存 → cold 槽 → 再校验 → 网络 → 发布前复核；同 CID 去重，无跨请求 Task registry。收齐原授权池，删除／暂停／provider 或票据变化不能复活旧目录。取消不写负缓存／冷却，Miora 和其他渠道、force／完整目录保持原语义。
+- **代理控制面**：小浣熊 resolver 仅读不可变路由快照，不抢慢网络锁或同步 connect／is_alive；慢重连由专用线程／lifespan 单所有者维护。相同完整配置保存省去重启与重复配置写入，审计保留；显式 SSH 无有效路由按已有 EgressUnavailable／NETWORK 失败，不回落直连。transport 修复优先保 listener／URL，generation／closing 约束迟到工作，shutdown 不复活；不承诺跨配置在途流无损切换。
+- **保留功能及验收**：代理 HTTP／SOCKS／SSH、主机指纹和密文存储、签到／当天流水、三端新人积分、F12／批量导入、自动命名、桌面换码和外部／密码续签、四协议工具／reasoning／usage、Key／组／配额、筛选批量调组与告警审计均保留。不恢复 CAPTCHA 自动处理、不清真实限制。无 schema／依赖／Docker 配置变更；新增分支测试，对应 SHA 全量 CI、Publish 与实际服务重启健康分别确认，不用日志或模拟延迟宣称所有 Miora 故障／上游 token/s 已改善。
+
 ## v0.1.80：账号并发协调与筛选批量分组
 
 - 统一版本源、回落版本、前端 package 与 uv 本项目锁定元数据到 0.1.80，发布历史记录源码版本；正式标签／镜像需独立发布，当前不部署服务器。
