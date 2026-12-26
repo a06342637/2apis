@@ -107,11 +107,17 @@ class MioraProvider:
         return Readiness(identity, running, wait,
                          "capacity_busy" if wait is None else "", identity)
 
+    def supports_local_admission(self) -> bool:
+        """Legacy pacers require wait_turn; never silently bypass their admission callback."""
+        return self.pacer is None or isinstance(self.pacer, Pacer)
+
     def validate_admission_payload(self, payload: dict) -> None:
         validate_payload(payload)
 
     async def try_admit(self, credential_id: str, credential_data: dict, *,
                         lifetime: Lifetime) -> ProviderAdmission | None:
+        if not self.supports_local_admission():
+            raise ValueError("Miora legacy pacer requires stream_chat, not local admission")
         if lifetime.closed:
             return None
         credential = MioraCredential.from_import(credential_data)
@@ -272,7 +278,7 @@ class MioraProvider:
             raise InvalidModelName(MIORA_RETIRED_MESSAGE)
         self.validate_admission_payload(payload)
         credential = MioraCredential.from_import(credential_data)
-        if self.pacer is None or isinstance(self.pacer, Pacer):
+        if self.supports_local_admission():
             try:
                 async with asyncio.timeout(CHAT_QUEUE_TIMEOUT_SECONDS):
                     lifetime = DirectLifetime()

@@ -960,11 +960,17 @@ class RaccoonProvider:
         wait = self.pacer.minimum_wait(key) if isinstance(self.pacer, Pacer) else 0.0
         return Readiness(key, running, wait, "capacity_busy" if wait is None else "", key)
 
+    def supports_local_admission(self) -> bool:
+        """Only owned Pacer leases support local admission; old gates use stream_chat."""
+        return self.pacer is None or isinstance(self.pacer, Pacer)
+
     def validate_admission_payload(self, payload: dict) -> None:
         validate_admission_payload(payload)
 
     async def try_admit(self, credential_id: str, credential_data: dict, *,
                         lifetime: Lifetime) -> ProviderAdmission | None:
+        if not self.supports_local_admission():
+            raise ValueError("Raccoon legacy pacer requires stream_chat, not local admission")
         if lifetime.closed:
             return None
         credential = self.credential_from(credential_data)
@@ -1442,7 +1448,7 @@ class RaccoonProvider:
         self.validate_admission_payload(payload)
         credential = RaccoonCredential.from_dict(credential_data)
         self._validate_chat_credential(credential, model)
-        if self.pacer is None or isinstance(self.pacer, Pacer):
+        if self.supports_local_admission():
             try:
                 async with asyncio.timeout(CHAT_QUEUE_TIMEOUT_SECONDS):
                     lifetime = DirectLifetime()

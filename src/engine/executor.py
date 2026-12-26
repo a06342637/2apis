@@ -1668,10 +1668,18 @@ class Executor:
 
         while True:
             restarting = pinned is not None
-            prepared = await self._prepare_execution(
-                request, target, tried, state.affinity_id, state,
-                effort_cap=effort_cap, pinned=pinned,
-                prefer_native_tools=prefer_native_tools, record_queue_error=not attributed)
+            try:
+                prepared = await self._prepare_execution(
+                    request, target, tried, state.affinity_id, state,
+                    effort_cap=effort_cap, pinned=pinned,
+                    prefer_native_tools=prefer_native_tools, record_queue_error=not attributed)
+            except ContentRejected:
+                # A content refusal must not become a model-fallback signal.
+                raise
+            except InvalidRequest as error:
+                # Local validation still precedes admission; direct stream callers
+                # need the same controlled invalid-request terminal as before.
+                raise _ModelExhausted(str(error), "invalid_request") from error
             restarting = (restarting and prepared is not None
                           and prepared.credential_id == pinned[0])
             pinned = None
@@ -2919,9 +2927,11 @@ class Executor:
 
     def _supports_admission(self, provider_id: str) -> bool:
         provider = self._deps.providers.get(provider_id)
+        supports_local = getattr(provider, "supports_local_admission", None)
         return (provider_id in {"miora", "raccoon"}
                 and all(callable(getattr(provider, name, None)) for name in
-                        ("readiness_for", "try_admit", "stream_chat_admitted")))
+                        ("readiness_for", "try_admit", "stream_chat_admitted"))
+                and (not callable(supports_local) or supports_local()))
 
     def _readiness(self, candidate: Candidate):
         if not self._supports_admission(candidate.provider):

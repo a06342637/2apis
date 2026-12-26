@@ -592,3 +592,110 @@ async def test_busy_admission_does_not_construct_handle_or_close_callers_lifetim
     assert await provider.try_admit("busy", data(), lifetime=lifetime) is None
     assert not lifetime.closed
     holder.release()
+
+
+@pytest.mark.parametrize("provider_type", [MioraProvider, RaccoonProvider])
+async def test_legacy_pacer_capability_routes_to_wait_turn_without_ignoring_its_gate(provider_type):
+    calls = []
+
+    class GatePacer(LegacyPacer):
+        async def wait_turn(self, key):
+            calls.append(key)
+
+    pacer = GatePacer()
+    provider = provider_type(client=StreamClient(), pacer=pacer)
+    assert not provider.supports_local_admission()
+    with pytest.raises(ValueError, match="legacy pacer requires stream_chat"):
+        await provider.try_admit("cid", data(), lifetime=DirectLifetime())
+    assert calls == [] and provider._admissions == {}
+    assert len([event async for event in provider.stream_chat(data(), {}, "model")]) == 2
+    assert calls == ["same"] and pacer.releases == 1
+    provider.pacer = None
+    assert provider.supports_local_admission()
+    provider.pacer = Pacer(0, 0, allow_concurrent=True, max_concurrency=1)
+    assert provider.supports_local_admission()
+
+
+async def test_miora_legacy_pacer_checks_latest_token_and_operator_guard_after_wait():
+    from src.compat.openai.request import InvalidRequest
+    from src.provider.miora.credential import MioraCredential
+    from src.request_context import credential_scope
+
+    current = data()
+    guarded = []
+    observed = []
+
+    class GatePacer(LegacyPacer):
+        async def wait_turn(self, key):
+            current["access_token"] = "rotated-token"
+
+    class Client:
+        async def stream_chat(self, credential, payload, model):
+            observed.append(credential.access_token)
+            yield Event(kind=EventKind.FINISH, finish_reason="stop")
+
+    provider = MioraProvider(client=Client(), pacer=GatePacer(), reload_credential=lambda: current,
+                             before_inference=lambda: guarded.append(True))
+    with credential_scope("cid"):
+        assert len([event async for event in provider.stream_chat(data(), {}, "model")]) == 1
+    assert observed == ["rotated-token"] and guarded == [True]
+    assert MioraCredential.from_dict(current).identity() == "same"
+
+    def pause_guard():
+        raise InvalidRequest("Miora account paused or removed")
+
+    provider.before_inference = pause_guard
+    with credential_scope("cid"), pytest.raises(InvalidRequest, match="paused or removed"):
+        await anext(provider.stream_chat(data(), {}, "model"))
+    assert observed == ["rotated-token"] and provider.pacer.releases == 2
+
+
+@pytest.mark.parametrize("change", ["token", "gateway", "account"])
+async def test_miora_real_admission_rechecks_current_credential_and_pause_after_reserving(change):
+    from src.compat.openai.errors import ServicePaused
+    from src.compat.openai.request import InvalidRequest
+    from src.request_context import credential_scope
+
+    current = data()
+    observed, admitted_keys = [], []
+    pacer = Pacer(0, 0, allow_concurrent=True, max_concurrency=1)
+    original_acquire = pacer.try_acquire
+
+    def acquire_with_change(key):
+        lease = original_acquire(key)
+        assert lease is not None
+        admitted_keys.append(key)
+        current["access_token"] = "rotated-token"
+        return lease
+
+    def guard():
+        if change == "gateway":
+            raise ServicePaused("gateway paused")
+        if change == "account":
+            raise InvalidRequest("Miora account paused or removed")
+
+    class Client:
+        async def stream_chat(self, credential, payload, model):
+            observed.append(credential.access_token)
+            yield Event(kind=EventKind.FINISH, finish_reason="stop")
+
+    pacer.try_acquire = acquire_with_change
+    provider = MioraProvider(client=Client(), pacer=pacer, reload_credential=lambda: current,
+                             before_inference=guard)
+    lifetime = DirectLifetime()
+    with credential_scope("cid"):
+        admission = await provider.try_admit("cid", data(), lifetime=lifetime)
+        try:
+            if change == "token":
+                assert len([event async for event in provider.stream_chat_admitted(
+                    admission, {}, "model")]) == 1
+                assert observed == ["rotated-token"]
+            else:
+                error = ServicePaused if change == "gateway" else InvalidRequest
+                with pytest.raises(error, match="paused"):
+                    await anext(provider.stream_chat_admitted(admission, {}, "model"))
+                assert observed == []
+        finally:
+            admission.release()
+    assert admitted_keys == ["same"]
+    assert lifetime.closed and pacer.running("same") == 0

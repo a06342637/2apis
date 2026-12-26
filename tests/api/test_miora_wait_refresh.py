@@ -34,16 +34,21 @@ def test_waiting_chat_reads_latest_persisted_token_before_inference(gateway):
     fresh = token("preflight-account", "rotated")
     observed = []
 
-    async def wait_turn(_identity):
-        data = app.state.credentials.credential_data(account)
-        app.state.credentials.save_credential_data(account, {**data, "access_token": fresh})
+    acquire = provider.pacer.try_acquire
+
+    def try_acquire(identity):
+        lease = acquire(identity)
+        if lease is not None:
+            data = app.state.credentials.credential_data(account)
+            app.state.credentials.save_credential_data(account, {**data, "access_token": fresh})
+        return lease
 
     async def stream_chat(self, credential, payload, model):
         observed.append(credential.access_token)
         yield Event(kind=EventKind.CONTENT, content="OK")
         yield Event(kind=EventKind.FINISH, finish_reason="stop")
 
-    provider.pacer.wait_turn = wait_turn
+    provider.pacer.try_acquire = try_acquire
     boundary.stream_chat = MethodType(stream_chat, boundary)
     response = client.post("/v1/chat/completions", headers=headers,
         json={"model": "glm-5.3@miora", "messages": [{"role": "user", "content": "hi"}]})
@@ -56,13 +61,18 @@ def test_waiting_chat_stops_when_operator_pauses_before_inference(gateway, mode)
     app, client, boundary, provider, headers, key = gateway
     account = key["credential_ids"][0]
 
-    async def wait_turn(_identity):
-        if mode == "gateway":
-            app.state.services.settings.set("gateway_paused", True)
-        else:
-            app.state.credentials.set_enabled(account, False)
+    acquire = provider.pacer.try_acquire
 
-    provider.pacer.wait_turn = wait_turn
+    def try_acquire(identity):
+        lease = acquire(identity)
+        if lease is not None:
+            if mode == "gateway":
+                app.state.services.settings.set("gateway_paused", True)
+            else:
+                app.state.credentials.set_enabled(account, False)
+        return lease
+
+    provider.pacer.try_acquire = try_acquire
     response = client.post("/v1/chat/completions", headers=headers,
         json={"model": "glm-5.3@miora", "messages": [{"role": "user", "content": "hi"}]})
     assert response.status_code != 200, response.text
@@ -77,13 +87,18 @@ def test_stream_pause_is_controlled_and_does_not_penalize_account(gateway, mode)
     account = key["credential_ids"][0]
     before = next(row for row in app.state.credentials.candidates() if row.credential_id == account)
 
-    async def wait_turn(_identity):
-        if mode == "gateway":
-            app.state.services.settings.set("gateway_paused", True)
-        else:
-            app.state.credentials.set_enabled(account, False)
+    acquire = provider.pacer.try_acquire
 
-    provider.pacer.wait_turn = wait_turn
+    def try_acquire(identity):
+        lease = acquire(identity)
+        if lease is not None:
+            if mode == "gateway":
+                app.state.services.settings.set("gateway_paused", True)
+            else:
+                app.state.credentials.set_enabled(account, False)
+        return lease
+
+    provider.pacer.try_acquire = try_acquire
     response = client.post("/v1/chat/completions", headers=headers,
         json={"model": "glm-5.3@miora", "stream": True,
               "messages": [{"role": "user", "content": "hi"}]})
