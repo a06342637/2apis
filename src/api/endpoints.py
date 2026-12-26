@@ -170,7 +170,7 @@ async def _chat_miora_catalog(services: Services, request: Request, executor: Ex
         ready_for_chat = ready
     catalog = asyncio.create_task(account_model_tables(
         services, account_ids, binding, ready_for_chat=ready_for_chat,
-        exact_chat_model=exact_chat_model,
+        exact_chat_model=exact_chat_model, raccoon_parallel=True,
     ))
     try:
         async with asyncio.timeout(MIORA_CATALOG_PREFLIGHT_SECONDS):
@@ -222,7 +222,9 @@ async def dispatch_chat(
             tables = await _chat_miora_catalog(
                 services, request, executor, chat_request, principal, account_ids, binding)
         else:
-            tables = await account_model_tables(services, account_ids, binding)
+            tables = await account_model_tables(
+                services, account_ids, binding, raccoon_parallel=True,
+            )
         execution_scope["credential_ids"] = account_ids
     ensure_chat_endpoint(services, chat_request, principal, tables)
     if tables is not None:

@@ -191,7 +191,9 @@ async def test_catalog_shortcut_requires_an_explicit_non_redirected_model(
     selected = (ids["fast"],)
     seen = []
 
-    async def catalog(_services, accounts, binding, *, ready_for_chat, exact_chat_model):
+    async def catalog(_services, accounts, binding, *, ready_for_chat, exact_chat_model,
+                      raccoon_parallel):
+        assert raccoon_parallel is True
         assert accounts == selected and binding == "miora" and callable(ready_for_chat)
         seen.append(exact_chat_model)
         return {ids["fast"]: TABLE}
@@ -339,7 +341,8 @@ async def test_disconnected_client_releases_a_pending_catalog_without_routing(mo
     stopped = asyncio.Event()
     inbound = 0
 
-    async def slow(_services, ids, binding, *, ready_for_chat, exact_chat_model):
+    async def slow(_services, ids, binding, *, ready_for_chat, exact_chat_model, raccoon_parallel):
+        assert raccoon_parallel is True
         assert ids == ("selected",) and binding == ""
         assert ready_for_chat is None and exact_chat_model is None
         started.set()
@@ -489,7 +492,9 @@ def test_readiness_respects_half_open_probe_owner(scoped):
 async def test_preflight_timeout_closes_catalog_and_disconnect_watch(monkeypatch):
     closed = set()
 
-    async def catalog(_services, _ids, _binding, *, ready_for_chat, exact_chat_model):
+    async def catalog(_services, _ids, _binding, *, ready_for_chat, exact_chat_model,
+                      raccoon_parallel):
+        assert raccoon_parallel is True
         assert ready_for_chat is None and exact_chat_model is None
         try:
             await asyncio.Event().wait()

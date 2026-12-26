@@ -160,6 +160,8 @@ class Services:
     credential_model_cache: dict[str, tuple[float, dict[str, Any]]] = field(default_factory=dict)
     # Miora 冷目录并行拉取；此信号量跨所有列表、预检及后台刷新请求共享。
     miora_catalog_slots: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(8))
+    # 绑定聊天的小浣熊冷目录 HTTP 槽；跨请求共享，不是聊天/UID 并发容量。
+    raccoon_catalog_slots: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(4))
     # 完整账号目录只供管理台展示；None 表示仅为聊天拉了 ACP 目录，不是完整列表。
     credential_model_display_cache: dict[str, dict[str, Any] | None] = field(default_factory=dict)
     # 仅内部保存凭证指纹；登录轮转后目录缓存立即失效，不记录或回显该值。
