@@ -1,6 +1,6 @@
-# 2apis · v0.1.80
+# 2apis · v0.1.81
 
-Current source update: account-identity concurrency, bounded local admission, request-owned leases, and filtered-selection bulk group changes. A source version bump does not itself publish an image or deploy a server.
+Current source update: Miora runtime-control cache consistency across project aliases, configuration-before-session preparation, bounded recovery for known effort failures, and a shared client-tool handoff contract. Raccoon retains the original Coding2API SSE data path and all added proxy, check-in, three-platform points, and renewal features; bound-account chat catalogs load with bounded concurrency, while SSH proxy resolution no longer reconnects on the event loop. A version bump is not evidence of publication, deployment, or a measured upstream tokens/s improvement; release and server health must be verified separately.
 
 Fork of [RobbsLuo/coding2api](https://github.com/RobbsLuo/coding2api), with Miora multi-account credentials, dynamic models, token refresh, and OpenAI/Anthropic endpoints. See the [Miora setup and protocol limitations](README.md#miora-接入). Client tools use a validated JSON bridge; output token limits are best effort. Original MIT attribution is retained.
 

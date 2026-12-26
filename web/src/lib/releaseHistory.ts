@@ -9,7 +9,17 @@ export type ReleaseNote = {
 // Add one entry for every Neon2API release. Grouping and ordering are derived from the version.
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
-    version: "0.1.80", published: false, title: "真实账号并发协调、思考档位与筛选批量分组",
+    version: "0.1.81", title: "Miora 运行时配置修复与小浣熊原版调用核心保留",
+    categories: ["Miora", "小浣熊", "稳定性", "代理"],
+    changes: [
+      "Miora 同真实身份／runtime 的项目别名失效旧档位确认，tier 更新后重确认请求 effort；配置成功后再创建本轮 session，减少准备失败的无用会话，不静默降档。",
+      "明确 pre-prompt effort 失败按真实嵌套结构纳入原有一次重新校验，初次与纠正共享 caller 工具契约；保留 refusal 终止、函数白名单、schema 与云端工具安全，不承诺上游持续故障已消失。",
+      "参考原版 Coding2API 的直接 SSE、稳定设备头与 UID 并发保护，保留代理、签到、三端新人积分、F12 导入、桌面授权换码和双轨续签；不在聊天前置签到或登录。",
+      "绑定聊天的小浣熊冷目录使用 4 个有界工作协程及共享目录槽；SSH 解析只读快照，完整相同代理配置保存不重启隧道，显式 SSH 失活不静默直连。未用保活或并发吞吐冒充单流 token/s 提升。",
+    ],
+  },
+  {
+    version: "0.1.80", title: "真实账号并发协调、思考档位与筛选批量分组",
     categories: ["并发", "调度", "分组", "稳定性"],
     changes: [
       "Miora／小浣熊按真实账号身份共享执行名额，重复凭证、不同 Key 和项目别名不重复计容量；保持 Key 渠道／分组边界。",
