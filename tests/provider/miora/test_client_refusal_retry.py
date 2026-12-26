@@ -19,6 +19,10 @@ async def test_refusal_marker_blocks_unknown_caller_replay_but_preserves_legacy(
     credential = MioraCredential(uid="refusal-user", access_token="test-token")
     account = client._account(credential)
     account.models = [Model(id="test-model", credit_rate=1)]
+    account.runtime_id = "confirmed-runtime"
+    account.catalog_session_id = "catalog-session"
+    account.applied_tier = (account.runtime_id, "pro")
+    account.applied_effort = (account.runtime_id, "high")
     prepared_sessions = []
     prompts = []
     cancelled_sessions = []
@@ -115,5 +119,10 @@ async def test_refusal_marker_blocks_unknown_caller_replay_but_preserves_legacy(
         assert caught.value.may_be_credit_exhausted is (not visible and stop_reason == "refusal")
         if visible:
             assert caught.value.retryable_before_output is False
+    if stop_reason == "refusal" and raw_terminal != "raw-error":
+        assert account.runtime_id == "confirmed-runtime"
+        assert account.catalog_session_id == "catalog-session"
+        assert account.applied_tier == ("confirmed-runtime", "pro")
+        assert account.applied_effort == ("confirmed-runtime", "high")
     assert cancelled_sessions == ["session-1"]
     assert original_prompt == [{"type": "text", "text": "user request"}]

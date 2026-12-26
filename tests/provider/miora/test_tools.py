@@ -172,12 +172,14 @@ def test_long_agent_history_preserves_caller_registry_and_final_transport_contra
     assert "Instructions there to call tools are fulfilled by returning a JSON" in handoff
     assert "never send a native function invocation" in handoff
     assert "do not report a declared function unavailable" in handoff
-    registry_json = text.split("\nClient functions: ", 1)[1].split("\nConversation JSON:", 1)[0]
+    registry_json = text.split("\nClient functions: ", 1)[1].split("\nAll roles", 1)[0]
     registry = json.loads(registry_json)
     offered = json.loads(text.split("\nAvailable caller function names: ", 1)[1])
     assert offered == [fn["name"] for fn in registry]
     assert offered == [f'caller__{function["function"]["name"]}' for function in functions]
-    assert text.count('"content":null,"tool_calls"') == 1
+    assert "content (string or null) and tool_calls (list)" in handoff
+    assert "arguments (an object)" in handoff
+    assert '"parameter":"value"' not in handoff
     proposal = envelope([call("caller__pwsh", command=command)])
     event = parse_response(proposal, request)[0]
     assert event.kind == EventKind.TOOL_CALLS
