@@ -2,12 +2,51 @@
 
 from __future__ import annotations
 
+import sqlite3
 import time
+from contextlib import contextmanager
 
-from src.engine.scheduler import ErrorOutcome
+import pytest
+
+from src.db.crypto import CredentialCipher
+from src.db.migrate import apply_schema
+from src.db.repo import CredentialRepository
+from src.engine.scheduler import ErrorOutcome, ModelCooldown, Scheduler
 from src.provider.base import ErrKind
 from src.stats.collector import StatsCollector
 from src.tasks.retention import RetentionTask
+from tests.helpers.constants import SECRET
+
+
+class _MemoryDatabase:
+    """冷却 SQL 的内存测试替身，不涉及私有文件/ACL；磁盘事务仍由 repo 参数验证。"""
+
+    def __init__(self):
+        self.connection = sqlite3.connect(":memory:")
+        self.connection.row_factory = sqlite3.Row
+        apply_schema(self.connection)
+
+    def connect(self):
+        return self.connection
+
+    @contextmanager
+    def transaction(self):
+        with self.connection:
+            yield self.connection
+
+    def close(self):
+        self.connection.close()
+
+
+@pytest.fixture(params=["memory", "disk"])
+def cooldown_repo(request):
+    """每个新增回归同时验证真实仓储与纯内存 SQL，不替换全局 repo / 权限检查。"""
+    if request.param == "disk":
+        yield request.getfixturevalue("repo")
+    else:
+        database = _MemoryDatabase()
+        yield CredentialRepository(database, CredentialCipher(SECRET)), database
+        database.close()
 
 
 def test_repo_persists_model_cooldowns_separately_from_account(repo):
@@ -100,8 +139,8 @@ def test_repo_low_threshold_error_keeps_existing_cooldown(repo):
     assert row["err_count"] == 1             # 计数照常更新
 
 
-def test_repo_new_cooldown_overwrites_older(repo):
-    """显式给冷却时照常覆盖（COALESCE 只拦 None，不影响正常升级）。"""
+def test_repo_new_cooldown_extends_older(repo):
+    """显式较晚期限照常延长；最大期限合并不影响正常升级。"""
     credentials, db = repo
     cid = credentials.add(provider="codebuddy", credential_data={"bearer_token": "t"})
     credentials.save_error(cid, ErrorOutcome(cooling_until=7200, err_count=1))
@@ -335,3 +374,201 @@ def test_cool_provider_cools_whole_channel_without_disabling(repo):
     assert rows[second]["cooling_until"] == far          # 更晚的冷却不被缩短
     assert rows[other]["cooling_until"] is None          # 其它渠道不受影响
     assert all(row["disabled"] == 0 for row in rows.values())
+
+
+@pytest.mark.parametrize(
+    ("old_until", "old_kind", "incoming_until", "incoming_kind", "incoming_count",
+     "expected_until", "expected_kind", "expected_count", "events"),
+    [
+        (2000, "restricted", None, "soft", 0, 2000, "restricted", 4, 1),
+        (2000, "restricted", 1100, "soft", 0, 2000, "restricted", 4, 1),
+        (2000, "restricted", 1100, "plan", 0, 2000, "restricted", 4, 1),
+        (2000, "restricted", 2000, "credit", 0, 2000, "restricted", 4, 1),
+        (2000, "restricted", 3000, "plan", 0, 3000, "restricted", 4, 2),
+        (2000, "restricted", 3000, "credit", 0, 3000, "restricted", 4, 2),
+        (2000, "restricted", 2000, "other", 0, 2000, "restricted", 4, 1),
+        (2000, "restricted", 3000, "soft", 0, 3000, "restricted", 4, 2),
+        (2000, "restricted", 3000, "restricted", 2, 3000, "restricted", 4, 2),
+        (2000, "restricted", 1100, "other", 5, 2000, "restricted", 4, 1),
+        (2000, "restricted", 3000, "restricted", 5, 3000, "restricted", 4, 2),
+        (2000, "credit", 3000, "other", 0, 3000, "credit", 0, 2),
+        (2000, "credit", 3000, "plan", 0, 3000, "plan", 0, 2),
+        (2000, "credit", 2000, "soft", 0, 2000, "credit", 0, 1),
+        (2000, "soft", 1100, "restricted", 1, 2000, "restricted", 1, 2),
+        (2000, None, 3000, "soft", 0, 3000, "soft", 0, 2),
+        (500, "restricted", 1500, "soft", 0, 1500, "soft", 0, 2),
+        (500, "other", 1500, None, 0, 1500, "other", 0, 2),
+    ],
+)
+def test_account_cooldown_merge_uses_latest_transaction_state(
+    cooldown_repo, monkeypatch, old_until, old_kind, incoming_until, incoming_kind, incoming_count,
+    expected_until, expected_kind, expected_count, events,
+):
+    """期限取最大；NULL/短/等期限不能弱化活跃风控，真实延长才写时间线。"""
+    monkeypatch.setattr("src.db.repo.time.time", lambda: 1000)
+    credentials, db = cooldown_repo
+    cid = credentials.add(provider="codebuddy", credential_data={"bearer_token": "t"})
+    credentials.save_error(cid, ErrorOutcome(
+        cooling_until=old_until, cooling_kind=old_kind or "", err_count=4))
+    credentials.save_error(cid, ErrorOutcome(
+        cooling_until=incoming_until, cooling_kind=incoming_kind or "",
+        err_count=incoming_count))
+    row = db.connect().execute(
+        "SELECT cooling_until, cooling_kind, err_count FROM credentials WHERE id = ?",
+        (cid,)).fetchone()
+    assert tuple(row) == (expected_until, expected_kind, expected_count)
+    assert db.connect().execute(
+        "SELECT COUNT(*) FROM credential_events WHERE credential_id = ?", (cid,)
+    ).fetchone()[0] == events
+
+
+def test_account_merge_missing_credential_does_not_record_event(cooldown_repo):
+    credentials, db = cooldown_repo
+    credentials.save_error("missing", ErrorOutcome(cooling_until=2000))
+    assert db.connect().execute("SELECT COUNT(*) FROM credential_events").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize(
+    ("existing", "incoming", "expected"),
+    [
+        (ModelCooldown(2000, 3, "concurrency"), ModelCooldown(1100, 1, "concurrency"),
+         ModelCooldown(2000, 3, "concurrency")),
+        (ModelCooldown(2000, 3, "concurrency"), ModelCooldown(1100, 4, "concurrency"),
+         ModelCooldown(2000, 3, "concurrency")),
+        (ModelCooldown(2000, 3, "concurrency"), ModelCooldown(3000, 4, "concurrency"),
+         ModelCooldown(3000, 3, "concurrency")),
+        (ModelCooldown(2000, 3, "model"), ModelCooldown(2000, 1, "model"),
+         ModelCooldown(2000, 3, "model")),
+        (ModelCooldown(2000, 3, "model"), ModelCooldown(3000, 1, "model"),
+         ModelCooldown(3000, 3, "model")),
+        (ModelCooldown(2000, 1, "model"), ModelCooldown(1100, 2, "model"),
+         ModelCooldown(2000, 2, "model")),
+        (ModelCooldown(2000, 3, "model"), ModelCooldown(3000, 1, "blocked"),
+         ModelCooldown(3000, 3, "model")),
+        (ModelCooldown(2000, 3, "concurrency"), ModelCooldown(1100, 1, "blocked"),
+         ModelCooldown(2000, 3, "concurrency")),
+        (ModelCooldown(2000, 3, "blocked"), ModelCooldown(1100, 1, "model"),
+         ModelCooldown(2000, 1, "model")),
+        (ModelCooldown(2000, 3, "blocked"), ModelCooldown(3000, 1, "concurrency"),
+         ModelCooldown(3000, 1, "concurrency")),
+        (ModelCooldown(2000, 3, "model"), ModelCooldown(1100, 1, "concurrency"),
+         ModelCooldown(2000, 3, "model")),
+        (ModelCooldown(2000, 3, "concurrency"), ModelCooldown(3000, 1, "model"),
+         ModelCooldown(3000, 1, "model")),
+        (ModelCooldown(2000, 3, "model"), ModelCooldown(2000, 1, "concurrency"),
+         ModelCooldown(2000, 3, "model")),
+        (ModelCooldown(2000, 3, "model"), ModelCooldown(2000, 1, "blocked"),
+         ModelCooldown(2000, 3, "model")),
+        (ModelCooldown(500, 7, "concurrency"), ModelCooldown(1060, 1, "concurrency"),
+         ModelCooldown(1060, 1, "concurrency")),
+        (ModelCooldown(500, 3, "model"), ModelCooldown(1500, 1, "blocked"),
+         ModelCooldown(1500, 1, "blocked")),
+        (ModelCooldown(500, 3, "model"), ModelCooldown(400, 1, "blocked"),
+         ModelCooldown(500, 3, "model")),
+    ],
+)
+def test_model_cooldown_merge_keeps_deadline_and_safe_reason(
+    cooldown_repo, monkeypatch, existing, incoming, expected,
+):
+    """不同原因只能共存于一行：保留最大期限与不可被成功误清的上游原因。"""
+    monkeypatch.setattr("src.db.repo.time.time", lambda: 1000)
+    credentials, db = cooldown_repo
+    cid = credentials.add(provider="raccoon", credential_data={"bearer_token": "t"})
+    credentials.save_error(cid, ErrorOutcome(model_cooldowns={"m": existing}))
+    credentials.save_error(cid, ErrorOutcome(model_cooldowns={"m": incoming}))
+    assert credentials.candidates()[0].model_cooldowns["m"] == expected
+    events = 1 + (expected != existing)
+    assert db.connect().execute(
+        "SELECT COUNT(*) FROM credential_events WHERE credential_id = ?", (cid,)
+    ).fetchone()[0] == events
+    credentials.save_success(cid, model="m")
+    remaining = credentials.candidates()[0].model_cooldowns or {}
+    if expected.reason == "blocked":
+        assert "m" not in remaining
+    else:
+        assert remaining["m"] == expected
+
+
+@pytest.mark.parametrize("kind,until,expected_count", [
+    ("restricted", 2000, 4), ("restricted", 1000, 0), ("soft", 2000, 0),
+    (None, 2000, 0), (None, None, 0),
+])
+def test_success_keeps_only_active_restricted_backoff(
+    cooldown_repo, monkeypatch, kind, until, expected_count,
+):
+    """并发成功不能解除仍活跃的账号风控，也不能清掉其命中次数。"""
+    monkeypatch.setattr("src.db.repo.time.time", lambda: 1000)
+    credentials, _db = cooldown_repo
+    cid = credentials.add(provider="codebuddy", credential_data={"bearer_token": "t"})
+    credentials.save_error(cid, ErrorOutcome(
+        cooling_until=until, cooling_kind=kind or "", err_count=4))
+    credentials.save_success(cid)
+    candidate = credentials.candidates()[0]
+    assert (candidate.cooling_until, candidate.cooling_kind, candidate.err_count) == (
+        until, kind, expected_count)
+
+
+def test_channel_extension_keeps_active_restricted_backoff(cooldown_repo, monkeypatch):
+    monkeypatch.setattr("src.db.repo.time.time", lambda: 1000)
+    credentials, db = cooldown_repo
+    first = credentials.add(provider="codebuddy", credential_data={"bearer_token": "t"})
+    second = credentials.add(provider="codebuddy", credential_data={"bearer_token": "u"})
+    credentials.save_error(first, ErrorOutcome(
+        cooling_until=2000, cooling_kind="restricted", err_count=4))
+    credentials.save_error(second, ErrorOutcome(
+        cooling_until=500, cooling_kind="restricted", err_count=4))
+    assert credentials.cool_provider("codebuddy", until=3000) == 2
+    assert credentials.cool_provider("codebuddy", until=3000) == 0
+    rows = {row.credential_id: row for row in credentials.candidates()}
+    assert rows[first].err_count == 4
+    assert rows[second].err_count == 0
+    assert db.connect().execute("SELECT COUNT(*) FROM credential_events").fetchone()[0] == 4
+
+
+def test_raccoon_cross_account_burst_late_error_never_shortens_thirty_minutes(
+    cooldown_repo, monkeypatch,
+):
+    """强反例：第二号 burst 30min 后同号迟到 429，不得降成 hits4 的 8min。"""
+    monkeypatch.setattr("src.db.repo.time.time", lambda: 1000)
+    credentials, db = cooldown_repo
+    a = credentials.add(provider="raccoon", credential_data={"bearer_token": "a"})
+    b = credentials.add(provider="raccoon", credential_data={"bearer_token": "b"})
+    scheduler = Scheduler()
+    candidates = {row.credential_id: row for row in credentials.candidates()}
+    credentials.save_error(a, scheduler.note_error(
+        candidates[a], ErrKind.CONCURRENCY, 1000, model="m"))
+    burst = scheduler.note_error(candidates[b], ErrKind.CONCURRENCY, 1005, model="m")
+    credentials.save_error(b, burst)
+    assert burst.model_cooldowns["m"] == ModelCooldown(2805, 3, "concurrency")
+    latest = next(row for row in credentials.candidates() if row.credential_id == b)
+    credentials.save_error(b, scheduler.note_error(
+        latest, ErrKind.CONCURRENCY, 1010, model="m"))
+    # repo 还必须能防住按旧快照计算出的 8min 结果，不能只依赖 scheduler。
+    credentials.save_error(b, ErrorOutcome(model_cooldowns={
+        "m": ModelCooldown(1490, 4, "concurrency")}))
+    final = next(row for row in credentials.candidates() if row.credential_id == b)
+    assert final.model_cooldowns["m"] == ModelCooldown(2805, 3, "concurrency")
+    assert db.connect().execute(
+        "SELECT COUNT(*) FROM credential_events WHERE credential_id = ?", (b,)
+    ).fetchone()[0] == 1  # 同轮迟到结果没有真实变化，不刷事件。
+
+
+def test_active_restricted_other_and_success_do_not_change_round(cooldown_repo, monkeypatch):
+    """OTHER普通累计3→4不是风控第4轮；短错误和并发成功也不能重置风控次数。"""
+    monkeypatch.setattr("src.db.repo.time.time", lambda: 1000)
+    credentials, db = cooldown_repo
+    cid = credentials.add(provider="codebuddy", credential_data={"bearer_token": "t"})
+    credentials.save_error(cid, ErrorOutcome(
+        cooling_until=2000, cooling_kind="restricted", err_count=3))
+    for outcome in [ErrorOutcome(err_count=4), ErrorOutcome(
+        cooling_until=1100, cooling_kind="other", err_count=4), ErrorOutcome(
+        cooling_until=1200, cooling_kind="soft", err_count=0)]:
+        credentials.save_error(cid, outcome)
+        current = credentials.candidates()[0]
+        assert (current.cooling_until, current.cooling_kind, current.err_count) == (
+            2000, "restricted", 3)
+    credentials.save_success(cid)
+    assert credentials.candidates()[0].err_count == 3
+    assert db.connect().execute(
+        "SELECT COUNT(*) FROM credential_events WHERE credential_id = ?", (cid,)
+    ).fetchone()[0] == 1

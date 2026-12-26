@@ -127,11 +127,11 @@ class Settings(BaseSettings):
     # Miora 独立提前续签窗口（小时）：0 = 沿用全局 REFRESH_SKEW_HOURS（默认 24h）；
     # Miora JWT 有效期 15 天（360h），可单独设为 48 / 72 等提前续签。
     miora_refresh_skew_hours: int = Field(default=0, ge=0, le=336)
-    # Miora 云端工具拦截/工具 JSON 破损时，在未向客户端出帧前自动新开会话纠偏重试次数。
-    miora_tool_block_retries: int = Field(default=2, ge=0, le=3)
-    # Miora 带客户端 tools 时是否实时流式透传模型思考过程（默认关：
-    # 上游带 tools 回合高频在思考后返回 stop_reason=refusal，提前吐出思考会
-    # 阻断网关自动重试与换号自愈；需要极限首字时可在管理台按需热开）。
+    # Miora 未出有效帧的工具 JSON 格式纠正：默认一次，0 关闭；兼容旧值 2/3，
+    # 实际 cap=1，与空响应/unknown caller 共享一次额外 prompt；native/权限拒绝不重放。
+    miora_tool_block_retries: int = Field(default=1, ge=0, le=3)
+    # Miora 带客户端 tools 时是否实时流式透传模型思考（默认关）。
+    # 已输出思考后禁止格式纠正；true refusal 始终不进行内部 prompt 重放。
     miora_tool_stream_reasoning: bool = False
     # 小浣熊首次导入后自动领取桌面端 / 移动端新人积分（幂等，各 3000 分）。
     raccoon_auto_claim_points_on_import: bool = True
@@ -457,7 +457,8 @@ class Settings(BaseSettings):
     kilo_chat_min_interval: float = 0
     # 小浣熊聊天最小间隔：真实账号渠道，上游按**请求频率**限流（实测 6 并发
     # 即 429 `user_model_rate_limited`），并发上限由 pacer 的 max_concurrency
-    # 兜住（默认 2），不需要额外的最小间隔。
+    # 兜住（默认 2）；间隔默认 0 保持兼容，配置后每次真实启动都遵守最小间隔，
+    # 即使同 UID 已有流在途也不直通；沿用现有仅向上的随机抖动。
     raccoon_chat_min_interval: float = 0
     # WPS 灵犀聊天最小间隔：真实账号渠道，上游按 run 计费且并发未取证，默认 0；
     # 需要给同一账号限速时调大（run 缓存与单飞已把重复计费压在客户端）。
@@ -471,6 +472,11 @@ class Settings(BaseSettings):
     # 小浣熊每账号并发上限：实测 5 并发放行、第 6 个 429。取 2 留余量，避免
     # 与用户其它客户端抢同一账号的并发额度。0 关闭上限。
     raccoon_max_concurrency: int = 2
+    # 小浣熊独立滑动窗口：默认 0 秒 / 6 次（窗口关闭），保持旧部署行为；
+    # 生产可显式热配 60 秒 / 6 次，不将本地保守建议当成上游硬门槛。
+    # 窗口次数与在途并发上限独立；任一窗口参数为 0 时关闭窗口限制。
+    raccoon_request_window_seconds: float = Field(default=0, ge=0)
+    raccoon_max_requests_per_window: int = Field(default=6, ge=0)
     # Qoder 聊天最小间隔：真实账号渠道，上游有账号级频率风控，默认 5s
     # （对齐 CodeBuddy）。与 CB/TRAE/zen/kilo 各自独立，互不排队。
     qoder_chat_min_interval: float = 5

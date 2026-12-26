@@ -1,4 +1,12 @@
-# 2apis · v0.1.81
+# 2apis · v0.1.82
+
+## v0.1.82: bounded provider recovery and monotonic cooldowns
+
+- Raccoon retains direct SSE and one admission per real UID. Strict per-start spacing and an optional rolling window prevent bursts without a second scheduler. The window defaults to disabled; the recovery profile (concurrency 1, 3-second spacing, 6 starts per 60 seconds) is a conservative local policy, not an official quota guarantee.
+- Cooldown writes cannot shorten existing account/model protection. Late responses within an active concurrency cooldown do not count as a new backoff round; successful in-flight responses do not erase active restrictions.
+- Precisely identified pre-prompt Miora effort preparation failures receive a bounded five-minute local guard after the existing single revalidation. Native-tool/permission denials are not replayed; format, empty-response and unknown-caller recovery share at most one extra inference attempt. Explicit refusals remain terminal.
+- Privacy-safe structural and timing diagnostics separate preparation, first event, first content and terminal outcome. They do not store prompts, responses, tool arguments or signed ACP links. Reducing failed attempts is not proof that upstream permission or CC-Miora refusal causes have been resolved.
+
 
 Current source update: Miora runtime-control cache consistency across project aliases, configuration-before-session preparation, bounded recovery for known effort failures, and a shared client-tool handoff contract. Raccoon retains the original Coding2API SSE data path and all added proxy, check-in, three-platform points, and renewal features; bound-account chat catalogs load with bounded concurrency, while SSH proxy resolution no longer reconnects on the event loop. A version bump is not evidence of publication, deployment, or a measured upstream tokens/s improvement; release and server health must be verified separately.
 

@@ -8,7 +8,7 @@ import httpx
 import pytest
 
 from src.provider.miora import client as mod
-from src.provider.miora.client import MioraClient, MioraHTTPError
+from src.provider.miora.client import MioraClient, MioraHTTPError, MioraPrepareUnavailable
 from src.provider.miora.credential import MioraCredential
 
 LINK = {"url": "https://test.sandbox.cloudstudio.club/acp", "token": "opaque-ticket"}
@@ -204,12 +204,11 @@ async def test_observed_effort_wrapper_revalidates_once_before_session(
 
     api.http._transport = httpx.MockTransport(handle)
     if persistent:
-        with pytest.raises(MioraHTTPError) as caught:
+        with pytest.raises(MioraPrepareUnavailable) as caught:
             await api.prepare()
-        assert caught.value.status == 502
-        assert json.loads(caught.value.body) == EFFORT_FAILURE
-        assert caught.value.prepare_stage == "update-effort"
-        assert api.client._account(api.credential).runtime_id == ""
+        assert caught.value.local_retry_until > 0
+        assert api.client._account(api.credential).runtime_id == (
+            "replacement-runtime" if new_runtime else "shared-runtime")
     else:
         await api.prepare()
         assert api.client._account(api.credential).runtime_id == (

@@ -507,8 +507,8 @@ def test_concurrency_long_window_provider_caps_at_thirty_minutes():
     assert concurrency_cooldown_duration(6, "raccoon") == 1800
 
 
-def test_concurrency_burst_same_credential_stays_chain():
-    """同一凭证重复命中不是整组信号：走命中链，不升封顶。"""
+def test_concurrency_burst_same_credential_keeps_active_cooldown():
+    """同号冷却内迟到响应既不是整组信号，也不是到期后试探：保留原期限/次数。"""
     s = Scheduler()
     s.note_error(cand("a", provider="raccoon"), ErrKind.CONCURRENCY, NOW, model="m")
     again = s.note_error(
@@ -518,7 +518,7 @@ def test_concurrency_burst_same_credential_stays_chain():
         ErrKind.CONCURRENCY, NOW + 5, model="m")
     entry = again.model_cooldowns["m"]
     assert (entry.hits, entry.cooling_until) == (
-        2, NOW + 5 + 2 * CONCURRENCY_COOLDOWN_SECONDS)
+        1, NOW + CONCURRENCY_COOLDOWN_SECONDS)
 
 
 def test_concurrency_burst_window_expiry_starts_new_round():
@@ -815,3 +815,64 @@ def test_expiry_first_round_robin_spreads_urgent_falls_back_to_normal_and_skips_
 
     # 3. 无快到期号时正常选空闲正常号。
     assert sched.select([already_expired, normal], set(), NOW, round_robin=True) == "miora-normal"
+
+
+@pytest.mark.parametrize("retry_delta,expected_until", [
+    (None, NOW + 1800), (-10, NOW + 1800), (100, NOW + 1800),
+    (2000, NOW + 2000), (2 * 86400, NOW + 10 + 86400),
+])
+def test_active_concurrency_late_error_preserves_hits_and_only_adopts_real_retry(
+    retry_delta, expected_until,
+):
+    """活跃同原因的迟到响应不抬 hits/滑动续期；真实上游恢复时刻可延长并钳制。"""
+    scheduler = Scheduler()
+    active = _with_model_cooldown(cand("b", provider="raccoon"), "m",
+                                  cooling_until=NOW + 1800, hits=3, reason="concurrency")
+    retry_at = None if retry_delta is None else NOW + retry_delta
+    result = scheduler.note_error(active, ErrKind.CONCURRENCY, NOW + 10,
+                                  model="m", retry_at=retry_at)
+    assert result.model_cooldowns["m"] == ModelCooldown(expected_until, 3, "concurrency")
+    # 活跃同号仍登记整组窗口，另一个不同凭证应升封顶；不能把 burst 机制一并关闭。
+    other = scheduler.note_error(cand("c", provider="raccoon"), ErrKind.CONCURRENCY,
+                                 NOW + 11, model="m")
+    assert other.model_cooldowns["m"] == ModelCooldown(NOW + 11 + 1800, 3, "concurrency")
+
+
+def test_raccoon_second_account_burst_then_same_account_late_error_keeps_cap():
+    scheduler = Scheduler()
+    scheduler.note_error(cand("a", provider="raccoon"), ErrKind.CONCURRENCY, NOW, model="m")
+    second = scheduler.note_error(cand("b", provider="raccoon"), ErrKind.CONCURRENCY,
+                                  NOW + 5, model="m")
+    entry = second.model_cooldowns["m"]
+    assert entry == ModelCooldown(NOW + 1805, 3, "concurrency")
+    late = scheduler.note_error(_with_model_cooldown(
+        cand("b", provider="raccoon"), "m", cooling_until=entry.cooling_until,
+        hits=entry.hits, reason=entry.reason), ErrKind.CONCURRENCY, NOW + 10, model="m")
+    assert late.model_cooldowns["m"] == entry  # 不降成 NOW+10+480，也不抬 hits 到 4。
+
+
+@pytest.mark.parametrize("provider,base", [("raccoon", 3 * 3600), ("lingxi", 6 * 3600)])
+def test_restricted_provider_policy_remains_account_scoped(provider, base):
+    result = Scheduler().note_error(cand(provider=provider), ErrKind.RESTRICTED, NOW)
+    assert (result.cooling_until, result.cooling_kind, result.err_count) == (
+        NOW + base, "restricted", 1)
+    assert result.model_cooldowns is None
+
+
+@pytest.mark.parametrize("retry_at,expected_until", [
+    (None, NOW + 7200), (NOW + 60, NOW + 7200), (NOW + 10800, NOW + 10800),
+    (NOW + 2 * 86400, NOW + 86400),
+])
+def test_active_restricted_late_error_keeps_backoff_and_real_retry_only(retry_at, expected_until):
+    active = cand(cooling_until=NOW + 7200, cooling_kind="restricted", err_count=4)
+    result = Scheduler().note_error(active, ErrKind.RESTRICTED, NOW, retry_at=retry_at)
+    assert (result.cooling_until, result.cooling_kind, result.err_count) == (
+        expected_until, "restricted", 4)
+
+
+def test_scheduler_window_properties_and_queue_do_not_penalize():
+    scheduler = Scheduler(expiry_window=0, secondary_expiry_window=7200)
+    assert (scheduler.expiry_window, scheduler.secondary_expiry_window) == (0, 0)
+    queued = scheduler.note_error(cand(err_count=2), ErrKind.QUEUE, NOW)
+    assert queued.err_count == 2 and queued.cooling_until is None
+    assert queued.model_cooldowns is None
