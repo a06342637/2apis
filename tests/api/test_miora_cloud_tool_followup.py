@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 
 import httpx
 import pytest
@@ -270,10 +271,47 @@ def test_client_tool_followup_with_native_cloud_attempt(wire_app, anthropic, tur
     assert app.state.services.log_repo.flush()
     logs = client.get("/api/logs", params={"request_id": response.headers["x-request-id"]})
     assert logs.status_code == 200
-    assert [row["message"] for row in logs.json()["lines"]
-            if row["logger"] == "src.provider.miora.client"] == [
-                "Miora ACP turn blocked: upstream_tool_blocked "
-                "(client_functions=True reason=invalid_tool_id pending=0)"]
+    messages = [row["message"] for row in logs.json()["lines"]
+                if row["logger"] == "src.provider.miora.client"]
+    assert [message for message in messages if message.startswith("Miora ACP turn blocked:")] == [
+        "Miora ACP turn blocked: upstream_tool_blocked "
+        "(client_functions=True reason=invalid_tool_id pending=0)"]
+    # New shape/timing logs must coexist with exactly one policy denial, without payload data.
+    assert all(message.startswith((
+        "Miora ACP turn blocked:", "Miora request shape:", "Miora preparation stage:",
+        "Miora prompt submitted:", "Miora terminal shape:", "Miora delivery stages:",
+    )) for message in messages)
+    assert [message for message in messages if message.startswith("Miora request shape:")] == [
+        "Miora request shape: model=hy4flash-free actual_model=hy4flash-free "
+        "effort=default effort_present=False effort_type=null tools_count=1 "
+        "tool_choice=absent tool_choice_type=null parallel_present=False "
+        "parallel_explicit_true=False system_count=0 developer_count=0 user_count=1 "
+        "assistant_count=1 tool_count=1"]
+    terminal = [message for message in messages if message.startswith("Miora terminal shape:")]
+    delivery = [message for message in messages if message.startswith("Miora delivery stages:")]
+    assert len(terminal) == len(delivery) == 1
+    number = r"[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?"
+    progressed = turn == "progress"
+    assert re.fullmatch(
+        "Miora terminal shape: source=unknown stop_reason=missing callback_seen=True "
+        rf"callback_count=1 denial_ack_count=0 output_emitted={progressed} "
+        rf"prompt_elapsed_ms={number}", terminal[0])
+    first_event = number if progressed else "None"
+    assert re.fullmatch(
+        "Miora delivery stages: turn_attempts=1 extra_turn_attempts=0 "
+        rf"first_effective_event_ms={first_event} first_content_ms=None last_content_ms=None "
+        rf"elapsed_ms={number} content_seen=False reasoning_seen={progressed} tool_seen=False",
+        delivery[0])
+    for message in messages:
+        if message.startswith("Miora preparation stage:"):
+            assert re.fullmatch(
+                "Miora preparation stage: stage=(identity_wait|catalog|runtime|tier|effort|"
+                rf"session|acp_setup) elapsed_ms={number}(?: attempt=[01])?", message)
+    safe_logs = "\n".join(messages)
+    for sensitive in (RESULT, PROGRESS, TOOL, "Use the fixture function.", "mock-permission",
+                      "fixture-account-a", "fixture-account-b", "sessionId", "access_token",
+                      "signature", "fixture.txt"):
+        assert sensitive not in safe_logs
     if status == 422:
         assert response.json()["error"]["code"] == "upstream_tool_blocked"
     else:

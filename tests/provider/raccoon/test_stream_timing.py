@@ -107,11 +107,12 @@ def summary(caplog):
     records = [record for record in caplog.records if "timing_summary" in record.msg]
     assert len(records) == 1
     result = json.loads(records[0].args[0])
+    assert "PRIVATE_MODEL" not in records[0].args[0]
     assert all(value is None or type(value) in (int, float, bool)
                or value in {"completed", "incomplete", "error", "cancelled", "closed",
                             "upstream_start", "total_output_arrival"}
                for value in result.values())
-    for secret in ("PRIVATE_TOKEN", "PRIVATE_UID", "PRIVATE_PROMPT", "PRIVATE_MODEL",
+    for secret in ("PRIVATE_TOKEN", "PRIVATE_UID", "PRIVATE_PROMPT",
                    "PRIVATE_TOOL_ID", "PRIVATE_TOOL_NAME", "PRIVATE_ARGUMENTS",
                    "PRIVATE_CONTENT", "PRIVATE_REASONING", "PRIVATE_ERROR"):
         assert secret not in caplog.text
@@ -156,9 +157,15 @@ async def test_first_event_is_not_progress_and_all_modes_share_numeric_summary(
         "usage_reported": True, "usage_complete": True, "output_tokens": 20,
         "reasoning_known": True, "reasoning_tokens": 7, "total_observed_tps": 50,
     }
-    first_logs = [record for record in caplog.records if "timing upstream_ttfb" in record.msg]
+    first_logs = [record for record in caplog.records if "timing model=" in record.msg]
     assert len(first_logs) == 1
-    assert first_logs[0].args == (10, 5000 if mode == "legacy" else None)
+    if mode == "legacy":
+        assert first_logs[0].args == ("PRIVATE_MODEL", 5000, 10)
+        assert "pacer_wait_ms=5000 upstream_ttfb_ms=10" in first_logs[0].getMessage()
+    else:
+        assert first_logs[0].args == ("PRIVATE_MODEL", 10)
+        assert "pacer_wait_ms" not in first_logs[0].getMessage()
+    assert "raccoon stream_chat timing model=PRIVATE_MODEL" in first_logs[0].getMessage()
     assert client.calls == client.closed == pacer.returns == 1
     if mode == "legacy":
         assert pacer.waits == 1
@@ -306,3 +313,20 @@ async def test_valid_tool_only_progress_does_not_claim_content_or_reasoning(monk
     assert result["first_content_ms"] is None and not result["reasoning_known"]
     assert result["arrival_window_ms"] == 300 and result["total_observed_tps"] == 40
     assert client.closed == pacer.returns == 1 and pacer.running(DATA["uid"]) == 0
+
+
+@pytest.mark.parametrize("model", ["PRIVATE_TOKEN\nPRIVATE_UID", "秘密", "", "x" * 129])
+async def test_compatibility_model_log_rejects_unsafe_identifiers_without_changing_stream(
+    monkeypatch, caplog, model,
+):
+    schedule = [(.1, Event(EventKind.CONTENT, content="PRIVATE_CONTENT")),
+                (.7, Event(EventKind.FINISH, finish_reason="stop"))]
+    provider, client, pacer = setup(monkeypatch, caplog, "direct", schedule)
+    assert len([event async for event in provider.stream_chat(DATA, PAYLOAD, model)]) == 2
+    result = summary(caplog)
+    first_logs = [record for record in caplog.records if "timing model=" in record.msg]
+    assert len(first_logs) == 1 and first_logs[0].args == ("invalid_model", 100)
+    assert "pacer_wait_ms" not in first_logs[0].getMessage()
+    if model:
+        assert model not in caplog.text
+    assert result["outcome"] == "completed" and client.closed == pacer.returns == 1

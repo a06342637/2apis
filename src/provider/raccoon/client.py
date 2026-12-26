@@ -1106,6 +1106,10 @@ class RaccoonProvider:
         consumer 背压和网络批量会影响 arrival 观测速率，不能当成模型 decode TPS。
         """
         timing = _StreamTiming(time.monotonic())
+        try:
+            log_model = base.header_model_name(model)
+        except base.InvalidModelName:
+            log_model = "invalid_model"  # 仅日志回退，不改变上游请求/错误语义。
         outcome = "incomplete"
         try:
             async with contextlib.aclosing(self.client.stream_chat(
@@ -1114,10 +1118,19 @@ class RaccoonProvider:
                     first = timing.upstream_ttfb_ms is None
                     timing.observe(event, time.monotonic())
                     if first:
-                        logger.info(
-                            "raccoon stream_chat timing upstream_ttfb_ms=%d pacer_wait_ms=%s",
-                            timing.upstream_ttfb_ms, pacer_wait_ms,
-                        )
+                        # 保留旧首事件日志格式；准入接口的排队时间未知，不伪填 0。
+                        # model 只在兼容日志中保留，不进入受控 timing_summary。
+                        if pacer_wait_ms is None:
+                            logger.info(
+                                "raccoon stream_chat timing model=%s upstream_ttfb_ms=%d",
+                                log_model, timing.upstream_ttfb_ms,
+                            )
+                        else:
+                            logger.info(
+                                "raccoon stream_chat timing model=%s "
+                                "pacer_wait_ms=%d upstream_ttfb_ms=%d",
+                                log_model, pacer_wait_ms, timing.upstream_ttfb_ms,
+                            )
                     yield event
             if timing.error_seen:
                 outcome = "error"
