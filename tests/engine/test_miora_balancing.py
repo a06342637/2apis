@@ -487,3 +487,9 @@ async def test_miora_short_cooldown_retries_only_bound_account_within_three_atte
 
 def assert_no_inflight(executor):
     assert executor._deps.inflight.total() == 0
+
+
+@pytest.fixture()
+def repo(memory_repo):
+    """These SQL/scheduling cases do not test disk permissions or file locking."""
+    return memory_repo

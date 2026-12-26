@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 
 import pytest
 from starlette.responses import JSONResponse, StreamingResponse
@@ -55,15 +56,19 @@ async def test_first_frame_request_error_becomes_400():
 @pytest.mark.parametrize("code,status", [
     ("upstream_empty_response", 502), ("upstream_tool_blocked", 422),
     ("upstream_incomplete_response", 502), ("upstream_invalid_tool_response", 502),
+    ("upstream_access_denied", 403), ("upstream_refusal", 400),
+    ("account_queue_full", 503), ("account_queue_timeout", 503),
     ("upstream_upload_timeout", 504),
     ("upstream_upload_repeat", 422), ("upstream_upload_too_large", 413),
 ])
 async def test_submitted_upstream_failure_before_headers_uses_specific_status(code, status):
     closed = []
-    response = await respond_with_stream_start(_gen([b"error"], mark=closed),
+    response = await respond_with_stream_start(_gen([b"private upstream body"], mark=closed),
                                                {"code": code, "message": "safe description"})
     assert response.status_code == status
-    assert code in response.body.decode()
+    assert json.loads(response.body)["error"] == {
+        "message": "safe description", "type": "api_error", "code": code, "status": status}
+    assert b"private upstream body" not in response.body
     assert closed == ["closed"]
 
 

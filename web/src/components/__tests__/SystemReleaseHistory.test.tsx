@@ -9,6 +9,16 @@ function note(version: string): ReleaseNote {
 }
 
 describe("SystemReleaseHistory", () => {
+  it("v0.1.80展示当前源码变更但不伪造正式发布链接", () => {
+    render(<SystemReleaseHistory currentVersion="0.1.80" />);
+    const release = screen.getAllByTestId("release-item")
+      .find((row) => row.textContent?.includes("v0.1.80"))!;
+    expect(within(release).getByText("当前版本")).toBeInTheDocument();
+    expect(within(release).getByText("源码版本已更新，尚未创建正式发布标签"))
+      .toBeInTheDocument();
+    expect(within(release).queryByRole("link", { hidden: true })).not.toBeInTheDocument();
+    expect(release).toHaveTextContent("筛选批量分组");
+  });
   it("按系列及每 5 个补丁一段倒序细分，不改动原始列表", () => {
     const original = [
       note("0.1.1"), note("0.1.5"), note("0.1.6"), note("0.1.9"), note("0.1.10"),
@@ -35,9 +45,10 @@ describe("SystemReleaseHistory", () => {
       if (patch !== 47) expect(versions).toContain(`0.1.${patch}`);
     }
     expect(versions).not.toContain("0.1.47");
-    expect(versions).toHaveLength(73);
+    expect(versions).toContain("0.1.80");
+    expect(versions).toHaveLength(74);
     expect(RELEASE_NOTES.filter(({ published }) => published === false).map(({ version }) => version))
-      .toEqual(["0.1.57"]);
+      .toEqual(["0.1.80", "0.1.57"]);
     expect(RELEASE_NOTES.every(({ title, changes, categories }) =>
       title.trim() && changes.length && categories.length)).toBe(true);
   });
@@ -62,7 +73,8 @@ describe("SystemReleaseHistory", () => {
     await user.click(seriesLabel);
     const series = seriesLabel.closest("details")!;
     expect(series).toHaveAttribute("open");
-    const subgroups = within(series).getAllByTestId("release-subgroup");
+    const subgroups = within(series).getAllByTestId("release-subgroup")
+      .filter((row) => !row.textContent?.includes("v0.1.80"));
     expect(subgroups[0]).toHaveTextContent("v0.1.71 – v0.1.74");
     expect(subgroups[1]).toHaveTextContent("v0.1.66 – v0.1.70");
     expect(subgroups[2]).toHaveTextContent("v0.1.61 – v0.1.65");
@@ -72,7 +84,8 @@ describe("SystemReleaseHistory", () => {
     expect(subgroups.at(-1)).toHaveTextContent("v0.1.1 – v0.1.5");
     expect(within(subgroupLabel.closest("details")!).getByText("含当前版本")).toBeInTheDocument();
 
-    const rows = within(series).getAllByTestId("release-item");
+    const rows = within(series).getAllByTestId("release-item")
+      .filter((row) => !row.textContent?.includes("v0.1.80"));
     expect(rows[0]).toHaveTextContent("v0.1.74");
     expect(rows[0]).toHaveTextContent("SQLite 进程内写锁、中文上下文压缩校准、按模型空闲超时与到期积分告警");
     expect(rows[1]).toHaveTextContent("v0.1.73");

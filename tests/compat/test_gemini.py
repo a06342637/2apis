@@ -571,3 +571,31 @@ def test_translator_ignores_empty_event_and_unknown_kinds():
         Event(kind=EventKind.TOOL_CALLS, tool_calls=[]))) == []
     assert list(translator.translate(Event(kind=EventKind.USAGE))) == []
     assert translator.usage is None
+
+
+@pytest.mark.parametrize("code,http_code,status", [
+    ("upstream_access_denied", 403, "PERMISSION_DENIED"),
+    ("upstream_refusal", 400, "FAILED_PRECONDITION"),
+    ("account_queue_full", 503, "UNAVAILABLE"),
+    ("account_queue_timeout", 503, "UNAVAILABLE"),
+    ("invalid_request", 400, "INVALID_ARGUMENT"),
+    ("no_healthy_credential", 500, "UNAVAILABLE"),
+    ("upstream_incomplete_response", 500, "INTERNAL"),
+    ("unknown_error", 500, "INTERNAL"),
+])
+@pytest.mark.parametrize("after_output", [False, True])
+def test_controlled_error_frame_retains_gemini_status(code, http_code, status, after_output):
+    translator = GeminiStreamTranslator("m")
+    if after_output:
+        assert list(translator.translate(Event(kind=EventKind.CONTENT, content="partial")))
+    frame = translator.error_frame("safe description", code)
+    payload = json.loads(frame.decode().removeprefix("data: "))
+    assert payload == {"error": {
+        "code": http_code, "message": "safe description", "status": status}}
+    assert translator.done_sent
+    assert translator.error_frame("again", code) == b""
+    assert list(translator.finish()) == []
+
+
+def test_gemini_keepalive_is_an_sse_comment():
+    assert GeminiStreamTranslator("m").keepalive() == b": keepalive\n\n"

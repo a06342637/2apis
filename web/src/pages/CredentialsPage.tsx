@@ -36,6 +36,7 @@ import { BatchActionBar, CredentialFilterBar } from "./credentials/filters";
 import type { BatchButton } from "./credentials/helpers";
 import { CredentialTable } from "./credentials/table";
 import { CredentialGroupsDialog } from "./credentials/CredentialGroupsDialog";
+import { CredentialBulkMoveGroupsDialog } from "../components/CredentialBulkMoveGroupsDialog";
 import { withAccountGroupProviders } from "./credentials/accountSections";
 import { deliverCredentialExport, type CredentialExportMode } from "./credentials/export";
 
@@ -126,6 +127,15 @@ export function CredentialsPage() {
   // 标签编辑对话框：同样存 id，取最新快照
   const [tagsFor, setTagsFor] = useState<string | null>(null);
   const [groupsFor, setGroupsFor] = useState<string | null>(null);
+  const bulkMoveIdentity = useMemo(() => ({}), [session.username, session.role, session.is_admin, session.is_operator]);
+  const currentBulkMoveIdentity = useRef(bulkMoveIdentity);
+  currentBulkMoveIdentity.current = bulkMoveIdentity;
+  const [bulkMove, setBulkMove] = useState<{ ids: string[]; provider: Provider; identity: object } | null>(null);
+  useEffect(() => {
+    setBulkMove(null);
+    setSelected(new Set());
+    setBusy(false);
+  }, [bulkMoveIdentity]);
   const [nicknameFor, setNicknameFor] = useState<string | null>(null);
   const [refreshFor, setRefreshFor] = useState<string | null>(null);
   // 调度权重对话框：同样存 id，取最新快照
@@ -228,6 +238,12 @@ export function CredentialsPage() {
     () => filtered.filter((credential) => selected.has(credential.id)),
     [filtered, selected],
   );
+  const selectedProviders = new Set(selectedIds.map((credential) => credential.provider));
+  const openBulkMove = () => {
+    if (!canWrite || busy || selectedIds.length === 0 || selectedProviders.size !== 1) return;
+    setConfirmBatchDelete(null);
+    setBulkMove({ ids: selectedIds.map((row) => row.id), provider: selectedIds[0].provider, identity: bulkMoveIdentity });
+  };
   // 批量结果里要把 id 换成人能认出的昵称
   const credentialNames = useMemo(
     () => new Map(credentials.map((item) => [item.id, item.nickname || item.id.slice(0, 12)])),
@@ -640,6 +656,8 @@ export function CredentialsPage() {
                 busy={busy}
                 onRun={(button) => void runBatch(button)}
                 onExport={(mode) => void exportSelected(mode)}
+                onMoveGroups={openBulkMove}
+                moveGroupsDisabled={selectedProviders.size !== 1}
                 confirmingDelete={confirmBatchDelete?.action ?? null}
                 candidateCount={confirmBatchDelete
                   ? (confirmBatchDelete.action === "delete_zero"
@@ -708,6 +726,28 @@ export function CredentialsPage() {
           return result.isError ? undefined : result.data?.groups;
         }}
         onChanged={() => client.invalidateQueries({ queryKey: ["admin", session.username, "credential-groups"] })} />}
+
+      {canWrite && bulkMove && bulkMove.identity === bulkMoveIdentity && <CredentialBulkMoveGroupsDialog
+        ids={bulkMove.ids} provider={bulkMove.provider} credentials={selectedIds}
+        groups={accountGroups} loading={accountGroupsQuery.isLoading}
+        isCurrent={() => mounted.current && currentBulkMoveIdentity.current === bulkMove.identity}
+        onBusyChange={(value) => {
+          if (mounted.current && currentBulkMoveIdentity.current === bulkMove.identity) setBusy(value);
+        }}
+        onClose={() => setBulkMove(null)}
+        onRetry={async () => {
+          const result = await accountGroupsQuery.refetch();
+          return result.isError ? undefined : result.data?.groups;
+        }}
+        onCompleted={(succeeded, failed) => {
+          if (!mounted.current || currentBulkMoveIdentity.current !== bulkMove.identity) return;
+          const moved = new Set(succeeded);
+          setSelected((previous) => new Set([...previous].filter((id) => !moved.has(id))));
+          push({ tone: failed ? "warn" : "ok", testId: "credentials-bulk-move-result",
+            content: `批量调整分组：成功 ${succeeded.length}，失败 ${failed}。${failed ? "失败账号仍保留选中，可在弹窗仅重试失败项。" : ""}` });
+          void refresh();
+        }}
+      />}
 
       <CredentialDialogs
         onGroupsChanged={() => void client.invalidateQueries({ queryKey: ["admin", session.username, "credential-groups"] })}

@@ -55,6 +55,10 @@ def _error_type_for(code: str) -> str:
     """本服务错误码 → Anthropic 错误类型（客户端按类型分类）。"""
     return {
         "invalid_request": "invalid_request_error",
+        "upstream_access_denied": "permission_error",
+        "upstream_refusal": "invalid_request_error",
+        "account_queue_full": "overloaded_error",
+        "account_queue_timeout": "overloaded_error",
         "no_healthy_credential": "overloaded_error",
         "internal_error": "api_error",
     }.get(code, "api_error")

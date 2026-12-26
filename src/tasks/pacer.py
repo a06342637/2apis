@@ -48,6 +48,7 @@ import time
 from bisect import insort
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 
 from ..config import live
 
@@ -92,6 +93,18 @@ async def paced(pacer: Pacer | None, key: str | None = None) -> AsyncIterator[No
         yield
     finally:
         pacer.release(key)
+
+
+@dataclass(eq=False)
+class PacerLease:
+    """已实际准入的唯一名额；release 幂等且不能归还别人的名额。"""
+
+    _pacer: Pacer = field(repr=False)
+    key: str
+    released: bool = False
+
+    def release(self) -> None:
+        self._pacer._release_lease(self)
 
 
 class Pacer:
@@ -143,6 +156,13 @@ class Pacer:
         self._waiters: dict[str, int] = {}
         self._last_sweep: float | None = None
         self._idle_retention = 0.0
+        # 与旧接口共享 _inflight / _starts，另记 token 仅用于精确释放。
+        self._leases: set[PacerLease] = set()
+        self._owned_counts: dict[str, int] = {}
+        self._ready_at: dict[str, float] = {}
+        self._ready_bounds: dict[str, tuple[float, float]] = {}
+        self._strict_ready: float | None = None
+        self._strict_bounds: tuple[float, float] | None = None
 
     def _validate(self) -> tuple[float, float]:
         low, high = self.min_seconds, self.max_seconds
@@ -240,6 +260,8 @@ class Pacer:
             if latest <= cutoff:
                 self._bucket_started.pop(bucket, None)
                 self._starts.pop(bucket, None)
+                self._ready_at.pop(bucket, None)
+                self._ready_bounds.pop(bucket, None)
 
     def _reserve(self, bucket: str) -> float:
         """**调用方须持 `_lock`**：登记一次在途并返回本次需补足的间隔秒数。
@@ -259,6 +281,8 @@ class Pacer:
             if remaining < 0:
                 remaining = 0.0
         self._bucket_started[bucket] = current + remaining
+        self._ready_at[bucket] = current + remaining + interval
+        self._ready_bounds[bucket] = (self.min_seconds, self.max_seconds)
         self._inflight[bucket] = 1
         return remaining
 
@@ -271,20 +295,96 @@ class Pacer:
         now = self._now()
         if not self._allow_concurrent:
             started = self._last_started
-            return max(0.0, started + self.min_seconds - now) if started is not None else 0.0
+            if started is None:
+                return 0.0
+            ready = (self._strict_ready if self._strict_bounds ==
+                     (self.min_seconds, self.max_seconds) else None)
+            return max(0.0, (started + self.min_seconds if ready is None else ready) - now)
         bucket = key or ""
         inflight = self._inflight.get(bucket, 0)
         if self.max_concurrency > 0 and inflight >= self.max_concurrency:
             return None
-        remaining = 0.0
+        # legacy wait_turn 可能已预留未来开始时刻但还在补间隔睡眠。
+        # 不能把这种预留误当成已经发起的并发流而提前放行。
+        remaining = max(0.0, self._bucket_started.get(bucket, now) - now)
         if not inflight and bucket in self._bucket_started:
-            remaining = max(0.0, self._bucket_started[bucket] + self.min_seconds - now)
+            ready = (self._ready_at.get(bucket) if self._ready_bounds.get(bucket) ==
+                     (self.min_seconds, self.max_seconds) else None)
+            remaining = max(0.0, (self._bucket_started[bucket] + self.min_seconds
+                                 if ready is None else ready) - now)
         if self._windowed():
             starts = [start for start in self._starts.get(bucket, [])
                       if start + self.window_seconds > now]
             if len(starts) >= self.max_requests_per_window:
                 remaining = max(remaining, starts[0] + self.window_seconds - now)
         return remaining
+
+    def running(self, key: str | None = None) -> int:
+        """当前桶真实在途计数；与 legacy wait_turn 共用计数。"""
+        bucket = (key or "") if self._allow_concurrent else ""
+        return self._inflight.get(bucket, 0)
+
+    def try_acquire(self, key: str | None = None) -> PacerLease | None:
+        """单事件循环原子准入，不 await、不预留未来名额、不占位睡眠。"""
+        bounds = self._validate()
+        # legacy 严格模式可能持锁睡眠；不能与其交错启动。
+        if self._lock.locked():
+            return None
+        now = self._now()
+        bucket = (key or "") if self._allow_concurrent else ""
+        self._sweep_idle(now)
+        if self._allow_concurrent:
+            started = self._bucket_started.get(bucket)
+            if started is not None and self._ready_bounds.get(bucket) != bounds:
+                self._ready_at[bucket] = started + self.next_interval()
+                self._ready_bounds[bucket] = bounds
+        elif self._last_started is not None and self._strict_bounds != bounds:
+            self._strict_ready = self._last_started + self.next_interval()
+            self._strict_bounds = bounds
+        wait = self.minimum_wait(key)
+        if wait is None or wait > 0:
+            return None
+        # 先计算，保证热更 bounds 校验/随机取值异常不留下半个名额。
+        interval = self.next_interval()
+        if self._allow_concurrent:
+            if self._windowed():
+                self._prune_starts(bucket, now)
+                insort(self._starts.setdefault(bucket, []), now)
+            if not self._inflight.get(bucket, 0):
+                self._bucket_started[bucket] = now
+                self._ready_at[bucket] = now + interval
+                self._ready_bounds[bucket] = bounds
+        else:
+            self._last_started = now
+            self._strict_ready = now + interval
+            self._strict_bounds = bounds
+        self._inflight[bucket] = self._inflight.get(bucket, 0) + 1
+        lease = PacerLease(self, bucket)
+        self._leases.add(lease)
+        self._owned_counts[bucket] = self._owned_counts.get(bucket, 0) + 1
+        return lease
+
+    def _release_lease(self, lease: PacerLease) -> None:
+        if lease not in self._leases:
+            return
+        self._leases.remove(lease)
+        lease.released = True
+        bucket = lease.key
+        owned = self._owned_counts[bucket] - 1
+        if owned:
+            self._owned_counts[bucket] = owned
+        else:
+            del self._owned_counts[bucket]
+        self._release_bucket(bucket)
+
+    async def wait_change(self, timeout: float = 0.25) -> bool:
+        """等待归还通知或有界超时；超时后重读热更上限/窗口就绪。"""
+        self._wake.clear()
+        try:
+            await asyncio.wait_for(self._wake.wait(), timeout=max(0.0, timeout))
+        except TimeoutError:
+            return False
+        return True
 
     async def wait_turn(self, key: str | None = None) -> None:
         """取得一个节流 turn；只有即将真正调用上游时才应调用。
@@ -310,6 +410,8 @@ class Pacer:
                     if remaining > 0:
                         await self._sleep(remaining)
                 self._last_started = self._now()
+                self._strict_ready = self._last_started + interval
+                self._strict_bounds = (self.min_seconds, self.max_seconds)
             return
         bucket = key or ""
         remaining = 0.0
@@ -380,6 +482,12 @@ class Pacer:
         if not self._allow_concurrent:
             return
         bucket = key or ""
+        # key-only release 只能归还旧接口取得的份额。
+        if self._inflight.get(bucket, 0) <= self._owned_counts.get(bucket, 0):
+            return
+        self._release_bucket(bucket)
+
+    def _release_bucket(self, bucket: str) -> None:
         count = self._inflight.get(bucket, 0)
         if count > 1:
             self._inflight[bucket] = count - 1

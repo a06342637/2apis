@@ -151,6 +151,9 @@ class Settings(BaseSettings):
     resource_max_queued_requests: int = Field(default=32, ge=0, le=256)
     resource_queue_timeout_seconds: float = Field(default=60, ge=0, le=300)
     resource_input_budget_mb: int = Field(default=0, ge=0, le=512)
+    # 账号执行槽暂忙的本地等待；独立于入口资源/输入内存预算，不增加上游配额。
+    account_admission_timeout_seconds: float = Field(default=60, ge=0, le=300)
+    account_admission_max_queued_requests: int = Field(default=32, ge=0, le=256)
     # 是否采信 X-Forwarded-For 判定来源 IP（API Key 的 allowed_ips 白名单用）。
     # 默认 false：XFF 由客户端可写，直连部署下信它等于白名单形同虚设。
     # 仅在「本服务前面恰好一层受信反代」时开启，届时取 XFF 最后一个条目。

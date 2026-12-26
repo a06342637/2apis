@@ -7,16 +7,12 @@ import time
 import pytest
 
 from src.compat.openai.request import parse_chat_request
-from src.db.conn import Database
-from src.db.crypto import CredentialCipher
-from src.db.migrate import apply_schema
-from src.db.repo import ApiKeyRepository, CredentialRepository
+from src.db.repo import ApiKeyRepository
 from src.engine.executor import Executor, ExecutorDeps, NoHealthyCredential, NoProviderForModel
 from src.engine.scheduler import Scheduler
 from src.engine.sse import SSE_DONE
 from src.provider.base import ErrKind, Event, EventKind, Usage
 from tests.helpers.chat import chat_request as _request
-from tests.helpers.constants import SECRET
 from tests.helpers.events import GOOD
 from tests.helpers.events import TRAE_GOOD as GOOD_trae
 from tests.helpers.executor import DualProvider
@@ -33,11 +29,10 @@ class Boom(Exception):
         return self._kind
 
 @pytest.fixture()
-def repo_trae(tmp_path):
-    db = Database(tmp_path / "e.sqlite3")
-    apply_schema(db.connect())
-    yield CredentialRepository(db, CredentialCipher(SECRET)), ApiKeyRepository(db), db
-    db.close()
+def repo_trae(memory_repo):
+    # Pure SQL/executor cases do not test filesystem permissions or file locking.
+    credentials, db = memory_repo
+    return credentials, ApiKeyRepository(db), db
 
 class UpstreamError(Exception):
     def __init__(self, kind: ErrKind) -> None:
@@ -485,3 +480,9 @@ async def test_dual_provider_no_credential_when_both_registered(dual_repo):
     with pytest.raises(NoHealthyCredential):
         await executor.complete(_request())
     db.close()
+
+
+@pytest.fixture()
+def dual_repo(memory_repo):
+    """Dual-provider executor cases do not test disk permissions or file locking."""
+    return memory_repo

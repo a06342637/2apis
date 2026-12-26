@@ -342,3 +342,31 @@ def test_window_cost_sums_known_hours(stats):
     assert known in (0, 1)          # 价表未装配时 cost 为 NULL → known=0
     # 窗口外（未来）→ 全 0，不是 None
     assert collector.window_cost(since=int(time.time()) + 3600) == (0.0, 0, 0)
+
+
+@pytest.mark.parametrize("error_type", ["upstream_access_denied", "upstream_refusal"])
+def test_controlled_turn_failure_codes_are_recorded_and_counted(memory_repo, error_type):
+    from src.stats.collector import StatsCollector
+
+    _credentials, db = memory_repo
+    collector = StatsCollector(db)
+    collector.record(username="u", provider="codebuddy", model="m", ok=False,
+                     error_type=error_type)
+    row = collector._db.connect().execute(
+        "SELECT error_type FROM usage_events").fetchone()
+    assert row["error_type"] == error_type
+    assert collector.error_totals() == [("codebuddy", error_type, 1)]
+
+
+@pytest.mark.parametrize("refusal", [False, True])
+def test_turn_failure_codes_are_registered_for_engine_and_stats(refusal):
+    from src.engine.executor import _stream_error_type
+    from src.provider.base import UpstreamAccessDenied, UpstreamIncompleteResponse
+    from src.stats.collector import CONTROLLED_ERROR_TYPES, _normalize_error_type
+
+    error = (UpstreamIncompleteResponse("private", stop_reason="refusal") if refusal
+             else UpstreamAccessDenied("private", public="safe"))
+    expected = "upstream_refusal" if refusal else "upstream_access_denied"
+    assert _stream_error_type(error) == expected
+    assert expected in CONTROLLED_ERROR_TYPES
+    assert _normalize_error_type(expected) == expected

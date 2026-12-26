@@ -7,8 +7,8 @@
   同一帧可能同时带正文与 `finish_reason` → 用 `openai_events`；
 * `usage` 只在带了 `stream_options.include_usage` 的末帧出现（没有就完全没有）；
 * 每个 chunk 都带 `model` 回显——本渠道用它防「未知模型静默回落默认模型」；
-* 错误信封是 `{"error": {"code": "...", "message": "..."}}`，`code` 是**字符串**
-  （`user_model_rate_limited`），不是数字。
+* 错误信封是 `{"error": {"code": "...", "message": "..."}}`，`code` 可为字符串
+  （`user_model_rate_limited`）或数字业务码，原样保留供调用方精确归因。
 
 分类口径（都有真机证据）：
 
@@ -24,6 +24,9 @@
 
 from __future__ import annotations
 
+import json
+import re
+import time
 from typing import Any
 
 from ...engine.sse import SSEFrame
@@ -35,6 +38,7 @@ from ...provider.base import (
     Usage,
     body_text,
     business_codes,
+    retry_hints,
 )
 from ..openai_chunk import openai_events, usage_from_openai
 
@@ -57,6 +61,28 @@ _WAF_BLOCK_MARKERS = ("waf/edge blocked", "x-tt-system-error")
 #: 额度/积分耗尽业务码与文案。
 _CREDIT_CODES = frozenset({1000007})
 _CREDIT_MARKERS = ("insufficient", "balance", "points", "积分", "余额")
+#: 仅明确参数校验标记，不能以宽泛 invalid 误吞身份失效或未知风控错误。
+_INVALID_REQUEST_MARKERS = re.compile(
+    r"(?<![\w.-])(?:invalid_request_error|validation_error|params_invalid_error)(?![\w.-])")
+
+
+def is_access_denied_code(code: Any) -> bool:
+    """仅接受上游明确的 200114 业务码，不解析正文、浮点数或相似码。"""
+    return isinstance(code, (str, int)) and code in (200114, "200114")
+
+
+def is_access_denied_body(body: bytes | str) -> bool:
+    """HTTP 错误的已知 JSON 信封位置；正文提到 200114 不代表访问拒绝。"""
+    try:
+        payload = json.loads(body)
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(payload, dict):
+        return False
+    if is_access_denied_code(payload.get("code")):
+        return True
+    error = payload.get("error")
+    return isinstance(error, dict) and is_access_denied_code(error.get("code"))
 
 
 def parse_frame(frame: SSEFrame) -> list[Event]:
@@ -76,12 +102,25 @@ def error_body(code: str, message: Any) -> str:
 
 
 def _error_event(error: dict[str, Any]) -> Event:
-    code = error.get("code")
+    raw_code = error.get("code")
+    code = (raw_code if isinstance(raw_code, (str, int))
+            and not isinstance(raw_code, bool) else None)
     message = error.get("message")
+    raw_type = error.get("type")
+    error_type = raw_type if isinstance(raw_type, str) else ""
+    body = error_body(str(code or ""), message) + " " + error_type
+    now = int(time.time())
+    hints = retry_hints({}, now=now, body=body)
+    if hints["retry_at"] is None:
+        retry_at = risk_control_retry_at(body, now)
+        if retry_at is not None:
+            hints = {"retry_at": retry_at, "retry_after_seconds": float(retry_at - now)}
     return Event(
         kind=EventKind.ERROR,
+        error_code=code,
         error_message=str(message) if message is not None else "",
-        error_kind=classify_error(body=error_body(str(code or ""), message)),
+        error_kind=classify_error(body=body),
+        **hints,
     )
 
 
@@ -130,6 +169,8 @@ def classify_error(body: bytes | str) -> ErrKind:
         return ErrKind.CONCURRENCY
     if codes & _CREDIT_CODES or any(marker in text for marker in _CREDIT_MARKERS):
         return ErrKind.CREDIT
+    if _INVALID_REQUEST_MARKERS.search(text):
+        return ErrKind.INVALID
     return ErrKind.OTHER
 
 

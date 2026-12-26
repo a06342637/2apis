@@ -911,34 +911,39 @@ class MioraClient(LazyClients):
 
     async def fetch_models(self, credential: MioraCredential) -> list[Model]:
         async with self._using_account(credential) as account, self._account_turn(account):
-            tiers = await self._request(credential, "GET", f"{API}/public/cloud-agent/tiers")
-            attempt = 0
-            while True:
-                try:
-                    endpoint, token = await self._runtime(credential, account)
-                    if not account.catalog_session_id:
-                        account.catalog_session_id = await self._session(credential, account)
-                    async with self._connection(credential, account, endpoint, token) as connection:
-                        loaded = await self._initialize(connection, account.catalog_session_id)
-                    models, selections = catalog_models(loaded, tiers)
-                    break
-                except AcpHTTPError as error:
-                    _reset_runtime(account)
-                    if attempt == 0 and error.status in (502, 503):
-                        attempt = 1
-                        logger.info(
-                            "Miora catalog ACP HTTP %d; retrying once with fresh runtime",
-                            error.status,
-                        )
-                        continue
-                    raise
-                except UpstreamProtocolViolation:
-                    # 链路无效或目录快照缺失：只丢本地引用，下一轮按原规则重新校验。
-                    _reset_runtime(account)
-                    raise
-            account.models, account.selections = models, selections
-            account.default_tier = default_tier(tiers)
-            return list(models)
+            return await self._fetch_models_locked(credential, account)
+
+    async def _fetch_models_locked(self, credential: MioraCredential,
+                                   account: _Account) -> list[Model]:
+        """Catalogue preflight with an already-owned identity lock; never reacquire it."""
+        tiers = await self._request(credential, "GET", f"{API}/public/cloud-agent/tiers")
+        attempt = 0
+        while True:
+            try:
+                endpoint, token = await self._runtime(credential, account)
+                if not account.catalog_session_id:
+                    account.catalog_session_id = await self._session(credential, account)
+                async with self._connection(credential, account, endpoint, token) as connection:
+                    loaded = await self._initialize(connection, account.catalog_session_id)
+                models, selections = catalog_models(loaded, tiers)
+                break
+            except AcpHTTPError as error:
+                _reset_runtime(account)
+                if attempt == 0 and error.status in (502, 503):
+                    attempt = 1
+                    logger.info(
+                        "Miora catalog ACP HTTP %d; retrying once with fresh runtime",
+                        error.status,
+                    )
+                    continue
+                raise
+            except UpstreamProtocolViolation:
+                # 链路无效或目录快照缺失：只丢本地引用，下一轮按原规则重新校验。
+                _reset_runtime(account)
+                raise
+        account.models, account.selections = models, selections
+        account.default_tier = default_tier(tiers)
+        return list(models)
 
     async def probe_quota(self, credential: MioraCredential) -> Quota:
         data = await self._request(credential, "POST", "/api/miora-billing/credit", body={})
@@ -1009,36 +1014,46 @@ class MioraClient(LazyClients):
     async def stream_chat(self, credential: MioraCredential, payload: dict,
                           model: str) -> AsyncIterator[Event]:
         validate_payload(payload)
-        prompt = prepare_prompt(payload)
         async with self._using_account(credential) as account:
             if not account.models:
                 await self.fetch_models(credential)
-            selected = account.selections.get(model)
-            if selected is None:
+            if account.selections.get(model) is None:
                 raise MioraModelUnavailable("Miora 不提供指定模型")
-            # tier/effort 属于运行时全局设置，整轮按账号串行；不同账号仍并行。
-            async with self._account_turn(account):
-                if self.before_inference is not None:
-                    self.before_inference()
-                current = current_credential(credential, self.reload_credential)
-                if current.project_id != credential.project_id:
-                    raise InvalidModelName("Miora project changed while this request was queued")
-                # 等锁期间后台目录可能更新映射或移除模型，不能沿用旧 model/tier。
-                selected = account.selections.get(model)
-                if selected is None:
-                    raise MioraModelUnavailable("Miora 模型目录已更新，不再提供指定模型")
-                if any(item.get("type") == "image" for item in prompt):
-                    supports_img = next(
-                        (item.supports_images for item in account.models if item.id == model),
-                        True,
-                    )
-                    if supports_img is False:
-                        raise MioraCapabilityError("当前 Miora 模型不支持图片输入")
-                async with aclosing(
-                    self._stream_session(current, account, payload, prompt, selected)
-                ) as stream:
-                    async for event in stream:
-                        yield event
+            async with self._account_turn(account), aclosing(
+                self.stream_chat_locked(credential, payload, model, account)
+            ) as stream:
+                async for event in stream:
+                    yield event
+
+    async def stream_chat_locked(self, credential: MioraCredential, payload: dict,
+                                 model: str, account: _Account) -> AsyncIterator[Event]:
+        """Consume a provider-owned identity turn without acquiring another runtime lock."""
+        if not account.lock.locked() or account.identity != credential.identity():
+            raise ValueError("Miora runtime turn is not acquired for this credential")
+        validate_payload(payload)
+        prompt = prepare_prompt(payload)
+        if self.before_inference is not None:
+            self.before_inference()
+        current = current_credential(credential, self.reload_credential)
+        if current.project_id != credential.project_id:
+            raise InvalidModelName("Miora project changed while this request was queued")
+        if not account.models:
+            await self._fetch_models_locked(current, account)
+        # Runtime tier/effort and model availability remain serialized for the whole turn.
+        selected = account.selections.get(model)
+        if selected is None:
+            raise MioraModelUnavailable("Miora 模型目录已更新，不再提供指定模型")
+        if any(item.get("type") == "image" for item in prompt):
+            supports_img = next(
+                (item.supports_images for item in account.models if item.id == model), True,
+            )
+            if supports_img is False:
+                raise MioraCapabilityError("当前 Miora 模型不支持图片输入")
+        async with aclosing(
+            self._stream_session(current, account, payload, prompt, selected)
+        ) as stream:
+            async for event in stream:
+                yield event
 
     async def _stream_session(
         self,
@@ -1165,29 +1180,16 @@ class MioraClient(LazyClients):
                 desired_effort = payload.get("reasoning_effort") or "medium"
                 need_tier = bool(tier) and account.applied_tier != (account.runtime_id, tier)
                 need_effort = account.applied_effort != (account.runtime_id, desired_effort)
-                if need_tier and need_effort:
-                    await asyncio.gather(
-                        self._request(
-                            credential, "POST",
-                            f"{API}/cloud-agent/runtimes/{account.runtime_id}/update-subagent-models",
-                            body={"tierKey": tier},
-                        ),
-                        self._request(
-                            credential, "POST",
-                            f"{API}/cloud-agent/runtimes/{account.runtime_id}/update-effort",
-                            body={"effort": desired_effort},
-                        ),
-                    )
-                    account.applied_tier = (account.runtime_id, tier)
-                    account.applied_effort = (account.runtime_id, desired_effort)
-                elif need_tier:
+                # Both writes mutate the same runtime: confirm tier before effort,
+                # with no sibling task left writing after a failure/reset.
+                if need_tier:
                     await self._request(
                         credential, "POST",
                         f"{API}/cloud-agent/runtimes/{account.runtime_id}/update-subagent-models",
                         body={"tierKey": tier},
                     )
                     account.applied_tier = (account.runtime_id, tier)
-                elif need_effort:
+                if need_effort:
                     await self._request(
                         credential, "POST",
                         f"{API}/cloud-agent/runtimes/{account.runtime_id}/update-effort",
@@ -1348,6 +1350,12 @@ class MioraClient(LazyClients):
                                 )
                                 raise UpstreamIncompleteResponse(
                                     "Miora 对话未成功结束",
+                                    stop_reason=(
+                                        "refusal"
+                                        if "error" not in frame
+                                        and frame["result"].get("stopReason") == "refusal"
+                                        else None
+                                    ),
                                     may_be_credit_exhausted=(
                                         paid and not progressed and is_refusal
                                     ),
@@ -1389,6 +1397,7 @@ class MioraClient(LazyClients):
             except UpstreamIncompleteResponse as error:
                 if (
                     retry_refusal is not None
+                    and getattr(error, "stop_reason", None) != "refusal"
                     and not yielded_visible
                     and handoff.only_unknown_caller_attempts()
                 ):

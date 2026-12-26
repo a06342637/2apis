@@ -469,6 +469,10 @@ describe("display helpers", () => {
     expect(usageErrorLabel("client_disconnect")).toBe("客户端中断");
     expect(usageErrorLabel("model_unavailable")).toBe("该模型暂时不可用");
     expect(usageErrorLabel("network_error")).toBe("本机网络故障");
+    expect(usageErrorLabel("upstream_access_denied")).toBe("上游拒绝访问");
+    expect(usageErrorLabel("upstream_refusal")).toBe("上游拒绝本次请求");
+    expect(usageErrorLabel("account_queue_full")).toBe("账号执行等待队列已满");
+    expect(usageErrorLabel("account_queue_timeout")).toBe("账号执行名额等待超时");
     expect(usageErrorLabel("no_healthy_credential")).toBe("无可用凭证");
     // 「上游没这个模型」与「请求无效」是两回事（2026-10-26 独立成类）
     expect(usageErrorLabel("model_not_found")).toBe("上游无此模型");

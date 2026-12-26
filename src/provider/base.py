@@ -860,6 +860,13 @@ class UpstreamTurnFailure(UpstreamProtocolViolation):
     status_code = 502
 
 
+class UpstreamAccessDenied(UpstreamTurnFailure):
+    """The upstream explicitly denied access; do not retry through another identity."""
+
+    error_code = "upstream_access_denied"
+    status_code = 403
+
+
 class UpstreamIncompleteResponse(UpstreamTurnFailure):
     """The submitted turn did not provide a successful terminal status."""
 
@@ -867,10 +874,17 @@ class UpstreamIncompleteResponse(UpstreamTurnFailure):
 
     def __init__(self, message: str, *, public: str | None = None,
                  may_be_credit_exhausted: bool = False,
-                 retryable_before_output: bool = False) -> None:
+                 retryable_before_output: bool = False,
+                 stop_reason: str | None = None) -> None:
+        if stop_reason == "refusal":
+            self.error_code = "upstream_refusal"
+            self.status_code = 400
+            if public is None:
+                public = "upstream refused the request; no automatic replay performed"
         super().__init__(message, public=public)
         self.may_be_credit_exhausted = may_be_credit_exhausted
         self.retryable_before_output = retryable_before_output
+        self.stop_reason = stop_reason
 
 
 class UpstreamUploadTimeout(UpstreamTurnFailure):
@@ -929,7 +943,7 @@ class Event:
     tool_calls: list[dict] | None = None
     usage: Usage | None = None
     finish_reason: str | None = None
-    error_code: int | None = None
+    error_code: int | str | None = None
     error_message: str | None = None
     # 流内 error 事件的业务分类：provider 解析时按自己的错误码语义定好，
     # executor 不再维护第二份 code→kind 映射（两份必然漂移）

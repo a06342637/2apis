@@ -431,3 +431,170 @@ def test_stats_error_attribution_client_disconnect_content_rejected_and_warn(cap
         assert math.isfinite(1.0)
     finally:
         db.close()
+
+
+@pytest.mark.parametrize("admitted", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_local_image_rejection_is_controlled_before_any_account_gates(admitted, stream):
+    from src.engine.half_open import HalfOpenGuard
+    from src.engine.inflight import InflightGuard
+    from tests.engine.test_account_admission import _Accounts
+
+    db, credentials = _mem_repo()
+    try:
+        pid = "raccoon" if admitted else "trae"
+        cid = credentials.add(provider=pid, credential_data={"uid": "local-account"})
+        db.connect().execute("UPDATE credentials SET cooling_until=1 WHERE id=?", (cid,))
+        provider = (_Accounts(pid) if admitted else
+                    _Scripted(pid, [], image_mime_whitelist=frozenset({"image/png"})))
+        provider.image_mime_whitelist = frozenset({"image/png"})
+        inflight = InflightGuard(lambda: 1)
+        probe = HalfOpenGuard()
+        executor = Executor(ExecutorDeps(
+            providers={pid: provider}, credentials=credentials, scheduler=Scheduler(),
+            default_model="glm-5.3", inflight=inflight, half_open=probe,
+            stats=StatsCollector(db)))
+        req = parse_chat_request({
+            "model": "glm-5.3@" + pid,
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/tiff;base64,AA"}},
+            ]}],
+            "stream": stream,
+        })
+        if stream:
+            terminals = []
+            frames = [frame async for frame in executor.stream(
+                req, on_terminal=lambda code, message: terminals.append((code, message)))]
+            assert b"unsupported image format" in b"".join(frames)
+            assert len(terminals) == 1 and terminals[0][0] == "invalid_request"
+        else:
+            with pytest.raises(InvalidRequest, match="unsupported image format"):
+                await executor.complete(req)
+        assert inflight.total() == 0 and not probe.acquired((cid, ""))
+        assert executor._pending_probe == {}
+        # Pure local validation is not an upstream attempt or another usage charge.
+        assert db.connect().execute("SELECT COUNT(*) FROM usage_events").fetchone()[0] == 0
+        row = db.connect().execute(
+            "SELECT cooling_until,disabled FROM credentials WHERE id=?", (cid,)).fetchone()
+        assert row[:] == (1, 0)
+        if admitted:
+            assert provider.admit_calls == 0 and not provider.admissions and not provider.calls
+        else:
+            assert provider.calls == 0
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("hook,expected", [(None, True), (True, True), (False, False)])
+def test_executor_checks_optional_provider_local_admission_capability(hook, expected):
+    db, credentials = _mem_repo()
+    try:
+        provider = SimpleNamespace(readiness_for=lambda *_args: None,
+                                   try_admit=lambda *_args: None,
+                                   stream_chat_admitted=lambda *_args: None)
+        if hook is not None:
+            provider.supports_local_admission = lambda: hook
+        executor = Executor(ExecutorDeps(providers={"raccoon": provider},
+                                         credentials=credentials, scheduler=Scheduler()))
+        assert executor._supports_admission("raccoon") is expected
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_legacy_provider_gate_capability_keeps_original_stream_path(stream):
+    db, credentials = _mem_repo()
+    try:
+        credentials.add(provider="raccoon", credential_data={"uid": "local-account"})
+        provider = _Scripted("raccoon", [[Event(kind=EventKind.CONTENT, content="legacy"),
+                                         Event(kind=EventKind.FINISH, finish_reason="stop")]])
+        def forbidden(*_args, **_kwargs):
+            raise AssertionError("legacy gates must not be bypassed through new admission")
+        provider.readiness_for = forbidden
+        provider.try_admit = forbidden
+        provider.stream_chat_admitted = forbidden
+        provider.supports_local_admission = lambda: False
+        executor = Executor(ExecutorDeps(providers={"raccoon": provider},
+                                         credentials=credentials, scheduler=Scheduler()))
+        req = parse_chat_request({"model": "glm-5.3@raccoon", "stream": stream,
+                                  "messages": [{"role": "user", "content": "hi"}]})
+        if stream:
+            result = b"".join([frame async for frame in executor.stream(req)])
+            assert b"legacy" in result
+        else:
+            result = await executor.complete(req)
+            assert result["choices"][0]["message"]["content"] == "legacy"
+        assert provider.calls == 1
+    finally:
+        db.close()
+
+
+def test_legacy_lease_helpers_keep_inflight_and_probe_release_symmetric():
+    from src.engine.half_open import HalfOpenGuard
+    from src.engine.inflight import InflightGuard
+
+    db, credentials = _mem_repo()
+    try:
+        cid = credentials.add(provider="trae", credential_data={"uid": "local-account"})
+        inflight = InflightGuard(lambda: 3)
+        probe = HalfOpenGuard()
+        executor = Executor(ExecutorDeps(providers={}, credentials=credentials,
+                                         scheduler=Scheduler(), inflight=inflight, half_open=probe))
+        account_key, model_key = (cid, ""), (cid, "glm-5.3")
+        with executor._request_scope("glm-5.3"):
+            for key in (account_key, model_key):
+                assert probe.acquire(key)
+                executor._pending_probe[cid] = key
+                executor._lease(cid)
+            assert inflight.count(cid) == 2
+            executor._release(cid)
+            assert inflight.count(cid) == 1 and executor._probe_leases[cid] == [account_key]
+            executor._confirm_probe(cid)
+            assert probe.recovered(account_key)
+            executor._release(cid)
+        executor._confirm_probe(cid)  # Empty legacy stack is a no-op, not another request's probe.
+        executor._confirm_probe(None)
+        executor._release(cid)
+        assert inflight.total() == 0 and executor._probe_leases == {}
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_pre_admission_content_refusal_never_falls_back_to_another_model(stream):
+    from src.engine.executor import ContentRejected
+    from src.engine.inflight import InflightGuard
+    from tests.engine.test_account_admission import _Accounts
+
+    db, credentials = _mem_repo()
+    try:
+        cid = credentials.add(provider="raccoon", credential_data={"uid": "local-account"})
+        credentials.add(provider="trae", credential_data={"uid": "fallback-account"})
+        primary = _Accounts("raccoon")
+        fallback = _Scripted("trae", [[Event(kind=EventKind.CONTENT, content="fallback"),
+                                       Event(kind=EventKind.FINISH, finish_reason="stop")]])
+        def rejected(_payload):
+            raise ContentRejected("local content gate refused the request")
+        primary.validate_admission_payload = rejected
+        inflight = InflightGuard(lambda: 1)
+        executor = Executor(ExecutorDeps(
+            providers={"raccoon": primary, "trae": fallback}, credentials=credentials,
+            scheduler=Scheduler(), inflight=inflight,
+            model_aliases={"raccoon": {"primary": "primary"},
+                           "trae": {"secondary": "secondary"}},
+            fallback_groups={"fast": ["primary", "secondary"]}))
+        request = parse_chat_request({"model": "primary", "stream": stream,
+                                      "messages": [{"role": "user", "content": "hi"}]})
+        if stream:
+            result = b"".join([frame async for frame in executor.stream(request)])
+            assert b"local content gate refused" in result and b"fallback" not in result
+        else:
+            with pytest.raises(ContentRejected, match="local content gate refused"):
+                await executor.complete(request)
+        assert primary.admit_calls == 0 and not primary.admissions and not primary.calls
+        assert fallback.calls == 0 and inflight.total() == 0
+        row = db.connect().execute(
+            "SELECT disabled,cooling_until FROM credentials WHERE id=?", (cid,)).fetchone()
+        assert row[:] == (0, None)
+    finally:
+        db.close()

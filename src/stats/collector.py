@@ -91,7 +91,7 @@ CONTROLLED_ERROR_TYPES = frozenset({
     #   upstream_idle_timeout        — 已出帧后上游停止吐数据（A1）
     #   truncated_stream             — 流正常关闭但没走到终态（不冷却凭证，只留痕）
     "client_disconnect", "credential_unavailable",
-    "account_restricted",
+    "account_restricted", "account_queue_full", "account_queue_timeout",
     "invalid_request", "service_paused", "model_not_found", "upstream_blocked",
     "no_healthy_credential",
     "model_unavailable", "context_overflow", "model_capability", "image_format",
@@ -100,7 +100,7 @@ CONTROLLED_ERROR_TYPES = frozenset({
     "upstream_upload_timeout", "upstream_first_event_timeout", "upstream_idle_timeout",
     "upstream_upload_repeat", "upstream_upload_too_large",
     "upstream_tool_blocked", "upstream_invalid_tool_response", "upstream_incomplete_response",
-    "upstream_empty_response", "truncated_stream",
+    "upstream_empty_response", "upstream_access_denied", "upstream_refusal", "truncated_stream",
     "unclassified_error", "content_rejected",
 })
 MAX_MODEL_LENGTH = 64

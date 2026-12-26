@@ -773,6 +773,10 @@ def build_app(settings: Settings | None = None, *, providers: dict | None = None
                                      # 短冷却时等最近的一个到期，而不是直接 503
                                      short_cooldown_wait_seconds=lambda: (
                                          runtime.short_cooldown_wait_seconds),
+                                     account_admission_timeout_seconds=lambda: (
+                                         runtime.account_admission_timeout_seconds),
+                                     account_admission_max_queued_requests=lambda: (
+                                         runtime.account_admission_max_queued_requests),
                                      affinity=ConversationAffinity(
                                          ttl_seconds=lambda: runtime.conversation_sticky_seconds),
                                      sticky_busy_spillover_enabled=lambda: (

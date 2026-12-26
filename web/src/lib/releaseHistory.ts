@@ -9,6 +9,16 @@ export type ReleaseNote = {
 // Add one entry for every Neon2API release. Grouping and ordering are derived from the version.
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: "0.1.80", published: false, title: "真实账号并发协调、思考档位与筛选批量分组",
+    categories: ["并发", "调度", "分组", "稳定性"],
+    changes: [
+      "Miora／小浣熊按真实账号身份共享执行名额，重复凭证、不同 Key 和项目别名不重复计容量；保持 Key 渠道／分组边界。",
+      "账号暂忙使用有界公平等待，新增 60 秒／32 请求默认热配置；长流和半开使用稳定 owner 与唯一句柄，取消和迟到释放不误动其他请求。",
+      "Miora 支持 low／medium／high，小浣熊接收并原样转发 low／medium／high／max；不支持明确报错，不静默降档。权限／refusal 与本地排队错误单独归因。",
+      "筛选后全选可批量调整已选账号的同渠道分组或移回未分组；只操作当前可见选择，逐项确认与失败提示，不影响未选账号。",
+    ],
+  },
+  {
     version: "0.1.74", title: "SQLite 进程内写锁、中文上下文压缩校准、按模型空闲超时与到期积分告警",
     categories: ["稳定性", "数据库", "调度", "告警"],
     changes: [

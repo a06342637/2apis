@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import json
+
+import pytest
+
 from src.compat.anthropic.response import AnthropicStreamTranslator, completion_to_message
 from src.provider.base import Event, EventKind, Usage
 
@@ -227,3 +231,35 @@ def test_completion_to_message_parses_arguments():
     ]}}]})
     inputs = [b["input"] for b in payload["content"]]
     assert inputs == [{"a": 1}, {}, {}, {}]
+
+
+@pytest.mark.parametrize("code,error_type", [
+    ("upstream_access_denied", "permission_error"),
+    ("upstream_refusal", "invalid_request_error"),
+    ("account_queue_full", "overloaded_error"),
+    ("account_queue_timeout", "overloaded_error"),
+    ("upstream_incomplete_response", "api_error"),
+    ("unknown_error", "api_error"),
+])
+@pytest.mark.parametrize("after_output", [False, True])
+def test_controlled_error_frame_retains_anthropic_type(code, error_type, after_output):
+    translator = AnthropicStreamTranslator("m")
+    if after_output:
+        assert list(translator.translate(Event(kind=EventKind.CONTENT, content="partial")))
+    frame = translator.error_frame("safe description", code)
+    error_blocks = [block for block in frame.decode().split("\n\n")
+                    if block.startswith("event: error\n")]
+    assert len(error_blocks) == 1
+    payload = json.loads(error_blocks[0].split("data: ", 1)[1])
+    assert payload == {"type": "error", "error": {
+        "type": error_type, "message": "safe description"}}
+    assert translator.done_sent
+    assert translator.error_frame("again", code) == b""
+    assert list(translator.finish()) == []
+
+
+@pytest.mark.parametrize("value", [None, "", 42])
+def test_empty_or_non_string_tool_arguments_are_an_empty_object(value):
+    from src.compat.anthropic.response import _parse_arguments
+
+    assert _parse_arguments(value) == {}

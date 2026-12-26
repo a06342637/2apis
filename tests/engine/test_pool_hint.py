@@ -37,8 +37,8 @@ def _executor(credentials, **deps) -> Executor:
                                  **deps))
 
 
-def test_breakdown_counts_every_gate_in_selection_order(repo):
-    credentials, db = repo
+def test_breakdown_counts_every_gate_in_selection_order(memory_repo):
+    credentials, db = memory_repo
     disabled = credentials.add(provider="trae", credential_data={"accessToken": "d"})
     paused = credentials.add(provider="trae", credential_data={"accessToken": "p"})
     cooling = credentials.add(provider="trae", credential_data={"accessToken": "c"})
@@ -62,8 +62,8 @@ def test_breakdown_counts_every_gate_in_selection_order(repo):
     db.close()
 
 
-def test_breakdown_counts_limits_and_inflight(repo):
-    credentials, db = repo
+def test_breakdown_counts_limits_and_inflight(memory_repo):
+    credentials, db = memory_repo
     limited = credentials.add(provider="trae", credential_data={"accessToken": "l"})
     busy = credentials.add(provider="trae", credential_data={"accessToken": "b"})
 
@@ -80,9 +80,9 @@ def test_breakdown_counts_limits_and_inflight(repo):
     db.close()
 
 
-def test_breakdown_uses_model_scope_for_model_cooldowns(repo):
+def test_breakdown_uses_model_scope_for_model_cooldowns(memory_repo):
     """模型级冷却按**渠道的原始模型名**登记：归一键命中不了它。"""
-    credentials, db = repo
+    credentials, db = memory_repo
     credential_id = credentials.add(provider="trae", credential_data={"accessToken": "a"})
     now = int(time.time())
     db.connect().execute(
@@ -100,8 +100,8 @@ def test_breakdown_uses_model_scope_for_model_cooldowns(repo):
     db.close()
 
 
-def test_pool_hint_lists_only_non_zero_and_handles_empty_pool(repo):
-    credentials, db = repo
+def test_pool_hint_lists_only_non_zero_and_handles_empty_pool(memory_repo):
+    credentials, db = memory_repo
     executor = _executor(credentials)
     # 空池：没有任何候选 → 空串（没有可拆解的东西）
     assert executor._pool_hint(_TARGET, set()) == ""
@@ -127,13 +127,13 @@ def test_with_pool_hint_keeps_text_when_hint_empty():
     assert _with_pool_hint("base", "total=2 cooling=2") == "base (total=2 cooling=2)"
 
 
-async def test_non_stream_503_carries_breakdown(repo, caplog):
+async def test_non_stream_503_carries_breakdown(memory_repo, caplog):
     """全池冷却 → 503 文案带池子成因，且日志给出同一份拆解。"""
     import logging
 
     from src.engine.executor import NoHealthyCredential
 
-    credentials, db = repo
+    credentials, db = memory_repo
     credential_id = credentials.add(provider="trae", credential_data={"accessToken": "a"})
     db.connect().execute("UPDATE credentials SET cooling_until = ? WHERE id = ?",
                          (int(time.time()) + 600, credential_id))
@@ -151,9 +151,9 @@ async def test_non_stream_503_carries_breakdown(repo, caplog):
     db.close()
 
 
-async def test_stream_503_carries_breakdown(repo):
+async def test_stream_503_carries_breakdown(memory_repo):
     """流式路径同样带成因（未出帧时以错误帧收尾）。"""
-    credentials, db = repo
+    credentials, db = memory_repo
     credential_id = credentials.add(provider="trae", credential_data={"accessToken": "a"})
     db.connect().execute("UPDATE credentials SET cooling_until = ? WHERE id = ?",
                          (int(time.time()) + 600, credential_id))

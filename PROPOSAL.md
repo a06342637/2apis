@@ -1,5 +1,35 @@
 # Neon2API 设计文档
 
+## v0.1.80：账号并发协调与筛选批量分组
+
+- 统一版本源、回落版本、前端 package 与 uv 本项目锁定元数据到 0.1.80，发布历史记录源码版本；正式标签／镜像需独立发布，当前不部署服务器。
+- 纳入已批准的 P0 与并发协调：真实身份单一准入、稳定 owner／唯一租约与半开、有界公平队列、准确拒绝和思考档位；Key 渠道／组／账号边界保持，不暂停账号。
+- 筛选全选后批量「调整分组」只针对当前可见的已选账号，同渠道选择一组或回到未分组；复用单条 move 的 expected_group_ids 乐观并发校验，有界并发执行，不覆盖目标组的整体成员。
+- 大于 200 个账号不截断，逐项报告成功／失败；成功项移出选择，失败保留且重试只处理失败项，409 需重新载入；卸载／会话改变停止未发出操作，避免旧任务借用新会话。
+- GitHub Actions 执行完整后端行／分支 100%、前端、平台、Compose 与安全检查，全部通过后合并；本机只做本轮针对性验证。
+
+## 本地并发协调：身份准入、owner 与档位集合（未部署）
+
+- 账号名额以 provider 的真实聊天身份键为准：Miora identity（不含项目别名）、小浣熊 UID／保守缺 UID 桶。Key／正式分组／模型仅限制候选和公平机会，不进入容量键或产生新配额；默认上限保持 Miora 1／小浣熊 2。
+- Provider 暴露纯本地 Readiness 与原子 try_admit，复用原 Pacer／运行时锁；不能取得全部门闸则归还部分占用。有内部 Admission 的流只消费原门闸，不再次 paced；直接调用仍走同一保护。Admission 验证实例归属、身份、lifetime 与消费状态，不接受用户输入的“已准入”标记。
+- 执行器在参数验证、原授权集合与当前账号状态过滤后争取准入，实际取得后才记 attempt／执行 lease／半开；忙碌竞争不增 tried，也不冷却账号。有界公平队列默认 60 秒／32 个请求，独立于资源／输入预算；同 Key 显式会话轮流，无会话 FIFO，不竞争的合法池不被队头堵住。等待期限不因唤醒重置，取消移除本人票据。
+- 等待后刷新候选只与最初授权 CID／provider／模型策略求交，保留 tried、渠道跳过及有效本地 penalty。身份缓存有界、可失效，真正准入用当前凭证核对，不以编辑版本代替冷却新鲜度。
+- InflightLease 与 ProbeLease 使用唯一句柄及稳定 RequestLifetime，不用短 anext Task 存活判断整条流。活跃 owner 超过 600 秒仍在途；只清 closed／GC 孤儿。旧请求晚 release／confirm 不触碰新租约／探测，先关闭实际上游再归还本人名额，顺序续写复用原 Admission。
+- 新增热字段 account_admission_timeout_seconds（0–300，默认 60）和 account_admission_max_queued_requests（0–256，默认 32）；本地队列满／超时使用安全 503 错误 account_queue_full／account_queue_timeout，各协议与统计／界面枚举同步。全站入口活跃请求和输入预算仍保留，不释放内存护栏冒充吞吐优化。
+- 思考集合：Miora low／medium／high；小浣熊 None／low／medium／high／max（None 表示不指定），未知或上游不支持明确拒绝，无静默降档／默认模型能力推断。P0 权限／明确 refusal 终止规则完整保留。
+- 无账号暂停、生产参数修改、依赖／schema 变更或 CodeArts 窗口调整；仅本地实现。完整 Linux 路由、全量 CI 和新服务启动／重启验证仍需受支持环境及单独发布授权。
+
+## 本地 P0：明确拒绝、原思考档位与 runtime 准备（未部署）
+
+- 本批修复不暂停账号，不改变 API Key 渠道／分组／指定账号边界，不增加跨渠道回退、上游重试或生产并发；下方发布记录保留历史行为，明确 refusal 的现行处理以本节为准。
+- 小浣熊仅依据 HTTP 403 合法 JSON 的明确 `200114` 或 SSE 的同一结构化业务码识别访问拒绝，抛受控 `UpstreamAccessDenied`：`upstream_access_denied`、HTTP 403、脱敏公共说明。本请求立即结束，不以换账号／渠道规避权限拒绝，不禁用或冷却账号。
+- `UpstreamIncompleteResponse` 增加受控 `stop_reason` 元数据。ACP 或原始 result 确认 `refusal` 时使用 `upstream_refusal`、HTTP 400，阻断同请求内部提醒重跑与非耗尽账号轮换，保持无输出失败记账；不得依据错误正文中的任意 refusal 字样猜测。已确认积分耗尽仍遵守既有 CREDIT 保护；工具回调失败、空回答与未知终态不冒充明确拒答。
+- 统一首帧状态映射、非流式异常及保活正文、四协议错误帧和 stats／前端枚举；晚错误不改已提交 HTTP 头，不泄露上游正文或伪造成功。
+- 显式 `reasoning_effort` 默认不自动降档，管理员既有显式映射保持。旧一次降档机制只在独立执行器装配显式 opt-in 时保留，不添加用户请求体私有参数或默认档位。
+- `_prepare_turn` 在同身份锁内依次提交 tier／effort，各成功后才提交对应 applied 状态；最多一次已存在的 runtime 自愈，不让另一并发设置任务在 reset 后继续写旧实例。客户端选择的 effort 值不变。
+- 请求候选快照增加真实尝试与渠道跳过集合，耗尽日志区分 `attempted`、`skipped_by_provider` 与真实账号／模型冷却；限制处理仍停止渠道扇出。restricted HTTP 日志仅补已确认的 200108／200109 业务码，不输出上游正文。
+- 无 SQLite schema 变更。验证在本地模拟边界进行；生产账号、运行配置和服务未操作。
+
 ## Neon2API v0.1.69 API Key 多选渠道白名单与 Key 级模型别名
 
 - **多选渠道白名单**：`api_keys.provider_binding` 语义由单渠道升级为逗号分隔白名单（`''` = 自动/全部渠道；去重保序，限制条数与单条长度上限）。全链路统一走 `auth.access` 的 `parse_provider_bindings` / `binding_allows` / `normalize_provider_binding`，覆盖 `admin_keys`、正式分组 `db.groups.resolve`、`/v1/models`、`/v1/user/balance`、`/v1/tools/*`、Miora 预检与媒体服务 `media.service`、以及执行器 `executor._apply_binding`；完整保留指定账号（`credential_ids`）、正式分组（`group_ids`）与明文复核查看（`key_enc`）。
@@ -409,7 +439,7 @@
 - 流式拉取与关闭共享固定 Context，保留首帧预取、心跳和空闲超时的逐帧反压行为；正常结束与客户端取消均在原上下文关闭上游，避免跨 Task 恢复 ContextVar token 失败并妨碍租约回收。
 - Miora 导入后的即时探测先通过 TaskRunner 调用共享 RefreshTask 按账号续期，等待完成并重读持久化票据后再探测；临时刷新失败不拿旧 401 判死账号。刷新获得编辑锁后重查是否仍需续期，防止并发导入/周期任务重复轮转同一账号。
 - 软暂停仅停止 API 调度与推理探活；token 预刷新、额度探测、签到和成长维护继续。停机时先排空上游票据轮转与同锁落库，再关闭 provider/DB，防止一次性刷新票被消费但新票丢失。
-- Miora 独立账号限速默认起点间隔 5 秒、在途 1、60 秒窗口 3 次，均可热更。窗口次数与并发独立，上游 429 使用账号 SOFT 冷却并保留 Retry-After，不重放已提交媒体或推理。
+- Miora 独立账号限速默认起点间隔 5 秒、在途 1、60 秒窗口；窗口次数现行默认 0（旧版本曾为 3），均可热更。窗口次数与并发独立，上游 429 使用账号 SOFT 冷却并保留 Retry-After，不重放已提交媒体或推理。
 - API Key `credential_ids` 空数组表示全池，非空限定账号集合；schema 40 幂等迁移 JSON 列。目录、直连、回退和媒体均重新校验集合、渠道、Key/用户模型白名单；集合内在途优先与轮询，绑定坏数据拒绝鉴权，删除账号不会扩大权限。
 - Film Studio 动态账号媒体目录与 ACP 文本目录合并，新增 `gateway_endpoints` 和 `output_modalities` 元数据。仅生图/视频 ID 不进入对话选择或推理探活；图像理解、3D 等官网能力说明与可调用端点分开标示。
 - 标准 `/v1/images/generations` 与异步 `/v1/videos` 使用现有 Key/用户准入和账号护栏。任务与文件私有持久化，视频后续查询仅恢复同一任务；下载固定官方 HTTPS CDN、禁止重定向、限制总字节，不携带上游令牌。HMAC 短期资源地址绑定任务，获取时复核 Key/用户权限。
