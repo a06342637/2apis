@@ -70,6 +70,7 @@ MAX_ACCOUNTS = 1024
 MAX_TOOL_RESPONSE_CHARS = 8 * 1024 * 1024
 MAX_NATIVE_TOOL_ATTEMPTS = 16
 CHAT_QUEUE_TIMEOUT_SECONDS = 60.0
+PREPARE_GUARD_SECONDS = 300
 
 logger = logging.getLogger(__name__)
 
@@ -494,6 +495,18 @@ class MioraHTTPError(UpstreamHTTPError):
     classify_status = staticmethod(classify_status)
 
 
+class MioraPrepareUnavailable(MioraHTTPError):
+    """Known pre-prompt failure: follows normal SOFT HTTP persistence, never turn replay."""
+
+    def __init__(self, local_retry_until: int) -> None:
+        # Fixed safe body, not the original upstream response or an upstream retry hint.
+        super().__init__(502, b"Miora preparation temporarily unavailable (local_prepare_guard)")
+        self.local_retry_until = local_retry_until
+
+    def kind(self) -> ErrKind:
+        return ErrKind.SOFT
+
+
 class MioraLifecycleBusy(MioraHTTPError):
     """A busy sandbox is transient, not evidence that its runtime is invalid."""
 
@@ -518,6 +531,7 @@ class _Account:
     default_tier: str = ""
     applied_tier: tuple[str, str] = ("", "")
     applied_effort: tuple[str, str] = ("", "")
+    prepare_blocked_until: int = 0
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     users: int = 0
 
@@ -568,6 +582,55 @@ def _is_transient_runtime_prepare_error(error: MioraHTTPError, stage: str) -> bo
             and type(data.get("httpStatus")) is int and data.get("httpStatus") == 400
             and data.get("taskCreated") is False
             and data.get("message") == "set effort failed")
+
+
+def _is_known_effort_failure(error: MioraHTTPError, stage: str) -> bool:
+    data = _prepare_error_data(error.body)
+    return (stage == "update-effort" and error.status in (400, 502)
+            and type(data.get("code")) is int and data.get("code") == 10005
+            and data.get("message") == "set effort failed"
+            and data.get("taskCreated") is False
+            and (error.status == 400 or _is_transient_runtime_prepare_error(error, stage)))
+
+
+def _safe_type(value: Any) -> str:
+    return {type(None): "null", bool: "boolean", int: "number", float: "number",
+            str: "string", list: "array", dict: "object"}.get(type(value), "other")
+
+
+def _effective_event(event: Event) -> bool:
+    return (event.kind in (EventKind.CONTENT, EventKind.REASONING)
+            and bool((event.content or "").strip())) or (
+                event.kind == EventKind.TOOL_CALLS and bool(event.tool_calls))
+
+
+def _safe_model_label(model: str, allowed: list[str]) -> str:
+    return (model if model in allowed and re.fullmatch(r"[A-Za-z0-9_.:/-]{1,128}", model)
+            else "other")
+
+
+def _log_request_shape(payload: dict, model: str, account: _Account) -> None:
+    # Finite enums/counts only. In particular never log names, schemas, IDs or content.
+    choice = payload.get("tool_choice")
+    choice_label = (choice if isinstance(choice, str) and choice in ("none", "auto", "required")
+                    else "function" if isinstance(choice, dict) else "absent")
+    effort = payload.get("reasoning_effort")
+    roles = [item.get("role") for item in payload.get("messages", [])]
+    actual = account.selections.get(model, ("", ""))[0]
+    logger.info(
+        "Miora request shape: model=%s actual_model=%s effort=%s effort_present=%s effort_type=%s "
+        "tools_count=%d tool_choice=%s tool_choice_type=%s "
+        "parallel_present=%s parallel_explicit_true=%s "
+        "system_count=%d developer_count=%d user_count=%d assistant_count=%d tool_count=%d",
+        _safe_model_label(model, list(account.selections)),
+        _safe_model_label(actual, [item.id for item in account.models]),
+        effort if isinstance(effort, str) and effort in ("low", "medium", "high") else "default",
+        "reasoning_effort" in payload, _safe_type(effort),
+        len(payload["tools"]) if isinstance(payload.get("tools"), list) else 0,
+        choice_label, _safe_type(choice), "parallel_tool_calls" in payload,
+        payload.get("parallel_tool_calls") is True,
+        *(roles.count(role) for role in ("system", "developer", "user", "assistant", "tool")),
+    )
 
 
 def _text(value: Any) -> str:
@@ -747,6 +810,31 @@ class MioraClient(LazyClients):
                            and other.identity == account.identity
                            and other.runtime_id == account.runtime_id)]
 
+    def _prepare_aliases(self, account: _Account) -> list[_Account]:
+        # No unbounded second registry: resolved-project aliases share the existing lock/cache.
+        return [account, *(other for other in self._accounts.values()
+                           if other is not account and other.identity == account.identity
+                           and ((account.project_id and other.project_id == account.project_id)
+                                or (account.runtime_id
+                                    and other.runtime_id == account.runtime_id)))]
+
+    def _check_prepare_guard(self, account: _Account) -> None:
+        aliases = self._prepare_aliases(account)
+        if not account.project_id:
+            # A new default-project alias cannot safely prove its project without REST.
+            # Conservatively retain an identity's cached 5-minute guard until discovery
+            # is allowed again. This is local policy, not an upstream identity restriction.
+            aliases = [account, *(other for other in self._accounts.values()
+                                  if other.identity == account.identity)]
+        until = max(alias.prepare_blocked_until for alias in aliases)
+        if until > int(time.time()):
+            logger.info("Miora preparation isolated: source=local_prepare_guard prompt_attempts=0")
+            raise MioraPrepareUnavailable(until)
+
+    def _set_prepare_guard(self, account: _Account, until: int) -> None:
+        for alias in self._prepare_aliases(account):
+            alias.prepare_blocked_until = until
+
     def _invalidate_runtime(self, account: _Account) -> None:
         # Capture aliases before clearing the ID: by-project may return the same ID.
         for alias in self._runtime_aliases(account):
@@ -781,12 +869,15 @@ class MioraClient(LazyClients):
 
     @asynccontextmanager
     async def _account_turn(self, account: _Account) -> AsyncIterator[None]:
+        started = time.monotonic()
         try:
             async with asyncio.timeout(CHAT_QUEUE_TIMEOUT_SECONDS):
                 await account.lock.acquire()
         except TimeoutError as error:
             raise MioraQueueTimeout("Miora 账号排队超时，请稍后重试") from error
         try:
+            logger.info("Miora preparation stage: stage=identity_wait elapsed_ms=%.1f",
+                        (time.monotonic() - started) * 1000)
             yield
         finally:
             account.lock.release()
@@ -968,6 +1059,8 @@ class MioraClient(LazyClients):
     async def _fetch_models_locked(self, credential: MioraCredential,
                                    account: _Account) -> list[Model]:
         """Catalogue preflight with an already-owned identity lock; never reacquire it."""
+        self._check_prepare_guard(account)
+        started = time.monotonic()
         tiers = await self._request(credential, "GET", f"{API}/public/cloud-agent/tiers")
         attempt = 0
         while True:
@@ -995,6 +1088,8 @@ class MioraClient(LazyClients):
                 raise
         account.models, account.selections = models, selections
         account.default_tier = default_tier(tiers)
+        logger.info("Miora preparation stage: stage=catalog elapsed_ms=%.1f attempt=%d",
+                    (time.monotonic() - started) * 1000, attempt)
         return list(models)
 
     async def probe_quota(self, credential: MioraCredential) -> Quota:
@@ -1083,7 +1178,9 @@ class MioraClient(LazyClients):
         if not account.lock.locked() or account.identity != credential.identity():
             raise ValueError("Miora runtime turn is not acquired for this credential")
         validate_payload(payload)
+        self._check_prepare_guard(account)
         prompt = prepare_prompt(payload)
+        _log_request_shape(payload, model, account)
         if self.before_inference is not None:
             self.before_inference()
         current = current_credential(credential, self.reload_credential)
@@ -1116,104 +1213,85 @@ class MioraClient(LazyClients):
         selected: tuple[str, str],
     ) -> AsyncIterator[Event]:
         tools_active = bool(payload.get("tools")) and payload.get("tool_choice") != "none"
-        max_retries = max(0, int(self._tool_block_retries())) if tools_active else 0
+        # Hot values 2/3 remain readable for compatibility, but never grant >1 extra prompt.
+        format_retries = min(1, max(0, int(self._tool_block_retries()))) if tools_active else 0
         stream_reasoning = bool(self._tool_stream_reasoning()) if tools_active else False
         current_prompt = prompt
         attempt = 0
-        refusal_retried = False
-        empty_retried = False
-        plain_tool_retried = False
-        while True:
-            can_retry = attempt < max_retries
-            retry_refusal = [False] if not refusal_retried else None
-            emitted = False
-            try:
-                async with aclosing(
-                    self._stream_session_once(
-                        credential, account, payload, current_prompt, selected,
-                        retry_refusal, buffer_for_retry=can_retry,
-                        stream_reasoning=stream_reasoning,
-                    )
-                ) as stream:
-                    async for event in stream:
-                        if event.kind != EventKind.USAGE:
-                            emitted = True
-                        yield event
-            except (MioraCloudToolBlocked, MioraToolResponseError) as error:
-                if not can_retry or emitted:
-                    if (
-                        not tools_active
-                        and not plain_tool_retried
-                        and isinstance(error, MioraCloudToolBlocked)
-                        and error.retryable
-                    ):
-                        plain_tool_retried = True
-                        logger.info(
-                            "Miora ACP plain turn blocked (%s); retrying once in a fresh session",
-                            error.error_code,
+        started = time.monotonic()
+        first_event_ms = first_content_ms = last_content_ms = None
+        content_seen = reasoning_seen = tool_seen = False
+        try:
+            while True:
+                can_retry = attempt == 0 and format_retries > 0
+                retry_unknown = [False] if attempt == 0 else None
+                emitted = False
+                try:
+                    async with aclosing(
+                        self._stream_session_once(
+                            credential, account, payload, current_prompt, selected,
+                            retry_unknown, buffer_for_retry=can_retry,
+                            stream_reasoning=stream_reasoning,
                         )
-                        reset_first_event_deadline()
-                        current_prompt = [
-                            *prompt,
-                            {
-                                "type": "text",
-                                "text": (
-                                    "\nCorrection: Never invoke Terminal, Bash, Read, Find, "
-                                    "Grep, Write, or any built-in cloud tool. "
-                                    "Answer the user directly in plain text."
-                                ),
-                            },
-                        ]
-                        continue
-                    raise
-                attempt += 1
-                logger.info(
-                    "Miora ACP tool turn failed (%s); retrying in a fresh session (%d/%d)",
-                    error.error_code,
-                    attempt,
-                    max_retries,
-                )
-                reset_first_event_deadline()
-                current_prompt = [
-                    *prompt,
-                    {
+                    ) as stream:
+                        async for event in stream:
+                            elapsed = (time.monotonic() - started) * 1000
+                            if _effective_event(event):
+                                emitted = True
+                                if first_event_ms is None:
+                                    first_event_ms = elapsed
+                                if event.kind == EventKind.CONTENT:
+                                    content_seen = True
+                                    if first_content_ms is None:
+                                        first_content_ms = elapsed
+                                    last_content_ms = elapsed
+                                elif event.kind == EventKind.REASONING:
+                                    reasoning_seen = True
+                                else:
+                                    tool_seen = True
+                            yield event
+                except MioraToolResponseError as error:
+                    if not can_retry or emitted:
+                        raise
+                    attempt += 1
+                    logger.info("Miora format correction: reason=%s extra_turn_attempts=%d cap=1",
+                                error.error_code, attempt)
+                    reset_first_event_deadline()
+                    current_prompt = [*prompt, {
                         "type": "text",
-                        "text": (
-                            "\nCorrection: Your previous attempt invoked a forbidden Miora "
-                            "built-in cloud tool or returned malformed JSON. Never invoke "
-                            "Terminal, Bash, Read, Find, Grep, Write, or any native tool. "
-                            "Follow the same caller contract as the original request.\n"
-                            + client_handoff_contract(payload)
-                        ),
-                    },
-                ]
-                continue
-            except MioraEmptyResponse as error:
-                if empty_retried or not error.retryable:
-                    raise
-                empty_retried = True
-                logger.info(
-                    "Miora ACP turn returned empty response; retrying once in a fresh session"
-                )
-                reset_first_event_deadline()
-                continue
-            if retry_refusal and retry_refusal[0]:
-                refusal_retried = True
-                reset_first_event_deadline()
-                current_prompt = [
-                    *current_prompt,
-                    {
+                        "text": ("\nCorrection: Your previous attempt returned malformed JSON. "
+                                 "Follow the same caller contract as the original request.\n"
+                                 + client_handoff_contract(payload)),
+                    }]
+                    continue
+                except MioraEmptyResponse as error:
+                    if attempt or emitted or not error.retryable:
+                        raise
+                    attempt += 1
+                    logger.info("Miora empty response recovery: extra_turn_attempts=1 cap=1")
+                    reset_first_event_deadline()
+                    continue
+                # Native/permission policy failures and true refusal are deliberately not caught.
+                if retry_unknown and retry_unknown[0]:
+                    attempt += 1
+                    reset_first_event_deadline()
+                    current_prompt = [*current_prompt, {
                         "type": "text",
-                        "text": (
-                            "\nReminder: Do NOT emit any native tool call block or invoke "
-                            "caller__* through Miora's native tool channel. "
-                            "If a caller function is needed or required, put only its JSON "
-                            "proposal in the final assistant text as described above."
-                        ),
-                    },
-                ]
-                continue
-            return
+                        "text": ("\nReminder: Do NOT emit any native tool call block or invoke "
+                                 "caller__* through Miora's native tool channel. "
+                                 "If a caller function is needed or required, put only its JSON "
+                                 "proposal in the final assistant text as described above."),
+                    }]
+                    continue
+                return
+        finally:
+            logger.info(
+                "Miora delivery stages: turn_attempts=%d extra_turn_attempts=%d "
+                "first_effective_event_ms=%s first_content_ms=%s last_content_ms=%s "
+                "elapsed_ms=%.1f content_seen=%s reasoning_seen=%s tool_seen=%s",
+                attempt + 1, attempt, first_event_ms, first_content_ms, last_content_ms,
+                (time.monotonic() - started) * 1000, content_seen, reasoning_seen, tool_seen,
+            )
 
     async def _prepare_turn(
         self,
@@ -1223,9 +1301,14 @@ class MioraClient(LazyClients):
         tier: str,
     ) -> tuple[str, str, str]:
         """Confirm runtime/tier/effort before creating this turn's isolated session."""
+        self._check_prepare_guard(account)
         attempt = 0
+        known_failure_seen = False
         while True:
+            stage_started = time.monotonic()
             endpoint, token = await self._runtime(credential, account)
+            logger.info("Miora preparation stage: stage=runtime elapsed_ms=%.1f attempt=%d",
+                        (time.monotonic() - stage_started) * 1000, attempt)
             stage = "update-subagent-models"
             try:
                 desired_effort = payload.get("reasoning_effort") or "medium"
@@ -1240,6 +1323,7 @@ class MioraClient(LazyClients):
                 # Both writes mutate the same runtime: confirm tier before effort,
                 # with no sibling task left writing after a failure/reset.
                 if need_tier:
+                    stage_started = time.monotonic()
                     self._invalidate_confirmation(account, tier=True)
                     await self._request(
                         credential, "POST",
@@ -1247,8 +1331,11 @@ class MioraClient(LazyClients):
                         body={"tierKey": tier},
                     )
                     account.applied_tier = (account.runtime_id, tier)
+                    logger.info("Miora preparation stage: stage=tier elapsed_ms=%.1f attempt=%d",
+                                (time.monotonic() - stage_started) * 1000, attempt)
                 stage = "update-effort"
                 if account.applied_effort != (account.runtime_id, desired_effort):
+                    stage_started = time.monotonic()
                     self._invalidate_confirmation(account, tier=False)
                     await self._request(
                         credential, "POST",
@@ -1256,8 +1343,14 @@ class MioraClient(LazyClients):
                         body={"effort": desired_effort},
                     )
                     account.applied_effort = (account.runtime_id, desired_effort)
+                    logger.info("Miora preparation stage: stage=effort elapsed_ms=%.1f attempt=%d",
+                                (time.monotonic() - stage_started) * 1000, attempt)
                 stage = "session"
+                stage_started = time.monotonic()
                 session = await self._session(credential, account)
+                logger.info("Miora preparation stage: stage=session elapsed_ms=%.1f attempt=%d",
+                            (time.monotonic() - stage_started) * 1000, attempt)
+                self._set_prepare_guard(account, 0)
                 return endpoint, token, session
             except MioraHTTPError as error:
                 error.prepare_stage = stage
@@ -1271,7 +1364,15 @@ class MioraClient(LazyClients):
                 )
                 if isinstance(error, MioraLifecycleBusy):
                     raise
+                known_failure = _is_known_effort_failure(error, stage)
+                if attempt == 1 and known_failure_seen and known_failure:
+                    until = int(time.time()) + PREPARE_GUARD_SECONDS
+                    self._set_prepare_guard(account, until)
+                    logger.warning("Miora preparation isolated: source=local_prepare_guard "
+                                   "prompt_attempts=0 revalidation_attempts=1")
+                    raise MioraPrepareUnavailable(until) from error
                 if _is_transient_runtime_prepare_error(error, stage):
+                    known_failure_seen = known_failure
                     # Revalidate once via the existing by-project/detail/create protocol.
                     # It may return the same runtime; never claim a fresh cloud instance.
                     self._invalidate_runtime(account)
@@ -1332,6 +1433,7 @@ class MioraClient(LazyClients):
                     credential, account, payload, tier,
                 )
                 try:
+                    setup_started = time.monotonic()
                     connection = await stack.enter_async_context(
                         self._connection(credential, account, endpoint, token)
                     )
@@ -1349,6 +1451,9 @@ class MioraClient(LazyClients):
                         })
                         if cloud_tools_auto_approved(mode):
                             raise UpstreamProtocolViolation("Miora 未关闭云端工具自动审批")
+                    logger.info(
+                        "Miora preparation stage: stage=acp_setup elapsed_ms=%.1f attempt=%d",
+                        (time.monotonic() - setup_started) * 1000, connect_attempt)
                     break
                 except AcpHTTPError as error:
                     await stack.aclose()
@@ -1365,14 +1470,19 @@ class MioraClient(LazyClients):
                     await stack.aclose()
                     self._invalidate_runtime(account)
                     raise
+            prompt_started = time.monotonic()
+            callback_count = denial_ack_count = 0
+            logger.info("Miora prompt submitted: prompt_attempts=1")
             try:
                 async with aclosing(connection.rpc_frames("session/prompt", {
                         "sessionId": session, "prompt": prompt})) as frames:
                     async for frame in frames:
                         if isinstance(frame, AcpPermissionDenied):
+                            denial_ack_count += 1
                             progressed = True
                             handoff.deny(frame.tool_call_id)
                             continue
+                        callback_count += int("method" in frame and "id" in frame)
                         params = frame.get("params")
                         if (isinstance(params, dict)
                                 and params.get("sessionId") not in (None, session)):
@@ -1490,6 +1600,16 @@ class MioraClient(LazyClients):
                     error.retryable_before_output = False
                 raise
             finally:
+                logger.info(
+                    "Miora terminal shape: source=%s stop_reason=%s callback_seen=%s "
+                    "callback_count=%d denial_ack_count=%d output_emitted=%s "
+                    "prompt_elapsed_ms=%.1f",
+                    getattr(connection, "prompt_terminal_source", "unknown"),
+                    getattr(connection, "prompt_stop_reason", "missing"),
+                    getattr(connection, "prompt_callback_seen", False),
+                    getattr(connection, "prompt_callback_count", callback_count), denial_ack_count,
+                    yielded_visible, (time.monotonic() - prompt_started) * 1000,
+                )
                 if finish is None:
                     await connection.notify("session/cancel", {"sessionId": session})
         if handoff.pending:
@@ -1499,7 +1619,15 @@ class MioraClient(LazyClients):
         pending_events: list[Event] = []
         if tools:
             response = "".join(text)
-            events = parse_response(response, payload) if response.strip() else []
+            try:
+                events = parse_response(response, payload) if response.strip() else []
+            except MioraToolResponseError as error:
+                if denial_ack_count or (handoff.attempts
+                                        and not handoff.only_unknown_caller_attempts()):
+                    # Malformed text after a native/permission denial is not permission
+                    # to replay that submitted turn. Unknown caller notices stay recoverable.
+                    raise handoff.blocked("invalid_client_proposal_after_native") from error
+                raise
             if handoff.attempts:
                 handoff.validate_recovery(events)
                 logger.info("Miora ACP native denial followed by a validated caller proposal")

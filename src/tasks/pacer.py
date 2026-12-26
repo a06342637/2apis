@@ -11,6 +11,8 @@
   实测被推到 +5s、+10s。只有当桶里没有在途请求、且距上次请求开始不足最小
   间隔时才补足等待，用来错开「一个接一个」的顺序连发。按凭证分桶而非全局
   单桶：一个账号在途不该拖住另一个账号（频率风控是账号级的）。
+  `strict_start_interval=True` 可选为每次实际启动检查间隔，即使同桶已有在途。
+  该模式不预占未来名额睡眠，legacy / lease 共用同一实际启动配额；默认关闭。
 
 并发模式还可叠加**按桶在途上限**（`max_concurrency`）：达到上限时新请求
 不直接放行，而是等到有请求 `release` 让出名额。上游对「并发会话数」有硬
@@ -112,6 +114,7 @@ class Pacer:
 
     def __init__(self, min_seconds: float, max_seconds: float, *,
                  allow_concurrent: bool = False,
+                 strict_start_interval: bool = False,
                  max_concurrency: int | Callable[[], int] = 0,
                  window_seconds: float | Callable[[], float] = 0,
                  max_requests_per_window: int | Callable[[], int] | None = None,
@@ -127,6 +130,7 @@ class Pacer:
         self._now = now or time.monotonic
         self._random = random.Random(0)          # 确定性：测试可复现
         self._allow_concurrent = allow_concurrent
+        self._strict_start_interval = strict_start_interval
         # 按桶在途上限（0 = 不限）：CodeArts 每账号并发会话数有限，超限即 400。
         # 存取值器而非快照：上限可热更。用同步的 Event.set 唤醒等待者而非
         # 信号量——信号量创建后无法安全改容，热更上限时会给错名额。
@@ -187,6 +191,11 @@ class Pacer:
     @property
     def allow_concurrent(self) -> bool:
         return self._allow_concurrent
+
+    @property
+    def strict_start_interval(self) -> bool:
+        """并发模式下每次实际启动也遵守最小间隔；默认保持旧并发直通行为。"""
+        return self._strict_start_interval
 
     @property
     def max_concurrency(self) -> int:
@@ -307,7 +316,7 @@ class Pacer:
         # legacy wait_turn 可能已预留未来开始时刻但还在补间隔睡眠。
         # 不能把这种预留误当成已经发起的并发流而提前放行。
         remaining = max(0.0, self._bucket_started.get(bucket, now) - now)
-        if not inflight and bucket in self._bucket_started:
+        if (not inflight or self._strict_start_interval) and bucket in self._bucket_started:
             ready = (self._ready_at.get(bucket) if self._ready_bounds.get(bucket) ==
                      (self.min_seconds, self.max_seconds) else None)
             remaining = max(0.0, (self._bucket_started[bucket] + self.min_seconds
@@ -326,6 +335,16 @@ class Pacer:
 
     def try_acquire(self, key: str | None = None) -> PacerLease | None:
         """单事件循环原子准入，不 await、不预留未来名额、不占位睡眠。"""
+        bucket = self._try_admit(key)
+        if bucket is None:
+            return None
+        lease = PacerLease(self, bucket)
+        self._leases.add(lease)
+        self._owned_counts[bucket] = self._owned_counts.get(bucket, 0) + 1
+        return lease
+
+    def _try_admit(self, key: str | None) -> str | None:
+        """无 await 的真实启动准入；strict legacy 与 lease 共用，不创建未来预留。"""
         bounds = self._validate()
         # legacy 严格模式可能持锁睡眠；不能与其交错启动。
         if self._lock.locked():
@@ -350,7 +369,7 @@ class Pacer:
             if self._windowed():
                 self._prune_starts(bucket, now)
                 insort(self._starts.setdefault(bucket, []), now)
-            if not self._inflight.get(bucket, 0):
+            if self._strict_start_interval or not self._inflight.get(bucket, 0):
                 self._bucket_started[bucket] = now
                 self._ready_at[bucket] = now + interval
                 self._ready_bounds[bucket] = bounds
@@ -359,10 +378,7 @@ class Pacer:
             self._strict_ready = now + interval
             self._strict_bounds = bounds
         self._inflight[bucket] = self._inflight.get(bucket, 0) + 1
-        lease = PacerLease(self, bucket)
-        self._leases.add(lease)
-        self._owned_counts[bucket] = self._owned_counts.get(bucket, 0) + 1
-        return lease
+        return bucket
 
     def _release_lease(self, lease: PacerLease) -> None:
         if lease not in self._leases:
@@ -396,6 +412,9 @@ class Pacer:
         滑动窗口计数，窗口内启动次数满则挂起到最早一次启动滑出窗口（在途
         仍受 `max_concurrency` 上限约束，长流超过窗口时靠它兜底）。
         """
+        if self._allow_concurrent and self._strict_start_interval:
+            await self._wait_start_turn(key)
+            return
         if self._allow_concurrent:
             async with self._lock:
                 self._sweep_idle(self._now())
@@ -466,6 +485,24 @@ class Pacer:
                 if starts and windowed_start in starts:
                     starts.remove(windowed_start)
             raise
+        finally:
+            waiting = self._waiters[bucket] - 1
+            if waiting:
+                self._waiters[bucket] = waiting
+            else:
+                del self._waiters[bucket]
+
+    async def _wait_start_turn(self, key: str | None) -> None:
+        """仅等就绪，不占名额；有界重查让等待者观察热更的间隔/窗口/在途上限。"""
+        bucket = key or ""
+        self._waiters[bucket] = self._waiters.get(bucket, 0) + 1
+        try:
+            while self._try_admit(key) is None:
+                remaining = self.minimum_wait(key)
+                if remaining is not None and remaining > 0:
+                    await self._sleep(min(remaining, 0.25))
+                else:
+                    await self.wait_change()
         finally:
             waiting = self._waiters[bucket] - 1
             if waiting:

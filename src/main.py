@@ -563,11 +563,13 @@ def build_app(settings: Settings | None = None, *, providers: dict | None = None
                        lambda: runtime.kilo_chat_min_interval,
                        allow_concurrent=True)
     # 小浣熊独立 pacer：真实账号渠道，上游并发上限约 5（实测第 6 个 429），
-    # 用 max_concurrency 兜住；与其余渠道互不排队。
+    # 每次真实 UID 启动都检查间隔，并与独立窗口/在途配额组合；其余渠道保持旧模式。
     raccoon_pacer = Pacer(lambda: runtime.raccoon_chat_min_interval,
                           lambda: runtime.raccoon_chat_min_interval,
-                          allow_concurrent=True,
-                          max_concurrency=lambda: runtime.raccoon_max_concurrency)
+                          allow_concurrent=True, strict_start_interval=True,
+                          max_concurrency=lambda: runtime.raccoon_max_concurrency,
+                          window_seconds=lambda: runtime.raccoon_request_window_seconds,
+                          max_requests_per_window=lambda: runtime.raccoon_max_requests_per_window)
     # 灵犀独立 pacer：真实账号渠道（按 run 计费），默认不节流；与其余渠道互不排队。
     lingxi_pacer = Pacer(lambda: runtime.lingxi_chat_min_interval,
                          lambda: runtime.lingxi_chat_min_interval,

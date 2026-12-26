@@ -359,7 +359,7 @@ def declared_tool_names(payload: dict) -> frozenset[str]:
 
 
 class MioraToolResponseError(UpstreamTurnFailure):
-    """A submitted turn returned an invalid client proposal; never replay it."""
+    """Invalid caller proposal; only an un-emitted, policy-denial-free turn may be corrected."""
 
     error_code = "upstream_invalid_tool_response"
     summary = "Miora returned an invalid client tool response"
@@ -751,15 +751,34 @@ def _normalize_declared_name(name: Any, aliases: dict[str, str]) -> Any:
 _IGNORED_CALL_META_KEYS = frozenset({"timeoutMs", "timeout_ms", "timeout", "call_id"})
 
 
+def _call_shape_error(reason: str, call: Any) -> MioraToolResponseError:
+    # Only fixed reason labels and JSON types/presence. Never log a key/name/value.
+    root = call if isinstance(call, dict) else {}
+    function = root.get("function")
+    nested = function if isinstance(function, dict) else {}
+    logger.warning(
+        "Miora invalid call shape: shape_reason=%s root_type=%s name_present=%s "
+        "arguments_present=%s function_type=%s nested_arguments_type=%s",
+        reason, _json_type(call), "name" in root, "arguments" in root,
+        _json_type(function), _json_type(nested.get("arguments")),
+    )
+    return _response_error("invalid_call_shape")
+
+
+def _json_type(value: Any) -> str:
+    return {type(None): "null", bool: "boolean", int: "number", float: "number",
+            str: "string", list: "array", dict: "object"}.get(type(value), "other")
+
+
 def _client_call_fields(
     call: Any, definitions: dict[str, dict], aliases: dict[str, str],
 ) -> tuple[Any, Any]:
     """Decode a text-bridge proposal, never a native ACP tool notification."""
     if not isinstance(call, dict):
-        raise _response_error("invalid_call_shape")
+        raise _call_shape_error("not_object", call)
     if "name" in call and "arguments" in call:
         if "type" in call and call["type"] != "function":
-            raise _response_error("invalid_call_shape")
+            raise _call_shape_error("flat_type", call)
         name = _normalize_declared_name(call["name"], aliases)
         decoded = _decode_arguments(call["arguments"])
         extras = {
@@ -771,19 +790,19 @@ def _client_call_fields(
                 or not isinstance(name, str)
                 or name not in definitions
             ):
-                raise _response_error("invalid_call_shape")
+                raise _call_shape_error("flat_extras_unmergeable", call)
             props = definitions[name].get("parameters", {}).get("properties")
             if isinstance(props, dict) and set(extras) <= set(props):
                 decoded = {**extras, **decoded}
             elif not all(k in _IGNORED_CALL_META_KEYS or v is None for k, v in extras.items()):
-                raise _response_error("invalid_call_shape")
+                raise _call_shape_error("flat_extras_unknown", call)
         return name, decoded
     if "name" in call and "function" not in call:
         name = _normalize_declared_name(call["name"], aliases)
         if not isinstance(name, str) or name not in definitions or (
             "type" in call and call["type"] != "function"
         ):
-            raise _response_error("invalid_call_shape")
+            raise _call_shape_error("inline_name_or_type", call)
         inlined = {
             k: v
             for k, v in call.items()
@@ -791,18 +810,18 @@ def _client_call_fields(
         }
         props = definitions[name].get("parameters", {}).get("properties")
         if not inlined or not isinstance(props, dict) or not (set(inlined) <= set(props)):
-            raise _response_error("invalid_call_shape")
+            raise _call_shape_error("inline_arguments", call)
         return name, inlined
     if call.keys() - {"type", "function", "id", "index"} or call.get("type") != "function":
-        raise _response_error("invalid_call_shape")
+        raise _call_shape_error("nested_outer_fields_or_type", call)
     # The text bridge owns downstream correlation: ignore upstream IDs and positions.
     # Only the declared name and schema-validated arguments can become a client proposal.
     function = call.get("function")
     if not isinstance(function, dict) or set(function) != {"name", "arguments"}:
-        raise _response_error("invalid_call_shape")
+        raise _call_shape_error("nested_function_fields", call)
     arguments = function["arguments"]
     if not isinstance(arguments, str):
-        raise _response_error("invalid_call_shape")
+        raise _call_shape_error("nested_arguments_type", call)
     return _normalize_declared_name(function["name"], aliases), _decode_arguments(arguments)
 
 

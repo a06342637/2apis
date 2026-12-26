@@ -1,7 +1,7 @@
 """Phase 1 渠道与并发优化回归测试（100% 行/分支覆盖）。
 
 覆盖：
-- Miora 工具对话思考流式透传热更开关（开/关、已吐出后不重跑、未吐出前仍静默重试）
+- Miora 工具思考透传热更（开/关、已吐出不重跑、未吐出格式纠正、native 拒绝不重放）
 - MioraProvider 内存态 queue_delay_for 缓存（消除 155 账号全池查库与 Fernet 解密）
 - estimate_tokens C 级快路径（纯 ASCII / 混合 CJK / 全角 / 空串与原口径精确一致）
 - 绑定分组小浣熊会话粘性修复 + 全渠道忙碌秒溢出（含主会话粘性保护与热关闭回滚）
@@ -337,13 +337,15 @@ async def test_miora_tool_stream_reasoning_still_retries_before_visible_frame(mo
     assert [e.kind for e in events] == [EventKind.REASONING, EventKind.TOOL_CALLS, EventKind.FINISH]
 
 
-async def test_miora_tool_stream_reasoning_disabled_buffers_thinking_and_retries(monkeypatch):
+async def test_miora_tool_stream_reasoning_disabled_buffers_thinking_and_rejects_native(
+    monkeypatch,
+):
     good_json = json.dumps({
         "content": None,
         "tool_calls": [{"name": "caller__read_file", "arguments": {"path": "b.py"}}],
     })
     frames = [
-        # 开关关闭：即使产生思考也扣在缓冲里，撞云端拦截后可静默重跑第二轮
+        # 开关关闭：思考留在缓冲；native 拦截必须终止，不能借后续成功 fixture 重放。
         [
             _update_frame("agent_thought_chunk", "buffered thought"),
             {
@@ -369,11 +371,23 @@ async def test_miora_tool_stream_reasoning_disabled_buffers_thinking_and_retries
     client, cred = _setup_miora_client(
         monkeypatch, frames, tool_block_retries=2, tool_stream_reasoning=False,
     )
-    events = [
-        event async for event in client.stream_chat(cred, _tool_payload(), "deepseek-v4.1-flash")
-    ]
-    assert [e.kind for e in events] == [EventKind.REASONING, EventKind.TOOL_CALLS, EventKind.FINISH]
-    assert events[0].content == "second thought"
+    connection_cls = type(client._connection())
+    original_frames = connection_cls.rpc_frames
+    prompt_calls = []
+
+    async def counted_frames(self, method, params):
+        prompt_calls.append(method)
+        async for frame in original_frames(self, method, params):
+            yield frame
+
+    monkeypatch.setattr(connection_cls, "rpc_frames", counted_frames)
+    seen = []
+    with pytest.raises(MioraCloudToolBlocked) as blocked:
+        async for event in client.stream_chat(cred, _tool_payload(), "deepseek-v4.1-flash"):
+            seen.append(event)
+    assert blocked.value.reason == "native_output_present"
+    assert prompt_calls == ["session/prompt"]
+    assert seen == []  # Neither buffered thought nor a second turn's result reaches the client.
 
     # 覆盖带工具重试 0 次 + 透传关闭后直接抛 MioraCloudToolBlocked
     client2, cred2 = _setup_miora_client(

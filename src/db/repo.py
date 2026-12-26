@@ -61,6 +61,31 @@ def _new_id(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex[:16]}"
 
 
+def _merge_model_cooldown(
+    existing: ModelCooldown, incoming: ModelCooldown, now: int,
+) -> ModelCooldown:
+    """合并迟到的模型错误：期限只延长，活跃上游冷却不能变成可被成功清掉的 blocked。
+
+    单行无法同时保存两种原因，故活跃期以非 blocked 原因优先；期限取最大，
+    次数跟随保留下来的原因。没有编造 TTL，过期后仍可正常切换原因/重开命中链。
+    """
+    active = existing.cooling_until > now
+    winner = incoming if incoming.cooling_until > existing.cooling_until else existing
+    if active and existing.reason != incoming.reason:
+        if existing.reason != "blocked" and incoming.reason == "blocked":
+            winner = existing
+        elif existing.reason == "blocked" and incoming.reason != "blocked":
+            winner = incoming
+    hits = winner.hits
+    if active and existing.reason == incoming.reason:
+        # 同轮并发迟到错误不是一次新试探；旧快照即使算出更高 hits，也不能升档。
+        hits = (existing.hits if existing.reason == "concurrency"
+                else max(existing.hits, incoming.hits))
+    return ModelCooldown(
+        cooling_until=max(existing.cooling_until, incoming.cooling_until),
+        hits=hits, reason=winner.reason)
+
+
 # 凭证可用性时间线（credential_events）的事件枚举。
 #
 # 只放**代码里真实存在**的状态迁移（写入点见 CredentialRepository 各函数），
@@ -613,11 +638,23 @@ class CredentialRepository:
         管理台直接显示该字段，写错会把人引向错误的修复动作。
 
         写账号级冷却时同步写 `cooling_kind`（ErrKind 值）：`revive` 据此保留
-        「上游点名恢复时刻」的冷却（见 `UPSTREAM_COOLDOWN_KINDS`）。
+        「上游点名恢复时刻」的冷却（见 `UPSTREAM_COOLDOWN_KINDS`）。账号/模型级
+        都在同一写事务内合并最新状态，期限只延长；活跃风控不弱化来源/计数，
+        同轮并发模型错误不增加 hits，重复结果不刷冷却事件。
         """
         with self._db.transaction() as conn:
+            now = _now(None)
             if outcome.model_cooldowns:
                 for model, entry in outcome.model_cooldowns.items():
+                    previous = conn.execute(
+                        "SELECT cooling_until, hits, reason FROM credential_model_cooldowns "
+                        "WHERE credential_id = ? AND model = ?",
+                        (credential_id, model)).fetchone()
+                    if previous is not None:
+                        existing = ModelCooldown(**dict(previous))
+                        entry = _merge_model_cooldown(existing, entry, now)
+                        if entry == existing:
+                            continue
                     conn.execute(
                         "INSERT INTO credential_model_cooldowns "
                         "(credential_id, model, cooling_until, hits, reason) "
@@ -644,27 +681,43 @@ class CredentialRepository:
                     conn, credential_id, "hard_failure", reason="dead",
                     detail=f"硬禁用：{disabled_reason}")
             else:
-                # `cooling_until = NULL` 的语义是「本次不动冷却」，不是「清掉冷却」：
-                # 低于阈值的 OTHER 类错误（`note_error` 返回 err_count=count、
-                # cooling_until=None）原来会无条件覆盖，把并发请求刚写入的
-                # RESTRICTED/SOFT 冷却（2h~7d）擦成 NULL，账号立刻回池继续撞。
-                # 与 `executor._note_upstream_error` 里 REQUEST 分支的顾虑同源。
-                # 要**主动解除**冷却走 `revive()` / `purge_expired_*`，不靠这里。
-                # `cooling_kind` 同 COALESCE 语义：本次不动冷却时也不动来源标签。
-                conn.execute(
-                    "UPDATE credentials SET cooling_until = COALESCE(?, cooling_until), "
-                    "cooling_kind = COALESCE(?, cooling_kind), "
-                    "err_count = ? WHERE id = ?",
-                    (outcome.cooling_until, outcome.cooling_kind or None,
-                     outcome.err_count, credential_id))
-                # 只有真的**新写/推后**了账号级冷却才落时间线：
-                # `cooling_until=None` 表示本次不动冷却，写一条会被读成
-                # 「此刻刚进冷却」，与库里的旧值自相矛盾。
+                # 同事务取最新状态：并发迟到的 NULL / 较短 SOFT / OTHER 不得
+                # 覆盖较长冷却，等期限也不得弱化来源。主动解除只走 revive / purge。
+                previous = conn.execute(
+                    "SELECT cooling_until, cooling_kind, err_count FROM credentials WHERE id = ?",
+                    (credential_id,)).fetchone()
+                if previous is None:
+                    return
+                old_until, old_kind = previous["cooling_until"], previous["cooling_kind"]
+                until, cooling_kind = old_until, old_kind
+                count = outcome.err_count
                 if outcome.cooling_until is not None:
+                    if old_until is None or outcome.cooling_until > old_until:
+                        until = outcome.cooling_until
+                        cooling_kind = outcome.cooling_kind or old_kind
+                    if old_until is not None and old_until > now:
+                        # 活跃上游来源不能被本地累计错误弱化成可人工清除的 other；
+                        # restricted 还承载账号级退避次数，不能被短错误重置。
+                        if old_kind in UPSTREAM_COOLDOWN_KINDS and (
+                            outcome.cooling_kind not in UPSTREAM_COOLDOWN_KINDS
+                            or old_kind == ErrKind.RESTRICTED.value
+                        ):
+                            cooling_kind = old_kind
+                        elif outcome.cooling_kind == ErrKind.RESTRICTED.value:
+                            cooling_kind = outcome.cooling_kind
+                if (old_until is not None and old_until > now
+                        and old_kind == ErrKind.RESTRICTED.value):
+                    # 活跃风控期间没有新试探轮次；OTHER 的普通错误累计与旧快照
+                    # 算出的 restricted 层级都不能污染风控命中次数。
+                    count = previous["err_count"]
+                conn.execute(
+                    "UPDATE credentials SET cooling_until = ?, cooling_kind = ?, "
+                    "err_count = ? WHERE id = ?", (until, cooling_kind, count, credential_id))
+                # 计数变化本身不是冷却开始，只有期限/来源真实改变才记冷却事件。
+                if (until, cooling_kind) != (old_until, old_kind):
                     _record_credential_event(
-                        conn, credential_id, "cooldown_start",
-                        reason=outcome.cooling_kind or "",
-                        detail=f"账号级冷却至 {outcome.cooling_until}")
+                        conn, credential_id, "cooldown_start", reason=cooling_kind or "",
+                        detail=f"账号级冷却至 {until}")
             if outcome.cooling_until is not None:
                 # 账号级冷却会清掉模型级条目（不允许切模型绕过）：那些条目
                 # 的「结束」由上面这条账号级 cooldown_start 一并解释，不另记
@@ -691,9 +744,12 @@ class CredentialRepository:
                 "AND (cooling_until IS NULL OR cooling_until < ?)",
                 (provider, until)).fetchall()]
             cursor = conn.execute(
-                "UPDATE credentials SET cooling_until = ?, cooling_kind = ?, err_count = 0 "
+                "UPDATE credentials SET err_count = CASE "
+                "WHEN cooling_until > ? AND cooling_kind = ? THEN err_count ELSE 0 END, "
+                "cooling_until = ?, cooling_kind = ? "
                 "WHERE provider = ? AND (cooling_until IS NULL OR cooling_until < ?)",
-                (until, ErrKind.RESTRICTED.value, provider, until))
+                (_now(None), ErrKind.RESTRICTED.value,
+                 until, ErrKind.RESTRICTED.value, provider, until))
             conn.execute(
                 "DELETE FROM credential_model_cooldowns WHERE credential_id IN "
                 "(SELECT id FROM credentials WHERE provider = ?)", (provider,))
@@ -711,7 +767,11 @@ class CredentialRepository:
         不代表限流已解除；只有 11102 负缓存（reason 以 blocked 标记）才清。
         """
         with self._db.transaction() as conn:
-            conn.execute("UPDATE credentials SET err_count = 0 WHERE id = ?", (credential_id,))
+            # 并发成功收尾不代表风控解除，不能擦掉活跃 restricted 的退避层级。
+            conn.execute(
+                "UPDATE credentials SET err_count = 0 WHERE id = ? AND NOT "
+                "(COALESCE(cooling_until, 0) > ? AND COALESCE(cooling_kind, '') = ?)",
+                (credential_id, _now(None), ErrKind.RESTRICTED.value))
             if model:
                 cursor = conn.execute(
                     "DELETE FROM credential_model_cooldowns "

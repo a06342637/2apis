@@ -665,7 +665,7 @@ async def test_unknown_caller_attempt_allows_summary_and_retries_unmarked_failur
     assert thought_prompts == 1
 
 
-async def test_tool_block_retries_buffer_reasoning_and_self_heal_in_fresh_session(
+async def test_native_block_never_replays_and_success_still_preserves_buffered_order(
     acp, api, monkeypatch,
 ):
     from tests.provider.miora.test_client import RAW, FakeAcp
@@ -708,24 +708,11 @@ async def test_tool_block_retries_buffer_reasoning_and_self_heal_in_fresh_sessio
         client = MioraClient(
             short_client=http, stream_client=http, tool_block_retries=lambda: 2,
         )
-        events = [
-            event
-            async for event in client.stream_chat(
-                MioraCredential("long", uid="account"), PAYLOAD, "hy4flash-free"
-            )
-        ]
-    assert len(prompts_seen) == 3
-    assert (
-        "Correction: Your previous attempt invoked a forbidden Miora"
-        in prompts_seen[1][-1]["text"]
-    )
-    assert [e.kind for e in events] == [
-        EventKind.REASONING,
-        EventKind.TOOL_CALLS,
-        EventKind.FINISH,
-    ]
-    assert events[0].content == "final clean thought"
-    assert events[1].tool_calls[0]["function"]["name"] == "read"
+        with pytest.raises(MioraCloudToolBlocked):
+            _ = [event async for event in client.stream_chat(
+                MioraCredential("long", uid="account"), PAYLOAD, "hy4flash-free")]
+    # Explicit native denial is not a malformed caller proposal and cannot be replayed.
+    assert len(prompts_seen) == 1
 
     # 仍有重试配额时首轮直接成功，须按原顺序回放缓冲的思考帧与客户端提案。
     prompts_seen.clear()
@@ -784,10 +771,10 @@ async def test_tool_block_retries_buffer_reasoning_and_self_heal_in_fresh_sessio
                     MioraCredential("long", uid="account"), PAYLOAD, "hy4flash-free"
                 )
             ]
-    assert len(prompts_seen) == 2
+    assert len(prompts_seen) == 1
 
 
-async def test_unmarked_failure_retry_keeps_tool_block_budget_and_caps_retry_to_once(
+async def test_unmarked_failure_and_native_block_share_single_extra_prompt_budget(
     acp, api, monkeypatch,
 ):
     from src.provider.base import UpstreamIncompleteResponse
@@ -835,24 +822,11 @@ async def test_unmarked_failure_retry_keeps_tool_block_budget_and_caps_retry_to_
         client = MioraClient(
             short_client=http, stream_client=http, tool_block_retries=lambda: 2,
         )
-        events = [
-            event
-            async for event in client.stream_chat(
-                MioraCredential("long", uid="account"), PAYLOAD, "hy4flash-free"
-            )
-        ]
-    assert len(prompts_seen) == 3
+        with pytest.raises(MioraCloudToolBlocked):
+            _ = [event async for event in client.stream_chat(
+                MioraCredential("long", uid="account"), PAYLOAD, "hy4flash-free")]
+    assert len(prompts_seen) == 2
     assert "Reminder: Do NOT emit any native tool call block" in prompts_seen[1][-1]["text"]
-    assert (
-        "Correction: Your previous attempt invoked a forbidden Miora"
-        in prompts_seen[2][-1]["text"]
-    )
-    assert [e.kind for e in events] == [
-        EventKind.REASONING,
-        EventKind.TOOL_CALLS,
-        EventKind.FINISH,
-    ]
-    assert events[0].content == "recovered after refusal and block"
 
     # 连续两次 unknown-caller refusal 仍只重试一次，不无限循环。
     prompts_seen.clear()
@@ -1200,7 +1174,7 @@ async def test_single_account_missing_model_classifies_as_blocked_for_failover(
         assert _classify(post_lock.value) is ErrKind.BLOCKED
 
 
-async def test_plain_turn_client_functions_disabled_retries_once_only_before_visible_output(
+async def test_plain_turn_client_functions_disabled_is_not_replayed(
     acp, api, monkeypatch,
 ):
     from tests.provider.miora.test_client import RAW, FakeAcp
@@ -1213,7 +1187,7 @@ async def test_plain_turn_client_functions_disabled_retries_once_only_before_vis
     plain_payload = {"messages": [{"role": "user", "content": "hi"}]}
     cred = MioraCredential("long", uid="account")
 
-    # 1. No visible output yet -> retries once in fresh session and recovers plain text.
+    # Native execution rejection cannot be replayed even before visible output.
     prompts_seen: list[list[dict]] = []
 
     async def blocked_then_plain_ok(self, method, params):
@@ -1230,10 +1204,9 @@ async def test_plain_turn_client_functions_disabled_retries_once_only_before_vis
     monkeypatch.setattr(FakeAcp, "rpc_frames", blocked_then_plain_ok)
     async with httpx.AsyncClient(transport=transport) as http:
         client = MioraClient(short_client=http, stream_client=http)
-        events = [event async for event in client.stream_chat(cred, plain_payload, "hy4flash-free")]
-    assert len(prompts_seen) == 2
-    assert "Answer the user directly in plain text" in prompts_seen[1][-1]["text"]
-    assert [e.kind for e in events] == [EventKind.CONTENT, EventKind.FINISH]
+        with pytest.raises(MioraCloudToolBlocked):
+            _ = [event async for event in client.stream_chat(cred, plain_payload, "hy4flash-free")]
+    assert len(prompts_seen) == 1
 
     # 2. Already yielded visible text -> must NOT retry.
     prompts_seen.clear()

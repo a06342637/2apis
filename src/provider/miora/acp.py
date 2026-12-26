@@ -150,6 +150,9 @@ class AcpConnection:
         self._next_id = 0
         self._active_method = ""
         self.prompt_callback_seen = False
+        self.prompt_callback_count = 0
+        self.prompt_terminal_source = "unknown"
+        self.prompt_stop_reason = "missing"
         self._context: Any = None
         self._reader: asyncio.Task | None = None
 
@@ -327,6 +330,9 @@ class AcpConnection:
         request = {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}
         self._active_method = method
         self.prompt_callback_seen = False
+        self.prompt_callback_count = 0
+        self.prompt_terminal_source = "unknown"
+        self.prompt_stop_reason = "missing"
         task = asyncio.create_task(self._post(request))
         result: dict | None = None
         end_params: dict | None = None
@@ -358,6 +364,7 @@ class AcpConnection:
                 else:
                     if "method" in frame and "id" in frame:
                         self.prompt_callback_seen = True
+                        self.prompt_callback_count += 1
                         if is_prompt and frame["method"] == "session/request_permission":
                             # A failed denial ACK is not permission to replay this submitted turn.
                             try:
@@ -380,6 +387,16 @@ class AcpConnection:
                                 await self._reject_request(frame)
                     elif frame.get("id") == request_id:
                         result = frame
+                        self.prompt_terminal_source = (
+                            "rpc_error" if "error" in frame else "rpc_result")
+                        terminal = frame.get("result")
+                        # RPC error is authoritative; a conflicting result is not a refusal.
+                        reason = (terminal.get("stopReason")
+                                  if "error" not in frame and isinstance(terminal, dict) else None)
+                        self.prompt_stop_reason = (
+                            reason if isinstance(reason, str) and reason in (
+                                (*SUCCESS_STOP_REASONS, *_FAILED_STOP_REASONS))
+                            else "missing" if reason is None else "unknown")
                         if "error" in frame:
                             fault = frame["error"]
                             code = fault.get("code") if isinstance(fault, dict) else None
@@ -402,6 +419,11 @@ class AcpConnection:
                                     and candidate.get("sessionId") == session_id):
                                 end_params = candidate
                                 reason = candidate.get("stopReason")
+                                self.prompt_terminal_source = "get_end_turn"
+                                self.prompt_stop_reason = (
+                                    reason if isinstance(reason, str) and reason in (
+                                        (*SUCCESS_STOP_REASONS, *_FAILED_STOP_REASONS))
+                                    else "missing" if reason is None else "unknown")
                                 if reason is not None and reason not in SUCCESS_STOP_REASONS:
                                     # GET 明确宣告失败时立即结束；不能等待或借用
                                     # POST 的成功 result 将本轮部分回答收成成功。

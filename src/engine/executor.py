@@ -3935,6 +3935,14 @@ class Executor:
             kind, int(time.time()),
             model=self._model_scope(provider_id, model, credential_id),
             retry_at=getattr(error, "retry_at", None))
+        from ..provider.miora.client import MioraPrepareUnavailable
+
+        if isinstance(error, MioraPrepareUnavailable):
+            # Guard hits keep their fixed deadline: SOFT's default now+60 must not
+            # extend it near expiry. The repository atomically retains any real
+            # existing longer restriction; this internal error carries no retry_at.
+            outcome = replace(outcome, cooling_until=error.local_retry_until)
+            logger.info("Miora cooldown merged: source=local_prepare_guard")
         if kind is ErrKind.DEAD:
             # 401/403 不都是 session 过期：11140 是账号被上游风控限制，管理台
             # 看到 "session dead" 会误以为是重登能解决的事。原因由 provider 识别。

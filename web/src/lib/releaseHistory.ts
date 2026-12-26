@@ -9,6 +9,16 @@ export type ReleaseNote = {
 // Add one entry for every Neon2API release. Grouping and ordering are derived from the version.
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: "0.1.82", title: "小浣熊启动节流、冷却合并与 Miora 有界恢复",
+    categories: ["小浣熊", "Miora", "稳定性", "诊断"],
+    changes: [
+      "账号与模型冷却保留最大截止；活跃限制不被迟到短错误或成功收尾清弱，同轮并发限流不重复升级。",
+      "小浣熊复用真实 UID 单次准入，严格检查每次启动间隔，新增可热更滑动窗口；保留直接 SSE、代理、签到、三端积分和续签。",
+      "Miora 精确 pre-prompt effort 失败在单次重新校验后启用 5 分钟本地隔离，不续长期限、不删 runtime、不降 effort；工具格式与合法恢复共享最多一次额外推理，native 权限拒绝不重放。",
+      "新增零内容结构与阶段时间诊断，首事件不冒称首正文、缺 usage 不伪造 token/s；明确 refusal 与访问拒绝仍终止，不宣称官方故障全部恢复。",
+    ],
+  },
+  {
     version: "0.1.81", title: "Miora 运行时配置修复与小浣熊原版调用核心保留",
     categories: ["Miora", "小浣熊", "稳定性", "代理"],
     changes: [

@@ -30,6 +30,7 @@ from ...tasks.pacer import Pacer, paced
 from ..admission import DirectLifetime, IdentityCache, Lifetime, ProviderAdmission, Readiness
 from ..http_json import json_or_raise
 from ..lazy_clients import LazyClients
+from ..openai_chunk import is_blank_tool_call
 from . import activity as raccoon_activity
 from . import credential as raccoon_credential
 from . import events as raccoon_events
@@ -920,6 +921,82 @@ def _model_from_item(item: Any) -> Model | None:
 
 
 @dataclass(slots=True)
+class _StreamTiming:
+    """仅记录到达时间/上游自报计数；不保留正文、工具参数或身份。"""
+
+    started: float
+    upstream_ttfb_ms: int | None = None
+    first_progress_ms: float | None = None
+    first_content_ms: float | None = None
+    first_tool_ms: float | None = None
+    last_progress_ms: float = 0.0
+    usage_reported: bool = False
+    output_tokens: int | None = None
+    reasoning_tokens: int | None = None
+    usage_after_progress: bool = False
+    finish_seen: bool = False
+    error_seen: bool = False
+
+    def observe(self, event: Event, now: float) -> None:
+        elapsed = round(max(0.0, (now - self.started) * 1000), 3)
+        if self.upstream_ttfb_ms is None:
+            self.upstream_ttfb_ms = int(elapsed)
+        text = event.kind in (EventKind.CONTENT, EventKind.REASONING) and bool(event.content)
+        tool = event.kind is EventKind.TOOL_CALLS and any(
+            isinstance(call, dict) and not is_blank_tool_call(call)
+            for call in event.tool_calls or []
+        )
+        if event.kind is EventKind.CONTENT and text and self.first_content_ms is None:
+            self.first_content_ms = elapsed
+        if tool and self.first_tool_ms is None:
+            self.first_tool_ms = elapsed
+        if text or tool:
+            if self.first_progress_ms is None:
+                self.first_progress_ms = elapsed
+            self.last_progress_ms = elapsed
+            # 前置 usage 或中途 usage 不冒充最终完整计数。
+            self.usage_after_progress = False
+            self.finish_seen = False
+        if event.kind is EventKind.USAGE and event.usage is not None:
+            self.usage_reported = True
+            self.output_tokens = event.usage.output_tokens
+            self.reasoning_tokens = event.usage.reasoning_tokens
+            self.usage_after_progress = True
+        if event.kind is EventKind.FINISH:
+            self.finish_seen = True
+        if event.kind is EventKind.ERROR:
+            self.error_seen = True
+
+    def summary(self, outcome: str, now: float) -> dict[str, Any]:
+        window_ms = (None if self.first_progress_ms is None else
+                     round(max(0.0, self.last_progress_ms - self.first_progress_ms), 3))
+        usage_complete = (outcome == "completed" and self.output_tokens is not None
+                          and self.usage_after_progress)
+        # 完整上报 + 至少 200ms 的首末进展到达窗口才估速。output_tokens 包含
+        # 思考时不重复相加；思考计数未知时不猜正文 token/TPS。不是解码速率。
+        tps = None
+        if usage_complete and window_ms is not None and window_ms >= 200:
+            tps = round(self.output_tokens * 1000 / window_ms, 3)
+        return {
+            "outcome": outcome,
+            "timing_origin": "upstream_start",
+            "rate_scope": "total_output_arrival",
+            "upstream_ttfb_ms": self.upstream_ttfb_ms,
+            "first_progress_ms": self.first_progress_ms,
+            "first_content_ms": self.first_content_ms,
+            "first_tool_ms": self.first_tool_ms,
+            "stream_elapsed_ms": int(round(max(0.0, (now - self.started) * 1000), 3)),
+            "arrival_window_ms": window_ms,
+            "usage_reported": self.usage_reported,
+            "usage_complete": usage_complete,
+            "output_tokens": self.output_tokens,
+            "reasoning_known": self.reasoning_tokens is not None,
+            "reasoning_tokens": self.reasoning_tokens,
+            "total_observed_tps": tps,
+        }
+
+
+@dataclass(slots=True)
 class RaccoonProvider:
     """Provider 协议实现。
 
@@ -1014,20 +1091,63 @@ class RaccoonProvider:
             self.validate_admission_payload(payload)
             self._validate_chat_credential(credential, model)
             device_id = raccoon_credential.derive_device_id(credential.uid)
-            stream_started = time.monotonic()
-            first_logged = False
-            async with contextlib.aclosing(self.client.stream_chat(
-                    payload, model, credential.access_token, device_id=device_id)) as stream:
+            async with contextlib.aclosing(self._timed_stream(
+                    payload, model, credential.access_token, device_id)) as stream:
                 async for event in stream:
-                    if not first_logged:
-                        first_logged = True
-                        logger.info(
-                            "raccoon stream_chat timing model=%s upstream_ttfb_ms=%d",
-                            model, int((time.monotonic() - stream_started) * 1000),
-                        )
                     yield event
         finally:
             admission.finish_stream()
+
+    async def _timed_stream(self, payload: dict, model: str, token: str, device_id: str,
+                            *, pacer_wait_ms: int | None = None) -> AsyncIterator[Event]:
+        """准入之后轻量观察，逐事件直传；所有退出路径仅汇报一份受控数值摘要。
+
+        首事件 TTFB 保持兼容，不冒充正文/进展；所有到达时间均不含 Pacer 等待。
+        consumer 背压和网络批量会影响 arrival 观测速率，不能当成模型 decode TPS。
+        """
+        timing = _StreamTiming(time.monotonic())
+        try:
+            log_model = base.header_model_name(model)
+        except base.InvalidModelName:
+            log_model = "invalid_model"  # 仅日志回退，不改变上游请求/错误语义。
+        outcome = "incomplete"
+        try:
+            async with contextlib.aclosing(self.client.stream_chat(
+                    payload, model, token, device_id=device_id)) as stream:
+                async for event in stream:
+                    first = timing.upstream_ttfb_ms is None
+                    timing.observe(event, time.monotonic())
+                    if first:
+                        # 保留旧首事件日志格式；准入接口的排队时间未知，不伪填 0。
+                        # model 只在兼容日志中保留，不进入受控 timing_summary。
+                        if pacer_wait_ms is None:
+                            logger.info(
+                                "raccoon stream_chat timing model=%s upstream_ttfb_ms=%d",
+                                log_model, timing.upstream_ttfb_ms,
+                            )
+                        else:
+                            logger.info(
+                                "raccoon stream_chat timing model=%s "
+                                "pacer_wait_ms=%d upstream_ttfb_ms=%d",
+                                log_model, pacer_wait_ms, timing.upstream_ttfb_ms,
+                            )
+                    yield event
+            if timing.error_seen:
+                outcome = "error"
+            elif timing.finish_seen:
+                outcome = "completed"
+        except asyncio.CancelledError:
+            outcome = "cancelled"
+            raise
+        except GeneratorExit:
+            outcome = "closed"
+            raise
+        except BaseException:
+            outcome = "error"
+            raise
+        finally:
+            logger.info("raccoon stream_chat timing_summary %s",
+                        json.dumps(timing.summary(outcome, time.monotonic()), sort_keys=True))
 
     def _validate_chat_credential(self, credential: RaccoonCredential, model: str) -> None:
         if not credential.access_token:
@@ -1472,19 +1592,10 @@ class RaccoonProvider:
         wait_started = time.monotonic()
         async with paced(self.pacer, key):
             pacer_wait_ms = int((time.monotonic() - wait_started) * 1000)
-            stream_started = time.monotonic()
-            first_logged = False
-            async with contextlib.aclosing(self.client.stream_chat(
-                    payload, model, credential.access_token, device_id=device_id)) as stream:
+            async with contextlib.aclosing(self._timed_stream(
+                    payload, model, credential.access_token, device_id,
+                    pacer_wait_ms=pacer_wait_ms)) as stream:
                 async for event in stream:
-                    if not first_logged:
-                        first_logged = True
-                        upstream_ttfb_ms = int((time.monotonic() - stream_started) * 1000)
-                        logger.info(
-                            "raccoon stream_chat timing model=%s "
-                            "pacer_wait_ms=%d upstream_ttfb_ms=%d",
-                            model, pacer_wait_ms, upstream_ttfb_ms,
-                        )
                     yield event
 
     async def aclose(self) -> None:

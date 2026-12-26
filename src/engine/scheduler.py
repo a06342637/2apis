@@ -701,19 +701,29 @@ class Scheduler:
             # 沿用对方的 hits 会得到既非 600s 也非 6h 的第三种时长
             same_reason = existing is not None and existing.reason == reason
             if kind is ErrKind.CONCURRENCY:
+                burst = (
+                    candidate.provider not in CONCURRENCY_PER_ACCOUNT_PROVIDERS
+                    and self._concurrency_burst(
+                        candidate.provider, model, candidate.credential_id, now)
+                )
+                if same_reason and existing is not None and existing.cooling_until > now:
+                    # 冷却内的是在途迟到响应，不是到期后的新试探；不得抬 hits 或
+                    # 按 now + 本地退避滑动续期。只有真实的上游恢复时刻可延长。
+                    until = existing.cooling_until
+                    if retry_at is not None:
+                        until = max(until, min(retry_at, now + RETRY_AT_MAX_SECONDS))
+                    return ErrorOutcome(err_count=candidate.err_count,
+                                        model_cooldowns={model: ModelCooldown(
+                                            cooling_until=until, hits=existing.hits,
+                                            reason=reason)})
                 # 命中链判定：上一次并发冷却到期后 240s 内又被打满 = 上游窗口
                 # 还没排空，沿用并升级 hits；否则是新的一轮，从 1 起算。
                 # 不能用 `same_reason` 单独判：hits 只增不减，任何一次偶发
                 # 打满都会把该凭证永久抬到封顶时长。
                 chained = (same_reason and existing is not None
-                           and now - existing.cooling_until
+                           and 0 <= now - existing.cooling_until
                            <= CONCURRENCY_CHAIN_GAP_SECONDS)
-                if (
-                    candidate.provider not in CONCURRENCY_PER_ACCOUNT_PROVIDERS
-                    and self._concurrency_burst(
-                        candidate.provider, model, candidate.credential_id, now
-                    )
-                ):
+                if burst:
                     # 同一 (provider, model) 已被另一个不同凭证打满：整组限流，
                     # 直接升封顶档，避免剩余号逐个白撞（小浣熊整组同秒 429 实测）
                     hits = 3

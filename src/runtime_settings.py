@@ -323,8 +323,9 @@ HOT_SETTINGS: tuple[HotSetting, ...] = (
                "调用外部续签服务时附带的 Authorization: Bearer 令牌（可选，留空不发送）。",
                group="raccoon_account"),
     HotSetting("raccoon_chat_min_interval", float, "小浣熊聊天最小间隔（秒）",
-               "小浣熊真实账号渠道专用节流（0 关闭，默认）。与其余渠道各自独立，"
-               "不共享。", minimum=0.0, group="raccoon_account"),
+               "小浣熊同账号每次请求起点都遵守此间隔，即使已有流在途（0 关闭，默认）。"
+               "间隔仅向上抖动，与其余渠道和不同账号各自独立。",
+               minimum=0.0, group="raccoon_account"),
     HotSetting("lingxi_chat_min_interval", float, "灵犀聊天最小间隔（秒）",
                "灵犀真实账号渠道专用节流（0 关闭，默认）。上游按 run 计费，"
                "run 缓存与单飞已避免重复计费；与其余渠道各自独立，不共享。",
@@ -332,6 +333,14 @@ HOT_SETTINGS: tuple[HotSetting, ...] = (
     HotSetting("raccoon_max_concurrency", int, "小浣熊每账号并发上限",
                "上游按请求频率限流（实测 5 并发放行、第 6 个 429 "
                "user_model_rate_limited）。默认 2 留余量；0 关闭上限。",
+               minimum=0, group="raccoon_account"),
+    HotSetting("raccoon_request_window_seconds", float, "小浣熊滚动窗口（秒）",
+               "默认 0 关闭窗口，保持旧部署行为；保守配置可设 60 秒 / 6 次。"
+               "窗口满时本地等待，不占未来名额；间隔和在途上限仍独立生效。",
+               minimum=0.0, group="raccoon_account"),
+    HotSetting("raccoon_max_requests_per_window", int, "小浣熊窗口内最多请求数",
+               "默认 6，仅在窗口长度大于 0 时生效；0 关闭窗口次数限制。"
+               "按同账号实际启动时刻计数，流结束不提前归还窗口配额。",
                minimum=0, group="raccoon_account"),
     HotSetting("miora_auto_media_enabled", bool, "Miora 对话自动生成媒体",
                "默认关闭（保持纯文本对话真流式）。开启后会向无 tools 的 Miora 纯文本请求"
@@ -348,13 +357,14 @@ HOT_SETTINGS: tuple[HotSetting, ...] = (
                "Miora JWT 有效期 15 天（360 小时），可设为 48 或 72 提前轮转；"
                "仅对含 refresh_token 的账号生效。",
                minimum=0, maximum=336, group="miora_throttle"),
-    HotSetting("miora_tool_block_retries", int, "Miora 云端工具拦截自动重试次数",
-               "带客户端 tools 的请求撞到 Miora 云端工具拦截或无效工具 JSON 且尚未向客户端出帧时，"
-               "自动新开会话附加纠偏提示的重试次数（默认 2，可设 0–3；0 关闭）。"
-               "绝不放宽云端输出拦截，也不影响同轮自愈与正常客户端工具调用。",
+    HotSetting("miora_tool_block_retries", int, "Miora 工具 JSON 格式纠正次数",
+               "仅未向客户端输出有效帧的工具 JSON 格式错误允许一次新会话纠正（默认 1，0 关闭）。"
+               "兼容已保存的旧值 2/3，但有效上限始终为 1；"
+               "与空响应/unknown caller 共享一次额外 prompt。"
+               "native/权限拒绝及 true refusal 不重放；同 ACP 回合合法 caller 提案仍严格校验。",
                minimum=0, maximum=3, group="miora_throttle"),
     HotSetting("miora_tool_stream_reasoning", bool, "Miora 工具对话流式透传思考",
-               "默认关闭（保住上游带 tools 回合高频 stop_reason=refusal 的自动重试与换号自愈）。"
+               "默认关闭；true refusal 不进行内部 prompt 重放。"
                "开启后将实时流式透传模型思考过程以压低首字，正文与工具 JSON 仍完整校验后下发；"
                "但已吐出思考后若上游触发 refusal 或工具格式异常，将直接返回错误由客户端重试。",
                group="miora_throttle"),
@@ -1172,6 +1182,14 @@ class RuntimeSettings:
     @property
     def raccoon_max_concurrency(self) -> int:
         return int(self.get("raccoon_max_concurrency"))
+
+    @property
+    def raccoon_request_window_seconds(self) -> float:
+        return float(self.get("raccoon_request_window_seconds"))
+
+    @property
+    def raccoon_max_requests_per_window(self) -> int:
+        return int(self.get("raccoon_max_requests_per_window"))
 
     @property
     def raccoon_auto_claim_points_on_import(self) -> bool:
