@@ -134,6 +134,8 @@ export function BatchActionBar({
   busy,
   onRun,
   onExport,
+  onMoveGroups,
+  moveGroupsDisabled = false,
   confirmingDelete,
   candidateCount,
   onDelete,
@@ -145,6 +147,8 @@ export function BatchActionBar({
   busy: boolean;
   onRun: (button: BatchButton) => void;
   onExport: (mode: CredentialExportMode) => void;
+  onMoveGroups?: () => void;
+  moveGroupsDisabled?: boolean;
   confirmingDelete: BatchDeleteAction | null;
   candidateCount: number;
   onDelete: (action: BatchDeleteAction) => void;
@@ -172,6 +176,13 @@ export function BatchActionBar({
                     {button.verb}
                   </Button>
                 ))}
+                {onMoveGroups && <>
+                  <Button size="sm" variant="default" disabled={busy || !!confirmingDelete || moveGroupsDisabled}
+                    data-testid="batch-move-groups" onClick={onMoveGroups}>批量调整分组</Button>
+                  {moveGroupsDisabled && <span className="text-xs text-muted-foreground" data-testid="batch-move-groups-hint">
+                    不能跨渠道调整分组，请先按渠道筛选。
+                  </span>}
+                </>}
                 <DropdownMenu modal={false}>
                   <DropdownMenuTrigger asChild>
                     <Button size="sm" variant="default" disabled={busy || !!confirmingDelete} data-testid="batch-export">

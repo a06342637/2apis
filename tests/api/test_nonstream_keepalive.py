@@ -23,6 +23,7 @@ from src.api.streaming import (
     LATE_FAILURE_PAYLOAD,
     respond_with_keepalive,
 )
+from src.provider.base import UpstreamAccessDenied, UpstreamIncompleteResponse
 from src.provider.miora.client import MioraEmptyResponse
 
 
@@ -419,3 +420,45 @@ def test_endpoint_uses_keepalive_when_enabled(tmp_path):
     assert response.json()["choices"][0]["message"]["content"] == "hi"
     # 宽限期内完成：普通 JSONResponse，带 Content-Length（chunked 才没有）
     assert response.headers.get("content-length")
+
+
+@pytest.mark.parametrize("error", [
+    UpstreamAccessDenied("private upstream body", public="safe access denial"),
+    UpstreamIncompleteResponse("private upstream body", public="safe refusal",
+                               stop_reason="refusal"),
+    UpstreamIncompleteResponse("private upstream body", public="safe incomplete"),
+])
+async def test_late_controlled_turn_failure_retains_code_and_status(error):
+    gate = asyncio.Event()
+    released = []
+
+    async def work():
+        await gate.wait()
+        raise error
+
+    response = await respond_with_keepalive(work, grace=0.01,
+                                            release=lambda: released.append(1))
+    iterator = response.body_iterator
+    assert await anext(iterator) == JSON_KEEPALIVE_BYTES
+    gate.set()
+    body = b"".join([frame async for frame in iterator])
+    payload = json.loads(body)
+    assert response.status_code == 200
+    assert payload["error"]["code"] == error.error_code
+    assert payload["error"]["status"] == error.status_code
+    assert payload["error"]["message"] == error.public_message
+    assert b"private upstream body" not in body
+    assert released == [1]
+
+
+@pytest.mark.parametrize("error", [
+    UpstreamAccessDenied("private", public="safe access denial"),
+    UpstreamIncompleteResponse("private", stop_reason="refusal"),
+])
+async def test_early_controlled_turn_failure_is_not_wrapped_as_200(error):
+    async def work():
+        raise error
+
+    with pytest.raises(type(error)) as caught:
+        await respond_with_keepalive(work, grace=5)
+    assert caught.value is error

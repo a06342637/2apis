@@ -641,6 +641,8 @@ export const SPARSE_METRICS = new Set([
  *  注意与 ProbeFailureReason 不是同一套：那是探测失败，这是请求失败。 */
 export type UsageErrorType =
   | "account_restricted"
+  | "account_queue_full"
+  | "account_queue_timeout"
   | "client_disconnect"
   | "content_rejected"
   | "context_overflow"
@@ -658,6 +660,8 @@ export type UsageErrorType =
   | "truncated_stream"
   | "unclassified_error"
   | "upstream_blocked"
+  | "upstream_access_denied"
+  | "upstream_refusal"
   | "upstream_error"
   | "upstream_protocol"
   | "upstream_tool_blocked"
@@ -674,6 +678,8 @@ export type UsageErrorType =
 /** 明细失败类型的中文说明（TECHNICAL §11.2：界面只展示稳定枚举的翻译）。 */
 export const USAGE_ERROR_LABEL: Record<UsageErrorType, string> = {
   account_restricted: "账号被上游限制",
+  account_queue_full: "账号执行等待队列已满",
+  account_queue_timeout: "账号执行名额等待超时",
   client_disconnect: "客户端中断",
   content_rejected: "内容安全拒绝",
   context_overflow: "上下文超限",
@@ -691,6 +697,8 @@ export const USAGE_ERROR_LABEL: Record<UsageErrorType, string> = {
   truncated_stream: "上游截断",
   unclassified_error: "未归类异常",
   upstream_blocked: "上游不认此模型",
+  upstream_access_denied: "上游拒绝访问",
+  upstream_refusal: "上游拒绝本次请求",
   upstream_error: "渠道错误",
   upstream_protocol: "渠道响应异常",
   upstream_tool_blocked: "上游云端工具被拦截",

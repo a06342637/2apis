@@ -51,6 +51,7 @@ from ..provider.base import (
     UpstreamUploadTooLarge,
     Usage,
     aclose_stream,
+    body_text,
     business_codes,
     event_error_kind,
     sanitize_tool_patterns,
@@ -69,10 +70,12 @@ from ..request_context import (
 )
 from ..stats.query import CONTENT_REJECTED_ERROR_TYPE
 from . import privacy
+from .admission import AccountAdmissionQueue, AccountQueueFull, AccountQueueTimeout
 from .affinity import resolve_explicit
 from .compress import estimate_messages
 from .context_stream import ContextBoundIterator
 from .continuation import ContinuationStream
+from .inflight import RequestLifetime
 from .model_resolver import (
     ModelTarget,
     UnknownModelError,
@@ -349,6 +352,27 @@ class _ZeroProgressTurnFailure(Exception):
         return ErrKind.SOFT
 
 
+class _SourceIterator:
+    """Retain and close both a source and its possibly distinct actual iterator."""
+
+    def __init__(self, iterator: Any, source: Any) -> None:
+        self._iterator = iterator
+        self._source = source
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        return await anext(self._iterator)
+
+    async def aclose(self) -> None:
+        try:
+            await aclose_stream(self._iterator)
+        finally:
+            if self._source is not self._iterator:
+                await aclose_stream(self._source)
+
+
 class _TimedReader:
     """带超时地取下一个上游事件：**可复用 Task**，超时绝不取消上游。
 
@@ -443,6 +467,9 @@ class ExecutorDeps:
     # 最短的剩余冷却 ≤ 该值则等它到期后重取一次（而不是直接 503）。等待期间
     # 不占在途租约，也不消耗轮换预算。≤0 关闭（默认）。标量或零参 callable
     short_cooldown_wait_seconds: Any = 0
+    # 自动降档默认关闭：第三方客户端显式选择的思考等级不得静默降低。
+    # 仅独立装配显式 opt-in 时保留旧的一次兼容重试机制。
+    effort_downgrade_enabled: bool = False
     # 跨渠道 fallback 兼容组：配置文本 → 组的解析值（dict）；None 表示
     # 关闭。零参 callable 时每次请求现读（热更）。空 dict 与 None 等价（无组）。
     fallback_groups: Any | None = None
@@ -486,6 +513,9 @@ class ExecutorDeps:
     access_freezes: Any | None = None
     # 冻结阈值（整数；0 = 只记录不冻结）。标量或零参 callable（热更）。
     access_freeze_threshold: Any = 0
+    # Account waiting is separate from input/active request resource budgets.
+    account_admission_timeout_seconds: Any = 60
+    account_admission_max_queued_requests: Any = 32
 
     def record(self, **fields: Any) -> None:
         """统计写入失败绝不能影响聊天响应。"""
@@ -549,6 +579,13 @@ class _CandidateSnapshot:
     credit_rates: dict[str, float | None] = field(default_factory=dict)
     excluded: dict[str, _LocalPenalty] = field(default_factory=dict)
     spilled_from: str | None = None
+    attempted: set[str] = field(default_factory=set)
+    provider_skipped: set[str] = field(default_factory=set)
+    authorized_ids: tuple[str, ...] = ()
+    authorized_providers: dict[str, str] = field(default_factory=dict)
+    credential_models: dict[str, dict[str, Model]] | None = None
+    credential_model_policy: tuple[str, str] = ("", "")
+    admission_deadline: float | None = None
 
     def all_rows(self, providers: Iterable[str] | None = None, *,
                  selectable_only: bool = False) -> list[Candidate]:
@@ -638,6 +675,63 @@ _candidate_scope: ContextVar[_CandidateSnapshot | None] = ContextVar(
     "candidate_scope", default=None)
 
 
+@dataclass(slots=True)
+class _ExecutionLease:
+    lifetime: RequestLifetime
+    inflight: Any = None
+    probe: Any = None
+    admission: Any = None
+    released: bool = False
+
+    def confirm(self) -> None:
+        if self.probe is not None and not self.released:
+            self.probe.confirm()
+
+    def release(self) -> None:
+        if self.released:
+            return
+        self.released = True
+        try:
+            try:
+                if self.inflight is not None:
+                    self.inflight.release()
+            finally:
+                if self.probe is not None:
+                    self.probe.release()
+        finally:
+            try:
+                if self.admission is not None:
+                    self.admission.release()
+            finally:
+                self.lifetime.close()
+
+
+@dataclass(slots=True)
+class _PreparedExecution:
+    credential_id: str
+    credential_data: dict[str, Any]
+    provider_id: str
+    payload: dict[str, Any]
+    outbound_effort: str | None
+    reader: _TimedReader
+    lease: _ExecutionLease
+
+
+class _NoAdmissionCandidate(Exception):
+    """Fresh legal pool no longer contains an untried healthy candidate."""
+
+
+class _AdmittedProvider:
+    """Continuation adapter: sequential rounds consume the same reservation."""
+
+    def __init__(self, provider: Any, admission: Any) -> None:
+        self._provider = provider
+        self._admission = admission
+
+    def stream_chat(self, _data: Any, payload: dict[str, Any], model: str):
+        return self._provider.stream_chat_admitted(self._admission, payload, model)
+
+
 class Executor:
     def __init__(self, deps: ExecutorDeps) -> None:
         self._deps = deps
@@ -645,6 +739,9 @@ class Executor:
         # 流式超时的时钟：默认真实单调钟，测试可换成假时钟以精确断言
         # 「只有数据事件重置计时」而不必真的等满窗口（见 test_executor_stream_timeout）
         self._clock = time.monotonic
+        self._account_queue = AccountAdmissionQueue(
+            deps.account_admission_timeout_seconds, deps.account_admission_max_queued_requests,
+            clock=lambda: self._clock())
         # provider → (窗口起点, 窗口内命中受限的凭证集合)：窗口内**第二个不同
         # 凭证**命中时升级为渠道级长暂停（见 `_note_upstream_error`）。按凭证
         # 集合而不是计数：同一个号重复命中不该升级（单号 2h 冷却已挡住重复撞），
@@ -706,7 +803,14 @@ class Executor:
                         credit_rates[row.credential_id] = match.credit_rate
                 rows = tuple(row for row in rows if row.credential_id in raw_models)
         return _CandidateSnapshot(rows=rows, bound=bool(credential_ids),
-                                  upstream_models=raw_models, credit_rates=credit_rates)
+                                  upstream_models=raw_models, credit_rates=credit_rates,
+                                  authorized_ids=tuple(row.credential_id for row in rows),
+                                  authorized_providers={row.credential_id: row.provider
+                                                        for row in rows},
+                                  credential_models=({cid: dict(table) for cid, table
+                                                      in credential_models.items()}
+                                                     if credential_models is not None else None),
+                                  credential_model_policy=credential_model_policy)
 
     def miora_catalog_readiness(
         self, request: ChatRequest, username: str, credential_ids: tuple[str, ...],
@@ -937,8 +1041,10 @@ class Executor:
                 bump("limits")
             elif inflight is not None and inflight.blocked(candidate.credential_id):
                 bump("inflight")
+            elif candidate.credential_id in scope.provider_skipped:
+                bump("skipped_by_provider")
             elif candidate.credential_id in tried:
-                bump("tried")
+                bump("attempted" if candidate.credential_id in scope.attempted else "tried")
             else:
                 bump("selectable")
         return counts
@@ -1055,7 +1161,10 @@ class Executor:
 
     def _skip_provider(self, provider_id: str, tried: set[str]) -> None:
         """INVALID 后跳过该上游：把它的全部凭证都标记为已试。"""
-        for candidate in self._scope().all_rows([provider_id]):
+        scope = self._scope()
+        for candidate in scope.all_rows([provider_id]):
+            if candidate.credential_id not in scope.attempted:
+                scope.provider_skipped.add(candidate.credential_id)
             tried.add(candidate.credential_id)
 
     def _attribution_provider(self, target: ModelTarget, observed: str) -> str:
@@ -1488,7 +1597,7 @@ class Executor:
                             # [DONE] 已产出：客户端收尾断开，按成功记账（tokens 如实记录）
                             if state.credential_id is not None:
                                 self._deps.credentials.save_success(state.credential_id)
-                                self._confirm_probe(state.credential_id)
+                                state.lease.confirm() if state.lease is not None else None
                             self._record_success(attempt, state, state.provider,
                                                  state.credential_id or "-",
                                                  truncated=not state.saw_finish)
@@ -1558,100 +1667,57 @@ class Executor:
             return state.translator.error_frame(message, code)
 
         while True:
-            if pinned is not None:
-                # 排队重开：复用被点名的凭证，不走 `_pick`（否则可能选到别的号，
-                # 排队语义就丢了）。凭证可能已被并发删除，删了就退回正常选号。
-                # **不计入 attempts**：排队不是一次「换号尝试」，吃掉轮换预算
-                # 会让三次排队就把整个请求打成 503。
-                credential_id, credential_data = pinned
-                pinned = None
-                if self._safe_credential_data(credential_id) is None:
-                    continue
-                provider_id = self._deps.credentials.provider_of(credential_id)
-                state.provider, state.credential_id = provider_id or "-", credential_id
-            else:
-                pick = await self._pick(target, tried, state.affinity_id,
-                                        prefer_native_tools=prefer_native_tools)
-                if pick is None:
-                    # 走到这里 emitted 必为 False：已出帧的路径在上面 `if emitted or
-                    # not should_rotate` 就 return 了，所以 `terminal()` 在这里**必定**
-                    # 抛 `_ModelExhausted`（交给回退链下一项）。直接抛，不留永远
-                    # 走不到的 `yield`+`return`。
-                    if last_kind in REJECT_KINDS:
-                        # 所有候选上游都拒绝了该模型 / 这次请求形态：400 语义而非 503
-                        raise _ModelExhausted(
-                            _reject_message(target.model, last_error,
-                                            self._suggestions(target.model)),
-                            "invalid_request")
-                    attr_provider = self._attribution_provider(target, state.provider)
-                    if not attributed:
-                        self._deps.record(
-                            username=state.username,
-                            provider=attr_provider,
-                            credential_id=state.credential_id, model=target.model, ok=False,
-                            error_type=self._exhaust_error_type(
-                                target, last_kind, last_error),
-                            ttfb_ms=state.ttfb_ms(), latency_ms=_elapsed_ms(state.started))
-                    hint = self._pool_hint(target, tried)
-                    if hint:
-                        with log_provider_scope(attr_provider if attr_provider != "-" else None):
-                            logger.warning("选不到号 %s：%s", target.model, hint)
+            restarting = pinned is not None
+            prepared = await self._prepare_execution(
+                request, target, tried, state.affinity_id, state,
+                effort_cap=effort_cap, pinned=pinned,
+                prefer_native_tools=prefer_native_tools, record_queue_error=not attributed)
+            restarting = (restarting and prepared is not None
+                          and prepared.credential_id == pinned[0])
+            pinned = None
+            pick = prepared
+            if pick is None:
+                # 走到这里 emitted 必为 False：已出帧的路径在上面 `if emitted or
+                # not should_rotate` 就 return 了，所以 `terminal()` 在这里**必定**
+                # 抛 `_ModelExhausted`（交给回退链下一项）。直接抛，不留永远
+                # 走不到的 `yield`+`return`。
+                if last_kind in REJECT_KINDS:
+                    # 所有候选上游都拒绝了该模型 / 这次请求形态：400 语义而非 503
                     raise _ModelExhausted(
-                        _with_pool_hint(self._unavailable_text(target, last_error), hint),
-                        "no_healthy_credential")
-                credential_id, credential_data = pick
-                provider_id = self._deps.credentials.provider_of(credential_id)
-                state.provider, state.credential_id = provider_id or "-", credential_id
+                        _reject_message(target.model, last_error,
+                                        self._suggestions(target.model)),
+                        "invalid_request")
+                attr_provider = self._attribution_provider(target, state.provider)
+                if not attributed:
+                    self._deps.record(
+                        username=state.username,
+                        provider=attr_provider,
+                        credential_id=state.credential_id, model=target.model, ok=False,
+                        error_type=self._exhaust_error_type(
+                            target, last_kind, last_error),
+                        ttfb_ms=state.ttfb_ms(), latency_ms=_elapsed_ms(state.started))
+                hint = self._pool_hint(target, tried)
+                if hint:
+                    with log_provider_scope(attr_provider if attr_provider != "-" else None):
+                        logger.warning("选不到号 %s：%s", target.model, hint)
+                raise _ModelExhausted(
+                    _with_pool_hint(self._unavailable_text(target, last_error), hint),
+                    "no_healthy_credential")
+            credential_id, credential_data = prepared.credential_id, prepared.credential_data
+            provider_id, payload = prepared.provider_id, prepared.payload
+            reader, lease = prepared.reader, prepared.lease
+            state.lease = lease
+            outbound_effort = prepared.outbound_effort
+            state.provider, state.credential_id = provider_id, credential_id
+            if not restarting:
                 tried.add(credential_id)
                 attempts += 1
                 _note_upstream_attempts(attempts)
-            # 按实际服务渠道压缩（未启用/未知窗口/未超限时原样返回）：窗口
-            # 取该渠道自己的上限，不再被更小窗口的兄弟渠道拖累误裁
-            payload = self._compress_payload(request, provider_id, target.model)
-            # 档位映射放在选号之后：目标档位依赖**实际服务渠道**（同名模型
-            # 跨渠道接受的档位不同）。返回值可能是新 dict，不改 `request.raw`
-            payload = self._map_effort(provider_id, payload)
-            payload = self._clamp_effort(payload, effort_cap)
-            payload = self._redact_payload(payload, provider_id)
-            payload = sanitize_tool_patterns(payload, channel=provider_id or "-")
-            payload = strip_client_hint_fields(payload, channel=provider_id or "-")
-            outbound_effort = self._outbound_effort(provider_id, payload)
-            image_error = self._unsupported_image_error(payload, provider_id)
-            if image_error is not None:
-                raise _ModelExhausted(str(image_error), "invalid_request")
-            # 前缀诊断报告压缩后的载荷（见 _debug_prefix）：压缩每轮裁一条
-            # 就会让上游只能命中 system 段，这里记录的就是上游实际看到的前缀
-            self._debug_prefix(credential_id, provider_id, target.model, payload)
-            state.input_estimate = _payload_input_estimate(payload)
-            # 显式持有迭代器并在 finally 里关闭：下面两处 `break`（流内错误）
-            # 只跳出 `async for`，不会关闭上游 async generator，provider 的
-            # 节流名额归还（pacer.release 在其 finally 里）会推迟到 GC。
-            # 轮换重试每次都要重新 wait_turn，泄漏累积到 max_concurrency 后
-            # 新请求永久阻塞——「用了三次就限制」。见 aclose_stream 注释。
-            iterator = self._stream_source(
-                provider_id, credential_data, payload, target.model,
-                credential_id).__aiter__()
-            # 在途登记放在创建迭代器之后、`try` 之前：选号到此全同步，不会与
-            # 并发请求交错超额；释放统一走下面的 finally，覆盖成功/轮换/断开。
-            self._lease(credential_id)
             state.deadline = None
-            # 终态标记按尝试重置：上一次尝试的 FINISH 不能替这一次背书
             state.saw_finish = False
             state.finish_reason = None
             broken = False
             queued_wait: float | None = None
-            eff_first, eff_idle = self._effective_timeouts(target.model, outbound_effort)
-            eff_transport = max(eff_first, eff_idle)
-            with (
-                first_event_reset_scope(
-                    functools.partial(
-                        self._reset_first_event, state,
-                        model=target.model, effort=outbound_effort,
-                    )
-                ),
-                stream_timeout_scope(eff_transport if eff_transport > 0 else None),
-            ):
-                reader = _TimedReader(iterator)
             try:
                 while True:
                     event = await self._next_event(
@@ -1776,7 +1842,7 @@ class Executor:
                     self._deps.credentials.save_success(
                         credential_id,
                         model=self._model_scope(provider_id, target.model, credential_id))
-                    self._confirm_probe(credential_id)
+                    lease.confirm()
                     self._remember(
                         request, state.username, credential_id,
                         keep_existing=(
@@ -1941,7 +2007,8 @@ class Executor:
                 try:
                     await reader.aclose()
                 finally:
-                    self._release(credential_id)
+                    lease.release()
+                    self._account_queue.notify()
             if content_rejected:
                 # 已出帧：只能以错误帧收尾；未出帧：抛给外层 `stream()` 由它
                 # 用同一 translator 写首帧（不换号、不转回退模型）。
@@ -2197,8 +2264,8 @@ class Executor:
 
     def _downgrade_effort(self, payload: dict[str, Any], message: str | None,
                           already: bool) -> str | None:
-        """上游拒收档位时给出降一档的目标；不该降（已降过 / 无档位 / 非档位错）→ None。"""
-        if already:
+        """仅显式 opt-in 才兼容降一档；默认保留客户端选择的等级并明确报错。"""
+        if not self._deps.effort_downgrade_enabled or already:
             return None
         effort = payload.get("reasoning_effort")
         if not isinstance(effort, str) or not effort:
@@ -2209,7 +2276,8 @@ class Executor:
 
     def _stream_source(self, provider_id: str, credential_data: dict[str, Any],
                        payload: dict[str, Any], model: str,
-                       credential_id: str | None = None) -> AsyncIterator[Event]:
+                       credential_id: str | None = None, *,
+                       admission: Any = None) -> AsyncIterator[Event]:
         """上游事件流入口；开启截断续写时包一层。
 
         续写在包装器内固定用同一凭证续发请求，因此凭证轮换/记账/统计
@@ -2221,15 +2289,17 @@ class Executor:
         set_credential_id(credential_id)
         set_log_provider(provider_id)
         upstream_model = self._upstream_model(provider_id, model, credential_id)
-        stream = self._deps.providers[provider_id].stream_chat(
-            credential_data, payload, upstream_model)
+        provider = self._deps.providers[provider_id]
+        if admission is not None:
+            provider = _AdmittedProvider(provider, admission)
+        stream = provider.stream_chat(credential_data, payload, upstream_model)
         # 续写上限可热更：0 表示关闭，每次请求读当前值
         max_continues = int(live(self._deps.max_auto_continues)())
         # Astra is expensive: keep the length terminal instead of starting another paid turn.
         if max_continues <= 0 or (provider_id == "miora" and upstream_model == "gpt-6-astra"):
             return stream
         return ContinuationStream(
-            self._deps.providers[provider_id], credential_data, payload,
+            provider, credential_data, payload,
             upstream_model, max_continues=max_continues)
 
     def _record_success(self, target: ModelTarget, state: _StreamState,
@@ -2431,84 +2501,53 @@ class Executor:
         )
 
         while True:
-            if pinned is not None:
-                credential_id, credential_data = pinned
-                pinned = None
-                if self._safe_credential_data(credential_id) is None:
-                    continue
-                provider_id = self._deps.credentials.provider_of(credential_id)
-                last_provider, last_credential = provider_id or "-", credential_id
-            else:
-                pick = await self._pick(target, tried, affinity_id,
-                                        prefer_native_tools=prefer_native_tools)
-                if pick is None:
-                    if last_kind in REJECT_KINDS:
-                        # 所有候选上游都拒绝了该模型：400 而非 503
-                        raise InvalidRequest(_reject_message(
-                            target.model, last_error, self._suggestions(target.model)))
-                    attr_provider = self._attribution_provider(target, last_provider)
-                    if not attributed:
-                        self._deps.record(
-                            username=username,
-                            provider=attr_provider,
-                            credential_id=last_credential,
-                            model=target.model, ok=False,
-                            error_type=self._exhaust_error_type(
-                                target, last_kind, last_error),
-                            latency_ms=_elapsed_ms(started))
-                    hint = self._pool_hint(target, tried)
-                    if hint:
-                        with log_provider_scope(attr_provider if attr_provider != "-" else None):
-                            logger.warning("选不到号 %s：%s", target.model, hint)
-                    raise NoHealthyCredential(
-                        _with_pool_hint(self._unavailable_text(target, last_error), hint),
-                        retry_after=self._recovery_seconds(target))
-                credential_id, credential_data = pick
+            restarting = pinned is not None
+            read_state = _StreamState(translator=StreamTranslator(target.model),
+                                      started=started, username=username)
+            prepared = await self._prepare_execution(
+                request, target, tried, affinity_id, read_state,
+                effort_cap=effort_cap, pinned=pinned,
+                prefer_native_tools=prefer_native_tools, record_queue_error=not attributed)
+            restarting = (restarting and prepared is not None
+                          and prepared.credential_id == pinned[0])
+            pinned = None
+            pick = prepared
+            if pick is None:
+                if last_kind in REJECT_KINDS:
+                    # 所有候选上游都拒绝了该模型：400 而非 503
+                    raise InvalidRequest(_reject_message(
+                        target.model, last_error, self._suggestions(target.model)))
+                attr_provider = self._attribution_provider(target, last_provider)
+                if not attributed:
+                    self._deps.record(
+                        username=username,
+                        provider=attr_provider,
+                        credential_id=last_credential,
+                        model=target.model, ok=False,
+                        error_type=self._exhaust_error_type(
+                            target, last_kind, last_error),
+                        latency_ms=_elapsed_ms(started))
+                hint = self._pool_hint(target, tried)
+                if hint:
+                    with log_provider_scope(attr_provider if attr_provider != "-" else None):
+                        logger.warning("选不到号 %s：%s", target.model, hint)
+                raise NoHealthyCredential(
+                    _with_pool_hint(self._unavailable_text(target, last_error), hint),
+                    retry_after=self._recovery_seconds(target))
+            credential_id, credential_data = prepared.credential_id, prepared.credential_data
+            provider_id, payload = prepared.provider_id, prepared.payload
+            reader, lease = prepared.reader, prepared.lease
+            outbound_effort = prepared.outbound_effort
+            last_provider, last_credential = provider_id, credential_id
+            if not restarting:
                 tried.add(credential_id)
                 attempts += 1
                 _note_upstream_attempts(attempts)
-                provider_id = self._deps.credentials.provider_of(credential_id)
-                last_provider, last_credential = provider_id or "-", credential_id
-            # 与 _stream_loop 同理：按实际服务渠道压缩（对同一请求可能压多次，
-            # 但实现必须无副作用——每轮都从原文出发），再按实际服务渠道映射档位
-            payload = self._compress_payload(request, provider_id, target.model)
-            payload = self._map_effort(provider_id, payload)
-            payload = self._clamp_effort(payload, effort_cap)
-            payload = self._redact_payload(payload, provider_id)
-            payload = sanitize_tool_patterns(payload, channel=provider_id or "-")
-            payload = strip_client_hint_fields(payload, channel=provider_id or "-")
-            image_error = self._unsupported_image_error(payload, provider_id)
-            if image_error is not None:
-                raise image_error
-            self._debug_prefix(credential_id, provider_id, target.model, payload)
-            input_estimate = _payload_input_estimate(payload)
+            input_estimate = read_state.input_estimate
             events: list[Event] = []
-            # 上游自报模型名（首个带 model 的事件）：只用于静默替换观测
             observed_model: str | None = None
-            # 与 _stream_loop 同理：显式关闭上游流，让节流名额在每次尝试
-            # 结束时同步归还，不依赖 GC 的 asyncgen finalize
-            iterator = self._stream_source(
-                provider_id, credential_data, payload, target.model,
-                credential_id).__aiter__()
-            # 与 _stream_loop 同理：在途登记 + finally 释放（含超时/断开）
-            self._lease(credential_id)
-            read_state = _StreamState(translator=StreamTranslator(target.model),
-                                      started=started, username=username)
             progressed = False
             queued_wait: float | None = None
-            outbound_effort = self._outbound_effort(provider_id, payload)
-            eff_first, eff_idle = self._effective_timeouts(target.model, outbound_effort)
-            eff_transport = max(eff_first, eff_idle)
-            with (
-                first_event_reset_scope(
-                    functools.partial(
-                        self._reset_first_event, read_state,
-                        model=target.model, effort=outbound_effort,
-                    )
-                ),
-                stream_timeout_scope(eff_transport if eff_transport > 0 else None),
-            ):
-                reader = _TimedReader(iterator)
             try:
                 # 非流式没有 SSE 的断开信号：进聚合前先探一次，避免客户端
                 # 已经走了还白打上游并占着凭证。
@@ -2772,7 +2811,7 @@ class Executor:
                     self._deps.credentials.save_success(
                         credential_id,
                         model=self._model_scope(provider_id, target.model, credential_id))
-                    self._confirm_probe(credential_id)
+                    lease.confirm()
                     self._remember(
                         request, username, credential_id,
                         keep_existing=(
@@ -2818,7 +2857,8 @@ class Executor:
                 try:
                     await reader.aclose()
                 finally:
-                    self._release(credential_id)
+                    lease.release()
+                    self._account_queue.notify()
             if queued_wait is not None:
                 # 租约与上游流都释放**之后**才等（同 _stream_loop）
                 await asyncio.sleep(queued_wait)
@@ -2876,6 +2916,277 @@ class Executor:
                 request.raw, username) is not None:
             return
         self._deps.affinity.remember(request.raw, username, credential_id)
+
+    def _supports_admission(self, provider_id: str) -> bool:
+        provider = self._deps.providers.get(provider_id)
+        return (provider_id in {"miora", "raccoon"}
+                and all(callable(getattr(provider, name, None)) for name in
+                        ("readiness_for", "try_admit", "stream_chat_admitted")))
+
+    def _readiness(self, candidate: Candidate):
+        if not self._supports_admission(candidate.provider):
+            return None
+        return self._deps.providers[candidate.provider].readiness_for(
+            candidate.credential_id, self._safe_credential_data)
+
+    def _account_ready(self, usable: list[Candidate], tried: set[str],
+                       affinity_id: str | None) -> list[Candidate]:
+        eligible = [candidate for candidate in usable if candidate.credential_id not in tried]
+        if (not eligible or any(candidate.pinned for candidate in eligible)
+                or self._sticky(usable, tried, affinity_id)):
+            return usable
+        waits = {}
+        for candidate in eligible:
+            readiness = self._readiness(candidate)
+            waits[candidate.credential_id] = (readiness.wait_seconds
+                                             if readiness is not None else 0.0)
+        shortest = min((wait for wait in waits.values() if wait is not None), default=None)
+        if shortest is None:
+            return usable
+        return [candidate for candidate in eligible
+                if waits[candidate.credential_id] == shortest]
+
+    def _execution_payload(self, request: ChatRequest, provider_id: str,
+                           target: ModelTarget, effort_cap: str | None) -> dict[str, Any]:
+        payload = self._compress_payload(request, provider_id, target.model)
+        payload = self._map_effort(provider_id, payload)
+        payload = self._clamp_effort(payload, effort_cap)
+        payload = self._redact_payload(payload, provider_id)
+        payload = sanitize_tool_patterns(payload, channel=provider_id)
+        payload = strip_client_hint_fields(payload, channel=provider_id)
+        error = self._unsupported_image_error(payload, provider_id)
+        if error is not None:
+            raise error
+        if self._supports_admission(provider_id):
+            validator = getattr(self._deps.providers[provider_id],
+                                "validate_admission_payload", None)
+            if validator is not None:
+                validator(payload)
+        return payload
+
+    def _execution_lease(self, credential_id: str, target: ModelTarget,
+                         lifetime: RequestLifetime, admission: Any = None
+                         ) -> _ExecutionLease | None:
+        handle = _ExecutionLease(lifetime, admission=admission)
+        guard = self._deps.half_open
+        key = None
+        if admission is None:
+            key = self._pending_probe.pop(credential_id, None)
+            if key is not None:
+                guard.release(key)
+            elif guard is not None:
+                # Queue restarts bypass _pick, but still need an owned probe.
+                candidate = next((c for c in self._scope().rows
+                                  if c.credential_id == credential_id), None)
+                if candidate is not None:
+                    key = self._half_open_key(candidate, target, int(time.time()))
+        else:
+            candidate = next(c for c in self._scope().rows
+                             if c.credential_id == credential_id)
+            key = self._half_open_key(candidate, target, int(time.time()))
+        if guard is not None and key is not None and not guard.recovered(key):
+            handle.probe = guard.try_acquire(key, owner=lifetime)
+            if handle.probe is None:
+                handle.release()
+                return None
+        inflight = self._deps.inflight
+        if inflight is not None:
+            if inflight.blocked(credential_id):
+                handle.release()
+                return None
+            handle.inflight = inflight.acquire(credential_id, owner=lifetime)
+        scope = self._mutable_scope()
+        if scope is not None:
+            scope.attempted.add(credential_id)
+            scope.provider_skipped.discard(credential_id)
+        return handle
+
+    async def _open_execution(self, credential_id: str, data: dict[str, Any],
+                        payload: dict[str, Any], target: ModelTarget,
+                        state: _StreamState, lease: _ExecutionLease) -> _PreparedExecution:
+        provider_id = self._deps.credentials.provider_of(credential_id)
+        iterator = None
+        source = None
+        try:
+            # Everything which can fail before the reader try is protected here.
+            self._debug_prefix(credential_id, provider_id, target.model, payload)
+            effort = self._outbound_effort(provider_id, payload)
+            first, idle = self._effective_timeouts(target.model, effort)
+            transport = max(first, idle)
+            state.input_estimate = _payload_input_estimate(payload)
+            source = self._stream_source(
+                provider_id, data, payload, target.model, credential_id,
+                admission=lease.admission)
+            iterator = source.__aiter__()
+            with (first_event_reset_scope(functools.partial(
+                    self._reset_first_event, state, model=target.model, effort=effort)),
+                  stream_timeout_scope(transport if transport > 0 else None)):
+                reader = _TimedReader(_SourceIterator(iterator, source))
+            return _PreparedExecution(credential_id, data, provider_id, payload,
+                                      effort, reader, lease)
+        except BaseException:
+            try:
+                try:
+                    if iterator is not None:
+                        await aclose_stream(iterator)
+                finally:
+                    if source is not None and source is not iterator:
+                        await aclose_stream(source)
+            finally:
+                lease.release()
+                self._account_queue.notify()
+            raise
+
+    async def _prepare_execution(
+        self, request: ChatRequest, target: ModelTarget, tried: set[str],
+        affinity_id: str | None, state: _StreamState, *, effort_cap: str | None,
+        pinned: tuple[str, dict[str, Any]] | None, prefer_native_tools: bool,
+        record_queue_error: bool = True,
+    ) -> _PreparedExecution | None:
+        scope = self._scope()
+        # Legacy providers/fakes retain the original selection and retry semantics.
+        has_hooks = any(self._supports_admission(c.provider)
+                        for c in scope.all_rows(self._registered(target)))
+        if not has_hooks:
+            if pinned is not None:
+                cid, data = pinned
+                data = self._safe_credential_data(cid)
+                pick = ((cid, data) if data is not None else
+                        await self._pick(target, tried, affinity_id,
+                                         prefer_native_tools=prefer_native_tools))
+            else:
+                pick = await self._pick(target, tried, affinity_id,
+                                        prefer_native_tools=prefer_native_tools)
+            if pick is None:
+                return None
+            cid, data = pick
+            provider_id = self._deps.credentials.provider_of(cid)
+            try:
+                payload = self._execution_payload(request, provider_id, target, effort_cap)
+            except BaseException:
+                self._drop_probe(cid)
+                raise
+            lifetime = RequestLifetime()
+            lease = self._execution_lease(cid, target, lifetime)
+            if lease is None:
+                return None
+            return await self._open_execution(cid, data, payload, target, state, lease)
+
+        allowed = scope.authorized_providers
+        cooldown_waited = False
+        def refresh() -> None:
+            current = self._new_scope(
+                target.model, credential_ids=scope.authorized_ids,
+                credential_models=scope.credential_models,
+                credential_model_policy=scope.credential_model_policy)
+            scope.rows = tuple(c for c in current.rows
+                               if allowed.get(c.credential_id) == c.provider)
+            scope.upstream_models = current.upstream_models
+            scope.credit_rates = current.credit_rates
+
+        async def try_acquire() -> _PreparedExecution | None:
+            nonlocal cooldown_waited
+            refresh()
+            now = int(time.time())
+            eligible = self._selectable(
+                scope.all_rows(self._registered(target)), target, now, scope)
+            eligible = [c for c in eligible if c.credential_id not in tried
+                        or (pinned is not None and c.credential_id == pinned[0])]
+            if pinned is not None:
+                eligible = [c for c in eligible if c.credential_id == pinned[0]]
+            if not eligible:
+                retry_id = None
+                if not cooldown_waited:
+                    cooldown_waited = True
+                    retry_id = await self._wait_short_cooldown(target)
+                if retry_id is None:
+                    raise _NoAdmissionCandidate()
+                scope.clear(retry_id)
+                tried.discard(retry_id)
+                # The same queue callback and absolute deadline cover A4 waiting.
+                # Re-reading does not clear genuine current database cooldowns.
+                return await try_acquire()
+            # Hard pins are never bypassed by admission contention.
+            manual = [c for c in eligible if c.pinned]
+            if manual:
+                eligible = manual
+            rejected: set[str] = set()
+            while eligible:
+                cid = self._choose(eligible, target, rejected, affinity_id, now,
+                                   prefer_native_tools=prefer_native_tools)
+                if cid is None:
+                    break
+                candidate = next(c for c in eligible if c.credential_id == cid)
+                # Resolve native-tool routing before locking sticky waiting to a CID.
+                if (candidate.pinned or (cid == affinity_id
+                        and self._sticky(eligible, tried, affinity_id) == cid)):
+                    eligible = [candidate]
+                data = self._safe_credential_data(cid)
+                if data is None:
+                    self._drop_probe(cid)
+                    tried.add(cid)  # Missing/decrypt-failed credentials, not capacity contention.
+                    eligible = [c for c in eligible if c.credential_id != cid]
+                    continue
+                try:
+                    payload = self._execution_payload(
+                        request, candidate.provider, target, effort_cap)
+                except BaseException:
+                    self._drop_probe(cid)
+                    raise
+                lifetime = RequestLifetime()
+                admission = None
+                lease = None
+                try:
+                    if self._supports_admission(candidate.provider):
+                        admission = await self._deps.providers[candidate.provider].try_admit(
+                            cid, data, lifetime=lifetime)
+                        if admission is None:
+                            lifetime.close()
+                            rejected.add(cid)
+                            eligible = [c for c in eligible if c.credential_id != cid]
+                            continue
+                        admission.add_release_callback(self._account_queue.notify)
+                    lease = self._execution_lease(cid, target, lifetime, admission)
+                    if lease is not None:
+                        return await self._open_execution(cid, data, payload, target, state, lease)
+                except BaseException:
+                    if lease is not None:
+                        lease.release()
+                    if admission is not None:
+                        admission.release()
+                    lifetime.close()
+                    self._drop_probe(cid)
+                    raise
+                eligible = [c for c in eligible if c.credential_id != cid]
+            if all(cid in tried for cid in allowed) and pinned is None:
+                raise _NoAdmissionCandidate()
+            return None
+
+        def wait_hint() -> float | None:
+            waits = [readiness.wait_seconds for c in scope.rows
+                     if (readiness := self._readiness(c)) is not None
+                     and readiness.wait_seconds is not None and readiness.wait_seconds > 0]
+            return min(waits, default=None)
+
+        if scope.admission_deadline is None:
+            scope.admission_deadline = self._clock() + max(
+                0.0, float(live(self._deps.account_admission_timeout_seconds)() or 0))
+        try:
+            return await self._account_queue.acquire(
+                try_acquire, key_id=get_api_key_id(), pool=frozenset(allowed),
+                model=target.model, session_id=resolve_explicit(request.raw),
+                deadline=scope.admission_deadline, wait_hint=wait_hint)
+        except _NoAdmissionCandidate:
+            return None
+        except (AccountQueueFull, AccountQueueTimeout) as error:
+            if record_queue_error:
+                self._deps.record(username=state.username,
+                                  provider=self._attribution_provider(target, "-"),
+                                  credential_id=None, model=target.model, ok=False,
+                                  error_type=error.error_code,
+                                  latency_ms=_elapsed_ms(state.started))
+            state.recorded = True
+            raise
 
     async def _pick(self, target: ModelTarget, tried: set[str],
                     affinity_id: str | None = None, *,
@@ -3040,6 +3351,10 @@ class Executor:
 
     def _candidate_busy(self, candidate: Candidate) -> bool:
         """凭证当前是否有在途请求或 Miora 本地排队延迟（忙碌溢出判据）。"""
+        readiness = self._readiness(candidate)
+        if readiness is not None:
+            return (readiness.running > 0 or readiness.wait_seconds is None
+                    or readiness.wait_seconds > 0)
         if candidate.inflight > 0:
             return True
         if candidate.provider == "miora":
@@ -3234,7 +3549,7 @@ class Executor:
         self, error: UpstreamTurnFailure, credential_id: str, provider_id: str,
         *, allow_rotate: bool,
     ) -> _CreditExhaustedTurn | _ZeroProgressTurnFailure | None:
-        """零输出前置拒单：可疑零余额先复探再判 CREDIT/SOFT；明确可换号拒单直接 SOFT 换号。"""
+        """零输出拒单先核实 CREDIT；明确 refusal 非耗尽时不冷却、不重放。"""
         if not allow_rotate or not isinstance(error, UpstreamIncompleteResponse):
             return None
         if error.may_be_credit_exhausted:
@@ -3242,12 +3557,12 @@ class Executor:
                 self._quota_exhausted(credential_id, provider_id)
                 or await self._probe_quota_now(credential_id, provider_id)
             )
-            return (
-                _CreditExhaustedTurn(provider_id)
-                if exhausted
-                else _ZeroProgressTurnFailure(provider_id)
-            )
-        if error.retryable_before_output:
+            if exhausted:
+                return _CreditExhaustedTurn(provider_id)
+            if error.stop_reason == "refusal":
+                return None
+            return _ZeroProgressTurnFailure(provider_id)
+        if error.retryable_before_output and error.stop_reason != "refusal":
             return _ZeroProgressTurnFailure(provider_id)
         return None
 
@@ -3372,7 +3687,9 @@ class Executor:
             scope = _candidate_scope.get()
             miora_pool = all(candidate.provider == "miora" for candidate in pool)
             # 保留完整候选池：最短等待账号若被半开探测挡住，下轮仍要尝试较慢的健康号。
-            ready = self._miora_ready(pool, tried, affinity_id) if miora_pool else pool
+            ready = (self._account_ready(pool, tried, affinity_id)
+                     if any(self._supports_admission(c.provider) for c in pool)
+                     else self._miora_ready(pool, tried, affinity_id) if miora_pool else pool)
             if miora_pool and any(c.pinned and c.credential_id not in tried for c in ready):
                 credential_id = self._deps.scheduler.select(ready, tried, now)
             elif scope is not None and scope.bound:
@@ -3398,6 +3715,8 @@ class Executor:
                 return credential_id
             candidate = next(c for c in usable
                              if c.credential_id == credential_id)
+            if self._supports_admission(candidate.provider):
+                return credential_id  # Waiting never owns a half-open probe.
             key = self._half_open_key(candidate, target, now)
             if key is None or guard.recovered(key):
                 return credential_id
@@ -3509,15 +3828,23 @@ class Executor:
                                     now, ignore_credit=self._miora_credit_exempt(c))
             and not self._miora_quota_blocked(c)
             and (guard is None or not guard.blocked(c, target.model))
-            and (inflight is None or not inflight.blocked(c.credential_id))
+            and (self._supports_admission(c.provider)
+                 or inflight is None or not inflight.blocked(c.credential_id))
         ]
         if inflight is not None:
             selected = [replace(c, inflight=inflight.count(c.credential_id))
                         for c in selected]
+        selected = [replace(c, inflight=readiness.running)
+                    if (readiness := self._readiness(c)) is not None else c
+                    for c in selected]
         return selected
 
     def _lease(self, credential_id: str) -> None:
         """请求开始：登记一个在途租约（未装配护栏则跳过）。"""
+        scope = _candidate_scope.get()
+        if scope is not None:
+            scope.attempted.add(credential_id)
+            scope.provider_skipped.discard(credential_id)
         if self._deps.inflight is not None:
             self._deps.inflight.acquire(credential_id)
         key = self._pending_probe.pop(credential_id, None)
@@ -3804,6 +4131,7 @@ class _StreamState:
     provider: str = "-"
     credential_id: str | None = None
     affinity_id: str | None = None
+    lease: _ExecutionLease | None = None
     _first_byte_at: float | None = None
     # 已记账标记：断开分支防与正常成功路径重复记账
     recorded: bool = False
@@ -4062,12 +4390,14 @@ def _restricted_summary(error: object) -> str:
     日志。正常输入必然命中前两支（信封事件带 `error_code`，`UpstreamStreamError`
     经 `.event` 取码，HTTP 错误带 `status`），末支只兜住测试桩等无码对象。
     """
-    code = getattr(getattr(error, "event", error), "error_code", None)
-    if code:
+    code = _business_code(getattr(getattr(error, "event", error), "error_code", None))
+    if code is not None:
         return f"code={code}"
     status = getattr(error, "status", None)
     if isinstance(status, int) and status > 0:
-        return f"status={status}"
+        codes = sorted(business_codes(body_text(getattr(error, "body", b""))) & {200108, 200109})
+        suffix = f" business_code={codes[0]}" if codes else ""
+        return f"status={status}{suffix}"
     return f"kind={type(error).__name__}"
 
 
@@ -4232,7 +4562,8 @@ def _failure_type(kind: ErrKind | None, error: Exception | None = None, *,
         return "upstream_incomplete_response"
     if isinstance(error, UpstreamTurnFailure) and error.error_code in (
         "upstream_tool_blocked", "upstream_invalid_tool_response", "upstream_incomplete_response",
-        "upstream_empty_response",
+        "upstream_empty_response", "upstream_access_denied", "upstream_refusal",
+        "account_queue_full", "account_queue_timeout",
     ):
         return error.error_code
     if _is_network_error(error):

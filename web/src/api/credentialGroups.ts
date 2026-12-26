@@ -22,10 +22,12 @@ export function updateCredentialGroup(id: string, payload: {
 }
 
 export function moveCredentialToGroup(
-  id: string, groupId: string | null, expectedGroupIds: string[],
+  id: string, groupId: string | null, expectedGroupIds: string[], signal?: AbortSignal,
 ): Promise<{ ok: boolean }> {
+  if (signal?.aborted) return Promise.reject(signal.reason ?? new DOMException("操作已取消", "AbortError"));
   return request(`/api/credentials/${encodeURIComponent(id)}/group`, {
     method: "PUT", body: JSON.stringify({ group_id: groupId, expected_group_ids: expectedGroupIds }),
+    ...(signal ? { signal } : {}),
   });
 }
 

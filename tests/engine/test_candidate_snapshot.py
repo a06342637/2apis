@@ -447,3 +447,9 @@ def test_recovery_seconds_sees_local_penalty(repo):
         executor._scope().exclude(         # noqa: SLF001
             credential_id, ErrorOutcome(cooling_until=int(time.time()) + 120))
         assert executor._recovery_seconds(target) == pytest.approx(120, abs=5)  # noqa: SLF001
+
+
+@pytest.fixture()
+def repo(memory_repo):
+    """These SQL/snapshot cases do not test disk permissions or file locking."""
+    return memory_repo

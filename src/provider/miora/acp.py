@@ -414,6 +414,7 @@ class AcpConnection:
                                         "Miora ACP 对话未成功结束",
                                         may_be_credit_exhausted=is_refusal,
                                         retryable_before_output=is_refusal,
+                                        stop_reason=label,
                                     )
                         yield frame
                 # GET endTurn 是内容已全部送达的栅栏；POST result 先到也不丢尾帧。

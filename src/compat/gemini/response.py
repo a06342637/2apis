@@ -173,10 +173,15 @@ class GeminiStreamTranslator:
         if self.done_sent:
             return b""
         self.done_sent = True
-        status = {"invalid_request": "INVALID_ARGUMENT",
-                  "no_healthy_credential": "UNAVAILABLE"}.get(code, "INTERNAL")
-        return _frame({"error": {"code": 400 if status == "INVALID_ARGUMENT" else 500,
-                                 "message": message, "status": status}})
+        http_code, status = {
+            "invalid_request": (400, "INVALID_ARGUMENT"),
+            "upstream_access_denied": (403, "PERMISSION_DENIED"),
+            "upstream_refusal": (400, "FAILED_PRECONDITION"),
+            "account_queue_full": (503, "UNAVAILABLE"),
+            "account_queue_timeout": (503, "UNAVAILABLE"),
+            "no_healthy_credential": (500, "UNAVAILABLE"),
+        }.get(code, (500, "INTERNAL"))
+        return _frame({"error": {"code": http_code, "message": message, "status": status}})
 
 
 def completion_to_gemini(completion: dict[str, Any], *,

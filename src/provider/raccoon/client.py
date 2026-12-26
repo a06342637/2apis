@@ -18,13 +18,16 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import parse_qs, urlparse
+from weakref import WeakValueDictionary
 
 import httpx
 
+from ...compat.openai.request import InvalidRequest
 from ...engine.sse import iter_frames
 from ...provider import base
-from ...provider.base import ActivityResult, CheckinResult, ErrKind, Event, Model, Quota
-from ...tasks.pacer import paced
+from ...provider.base import ActivityResult, CheckinResult, ErrKind, Event, EventKind, Model, Quota
+from ...tasks.pacer import Pacer, paced
+from ..admission import DirectLifetime, IdentityCache, Lifetime, ProviderAdmission, Readiness
 from ..http_json import json_or_raise
 from ..lazy_clients import LazyClients
 from . import activity as raccoon_activity
@@ -37,6 +40,7 @@ logger = logging.getLogger(__name__)
 
 #: 上游主机（网页与 API 同域）
 RACCOON_HOST = "https://xiaohuanxiong.com"
+CHAT_QUEUE_TIMEOUT_SECONDS = 60.0
 EP_CHAT = "/api/web/llm/v2/chat/completions"
 EP_MODELS = "/api/web/llm/v2/model_catalog"
 EP_BALANCE = "/api/web/points/v1/balance"
@@ -119,6 +123,13 @@ LOGIN_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
             "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36")
 
 
+def validate_admission_payload(payload: dict) -> None:
+    effort = payload.get("reasoning_effort")
+    if effort is not None and (not isinstance(effort, str)
+                               or effort not in ("low", "medium", "high", "max")):
+        raise InvalidRequest("Raccoon reasoning_effort only supports low / medium / high / max")
+
+
 def prepare_body(payload: dict[str, Any], model: str) -> dict[str, Any]:
     """下游请求体 → 上游请求体：深拷 messages、写死 model、强制 stream。
 
@@ -126,7 +137,10 @@ def prepare_body(payload: dict[str, Any], model: str) -> dict[str, Any]:
     `request.raw`（会话粘性指纹与续写都读它）。非流式由引擎聚合，故 `stream`
     无条件置 true——与其余渠道同口径，少一条分支。
     """
+    validate_admission_payload(payload)
     body = dict(payload)
+    if body.get("reasoning_effort") is None:
+        body.pop("reasoning_effort", None)
     messages = copy.deepcopy(payload.get("messages"))
     base.normalize_developer_role(messages)
     if isinstance(messages, list):
@@ -231,6 +245,13 @@ class UpstreamProtocolViolation(base.UpstreamProtocolViolation):
     """上游返回了本渠道约定之外的东西（模型回显不一致等）。"""
 
 
+class RaccoonQueueTimeout(UpstreamProtocolViolation):
+    """Local waiting is not an upstream credential failure."""
+
+    error_code = "local_queue_timeout"
+    summary = "Raccoon local queue timed out"
+
+
 class LoginRejected(base.UpstreamReloginRequired):
     """密码登录被上游拒绝（账号密码错 / 格式不符）。
 
@@ -317,10 +338,24 @@ class RaccoonClient(LazyClients):
         ) as response:
             if response.status_code >= 400:
                 raw = _annotate_waf_403(response, await base.read_body_bounded(response))
+                if response.status_code == 403 and raccoon_events.is_access_denied_body(raw):
+                    raise base.UpstreamAccessDenied(
+                        "raccoon HTTP 403 business code 200114",
+                        public="upstream denied access; no automatic replay performed")
                 raise UpstreamHTTPError(response.status_code, raw,
-                                        **base.retry_hints(response.headers))
+                                        **base.retry_hints(response.headers, body=raw))
             async for frame in iter_frames(response.aiter_bytes()):
                 for event in raccoon_events.parse_frame(frame):
+                    if event.kind is EventKind.ERROR:
+                        if response.status_code == 200 and raccoon_events.is_access_denied_code(
+                                event.error_code):
+                            raise base.UpstreamAccessDenied(
+                                "raccoon SSE business code 200114",
+                                public="upstream denied access; no automatic replay performed")
+                        hints = base.retry_hints(response.headers)
+                        if hints["retry_at"] is not None:
+                            event.retry_at = hints["retry_at"]
+                            event.retry_after_seconds = hints["retry_after_seconds"]
                     echoed = event.model
                     if isinstance(echoed, str) and echoed.strip() \
                             and echoed.strip().lower() != expected:
@@ -904,6 +939,96 @@ class RaccoonProvider:
     # 最近一次目录里的模型（小写）；用于发请求前的廉价校验。空集表示还没拉过
     # 目录，放行（真实保护靠上游回显的 `model`）。`init=False` 让它不参与构造。
     known_models: set[str] = field(default_factory=set, init=False)
+    _identity_cache: IdentityCache = field(default_factory=IdentityCache, init=False)
+    _admissions: WeakValueDictionary[int, ProviderAdmission] = field(
+        default_factory=WeakValueDictionary, init=False,
+    )
+
+    def invalidate_readiness(self, credential_id: str) -> None:
+        self._identity_cache.invalidate(credential_id)
+
+    def readiness_for(self, credential_id: str,
+                      load_data: Callable[[str], dict | None]) -> Readiness:
+        key = self._identity_cache.get(credential_id)
+        if key is None:
+            data = load_data(credential_id)
+            if data is None:
+                return Readiness("", 0, None, "credential_missing")
+            key = self.credential_from(data).uid or "raccoon"
+            self._identity_cache.put(credential_id, key)
+        running = self.pacer.running(key) if isinstance(self.pacer, Pacer) else 0
+        wait = self.pacer.minimum_wait(key) if isinstance(self.pacer, Pacer) else 0.0
+        return Readiness(key, running, wait, "capacity_busy" if wait is None else "", key)
+
+    def validate_admission_payload(self, payload: dict) -> None:
+        validate_admission_payload(payload)
+
+    async def try_admit(self, credential_id: str, credential_data: dict, *,
+                        lifetime: Lifetime) -> ProviderAdmission | None:
+        if lifetime.closed:
+            return None
+        credential = self.credential_from(credential_data)
+        if not credential.access_token:
+            raise UpstreamProtocolViolation("raccoon credential missing token")
+        key = credential.uid or "raccoon"
+        self._identity_cache.put(credential_id, key)
+        lease = self.pacer.try_acquire(key) if isinstance(self.pacer, Pacer) else None
+        if isinstance(self.pacer, Pacer) and lease is None:
+            return None
+        admission: ProviderAdmission | None = None
+        registry = self._admissions
+        try:
+            admission = ProviderAdmission(self.id, key, credential_data, lifetime)
+            if lease is not None:
+                admission.add_gate(lease.release)
+            admission_key = id(admission)
+            registry[admission_key] = admission
+            admission.add_gate(lambda: registry.pop(admission_key, None))
+            return admission
+        except BaseException:
+            # The executor does not own a handle until this transaction returns successfully.
+            if admission is not None:
+                admission.release()
+                registry.pop(id(admission), None)
+            if lease is not None:
+                lease.release()
+            raise
+
+    async def stream_chat_admitted(self, admission: ProviderAdmission, payload: dict,
+                                   model: str) -> AsyncIterator[Event]:
+        if (not isinstance(admission, ProviderAdmission)
+                or self._admissions.get(id(admission)) is not admission
+                or admission.provider_id != self.id):
+            raise ValueError("Raccoon admission does not belong to this provider")
+        admission.claim()
+        try:
+            credential = self.credential_from(admission.credential_data)
+            if (credential.uid or "raccoon") != admission.capacity_key:
+                raise ValueError("Raccoon admission credential identity changed")
+            self.validate_admission_payload(payload)
+            self._validate_chat_credential(credential, model)
+            device_id = raccoon_credential.derive_device_id(credential.uid)
+            stream_started = time.monotonic()
+            first_logged = False
+            async with contextlib.aclosing(self.client.stream_chat(
+                    payload, model, credential.access_token, device_id=device_id)) as stream:
+                async for event in stream:
+                    if not first_logged:
+                        first_logged = True
+                        logger.info(
+                            "raccoon stream_chat timing model=%s upstream_ttfb_ms=%d",
+                            model, int((time.monotonic() - stream_started) * 1000),
+                        )
+                    yield event
+        finally:
+            admission.finish_stream()
+
+    def _validate_chat_credential(self, credential: RaccoonCredential, model: str) -> None:
+        if not credential.access_token:
+            raise UpstreamProtocolViolation("raccoon credential missing token")
+        if self.known_models and model.strip().lower() not in self.known_models:
+            raise UpstreamHTTPError(
+                404, b'{"error":{"message":"model not found in raccoon catalog"}}')
 
     def _renew_endpoint_url(self) -> str:
         raw = self.renew_endpoint() if callable(self.renew_endpoint) else self.renew_endpoint
@@ -1314,14 +1439,28 @@ class RaccoonProvider:
 
     async def stream_chat(self, credential_data: dict, payload: dict,
                           model: str) -> AsyncIterator[Event]:
+        self.validate_admission_payload(payload)
         credential = RaccoonCredential.from_dict(credential_data)
-        if not credential.access_token:
-            raise UpstreamProtocolViolation("raccoon credential missing token")
-        if self.known_models and model.strip().lower() not in self.known_models:
-            # 目录里没有的模型：上游会静默回落默认模型并 200。这里按「模型不存在」
-            # 处理（400/INVALID），不进上游也不冷却凭证。
-            raise UpstreamHTTPError(
-                404, b'{"error":{"message":"model not found in raccoon catalog"}}')
+        self._validate_chat_credential(credential, model)
+        if self.pacer is None or isinstance(self.pacer, Pacer):
+            try:
+                async with asyncio.timeout(CHAT_QUEUE_TIMEOUT_SECONDS):
+                    lifetime = DirectLifetime()
+                    while (admission := await self.try_admit("", credential_data,
+                                                            lifetime=lifetime)) is None:
+                        await self.pacer.wait_change(0.05)
+            except TimeoutError as error:
+                raise RaccoonQueueTimeout("Raccoon local queue timed out") from error
+            try:
+                async with contextlib.aclosing(
+                    self.stream_chat_admitted(admission, payload, model)
+                ) as stream:
+                    async for event in stream:
+                        yield event
+            finally:
+                admission.release()
+            return
+        # Old fake pacers only implement wait_turn/release; production uses try_admit.
         key = credential.uid or "raccoon"
         device_id = raccoon_credential.derive_device_id(credential.uid)
         wait_started = time.monotonic()
@@ -1329,16 +1468,18 @@ class RaccoonProvider:
             pacer_wait_ms = int((time.monotonic() - wait_started) * 1000)
             stream_started = time.monotonic()
             first_logged = False
-            async for event in self.client.stream_chat(
-                    payload, model, credential.access_token, device_id=device_id):
-                if not first_logged:
-                    first_logged = True
-                    upstream_ttfb_ms = int((time.monotonic() - stream_started) * 1000)
-                    logger.info(
-                        "raccoon stream_chat timing model=%s pacer_wait_ms=%d upstream_ttfb_ms=%d",
-                        model, pacer_wait_ms, upstream_ttfb_ms,
-                    )
-                yield event
+            async with contextlib.aclosing(self.client.stream_chat(
+                    payload, model, credential.access_token, device_id=device_id)) as stream:
+                async for event in stream:
+                    if not first_logged:
+                        first_logged = True
+                        upstream_ttfb_ms = int((time.monotonic() - stream_started) * 1000)
+                        logger.info(
+                            "raccoon stream_chat timing model=%s "
+                            "pacer_wait_ms=%d upstream_ttfb_ms=%d",
+                            model, pacer_wait_ms, upstream_ttfb_ms,
+                        )
+                    yield event
 
     async def aclose(self) -> None:
         await self.client.aclose()
