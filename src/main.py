@@ -154,7 +154,11 @@ from .provider.qoder.auth import QoderOAuth
 from .provider.qoder.client import QoderClient
 from .provider.qoder.events import detect_realm_from_domain
 from .provider.raccoon.client import RaccoonClient, RaccoonProvider
-from .provider.raccoon.proxy_service import RaccoonProxyService, RaccoonProxyStore
+from .provider.raccoon.proxy_service import (
+    MAINTENANCE_INTERVAL,
+    RaccoonProxyService,
+    RaccoonProxyStore,
+)
 from .provider.trae.client import TraeClient, TraeProvider
 from .provider.zen.client import ZenClient, ZenProvider
 from .remote_backup.config import Store as RemoteBackupStore
@@ -460,6 +464,31 @@ def _restore_model_list(services) -> None:
         models.restore_model_catalog(services)
     except Exception as error:  # noqa: BLE001 - 恢复失败不阻断服务
         logger.warning("恢复落盘模型目录失败: %s", error)
+
+
+async def _maintain_raccoon_proxy(service: RaccoonProxyService) -> None:
+    """唯一 lifespan-owned SSH 维护者；不在聊天事件循环里连接或探测上游。"""
+    while True:
+        await asyncio.sleep(MAINTENANCE_INTERVAL)
+        await asyncio.to_thread(service.maintain)
+
+
+@asynccontextmanager
+async def _raccoon_proxy_lifespan(service: RaccoonProxyService):
+    worker = None
+    try:
+        await asyncio.to_thread(service.start)
+        worker = asyncio.create_task(_maintain_raccoon_proxy(service), name="raccoon:ssh-maintain")
+        yield
+    finally:
+        service.begin_close()
+        try:
+            if worker is not None:
+                worker.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await worker
+        finally:
+            await asyncio.to_thread(service.stop)
 
 
 def build_app(settings: Settings | None = None, *, providers: dict | None = None,
@@ -917,7 +946,7 @@ def build_app(settings: Settings | None = None, *, providers: dict | None = None
             probe_worker.add_done_callback(lambda done: _forget_task(done, pending))
 
     @asynccontextmanager
-    async def lifespan(app_: FastAPI):
+    async def services_lifespan(app_: FastAPI):
         services_ = app_.state.services
         # 落盘目录回灌（同步、零上游请求）：别名表立刻可用，扁平名请求马上就能
         # 把候选收窄到真正持有该模型的渠道。放在最前面（runner 与预热之前）——
@@ -925,7 +954,6 @@ def build_app(settings: Settings | None = None, *, providers: dict | None = None
         # 真实打一轮不认该模型的上游（CodeBuddy 11102 / TRAE 4001）。
         # 读取失败只丢缓存，见 model_catalog。
         _restore_model_list(services_)
-        await asyncio.to_thread(raccoon_proxy.start)
 
         async def _refresh_channel_models() -> dict[str, int]:
             """后台兜底刷新渠道模型列表一轮。
@@ -1039,6 +1067,7 @@ def build_app(settings: Settings | None = None, *, providers: dict | None = None
         try:
             yield
         finally:
+            raccoon_proxy.begin_close()
             # 不等启动维护扫完 500 个账号；只等已经发出的 token 轮转安全落库。
             # 先取消并收尾 start，再 stop，避免它在 stop 之后才创建周期循环。
             start_task = app_.state.task_runner_start_task
@@ -1090,7 +1119,6 @@ def build_app(settings: Settings | None = None, *, providers: dict | None = None
                 closer = getattr(oauth, "aclose", None)
                 if callable(closer):
                     await closer()
-            await asyncio.to_thread(raccoon_proxy.stop)
             # 摘掉日志缓冲处理器：否则已关闭的 app 实例仍被 root 引用，
             # 反复建 app 的测试里每条日志会写进多个死实例。
             detach_root_handler(log_buffer)
@@ -1107,6 +1135,11 @@ def build_app(settings: Settings | None = None, *, providers: dict | None = None
             compress_stats.flush()
             read_pool.close()
             db.close()
+
+    @asynccontextmanager
+    async def lifespan(app_: FastAPI):
+        async with _raccoon_proxy_lifespan(raccoon_proxy), services_lifespan(app_):
+            yield
 
     app = FastAPI(title="Neon2API", version=app_version(), lifespan=lifespan,
                   # API 结构不对外暴露：匿名可拉全量端点清单等于送侦察图。

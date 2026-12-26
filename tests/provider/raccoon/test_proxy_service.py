@@ -513,6 +513,11 @@ def test_raccoon_proxy_service_lifecycle_and_lazy_clients_override(tmp_path):
                 raise RaccoonProxyError("SSH 认证失败")
             self.local_port = 45123
 
+        def repair(self):
+            if tunnel_fail[0]:
+                raise RaccoonProxyError("SSH 认证失败")
+            tunnel_alive[0] = True
+
         def close(self):
             self.local_port = None
 
@@ -554,10 +559,11 @@ def test_raccoon_proxy_service_lifecycle_and_lazy_clients_override(tmp_path):
     assert svc.effective_proxy() == "socks5h://127.0.0.1:45123"
     assert svc.override_proxy() == "socks5h://127.0.0.1:45123"
 
-    # Lazy restart when tunnel drops
+    # Getter does not reconnect when the transport drops; maintenance owns repair.
     tunnel_alive[0] = False
     assert svc.effective_proxy() == "socks5h://127.0.0.1:45123"
-    tunnel_alive[0] = True
+    svc.maintain()
+    assert tunnel_alive[0] is True
     assert svc.override_proxy() == "socks5h://127.0.0.1:45123"
 
     # Save SSH failing rolls back cleanly to previous config
@@ -566,11 +572,11 @@ def test_raccoon_proxy_service_lifecycle_and_lazy_clients_override(tmp_path):
         svc.save({"mode": "ssh", "ssh_host": "9.9.9.9", "ssh_password": "bad"})
     assert svc.status()["config"]["ssh_host"] == "10.0.0.1"
 
-    # Startup with broken persisted SSH does not crash
+    # Failed repair keeps the existing local listener: never silently falls back.
     svc.start()
     assert "认证失败" in svc.status()["runtime"]["last_error"]
-    assert svc.effective_proxy() is None
-    assert svc.override_proxy() is None
+    assert svc.effective_proxy() == "socks5h://127.0.0.1:45123"
+    assert svc.override_proxy() == "socks5h://127.0.0.1:45123"
 
     # Test connectivity: off, http, ssh success, ssh error
     tunnel_fail[0] = False
