@@ -1,5 +1,12 @@
 # Neon2API 设计文档
 
+## v0.1.83：Miora 文本工具提案参数表示兼容
+
+- 文本桥接中嵌套 `function.arguments` 允许字符串或 JSON 对象，均进入既有 `_decode_arguments`、函数白名单、choice、parallel 与 schema 校验；客户端出站仍是 JSON 字符串，网关相关 ID / index 保持自建。
+- 不接受数组 / null / 标量、不放宽 root 或 nested function 字段、不填充任意参数，不改变原生 ACP 通知或权限 ACK、refusal、真实冷却与身份 / Key / 分组边界。
+- 三种表示（flat-object / nested-string / nested-object）做等价性与安全负例；真实 MioraClient 2 / 53 工具离线交接应一轮成功，不因对象表示触发第二轮格式纠正。保留同回合确认拒绝后合法 caller 提案，原生执行输出不转成客户端调用。
+- 无 schema / 依赖 / Docker 配置变更。对应 SHA 全量 CI、正式镜像及服务重启健康分别验收；此补丁不宣称上游 refusal 主因已解决，也不以新增接受格式规避权限或内容拒绝。
+
 ## v0.1.82：小浣熊启动节流、单调冷却与 Miora 有界恢复
 
 - **单调冷却合并**：账号／模型 `save_error` 在原事务中读取当前状态并保留最大期限；活跃上游来源不被本地弱错误清弱，活跃 restricted 的计数不被迟到成功或短错误重置。模型活跃 concurrency 同轮迟到响应不提高 hits；只在真实到期后 240 秒命中链内升级，保留不同账号 burst 保护。没有新增 schema 或伪造官方恢复时刻。单行模型冷却合并不同原因时保留最大期限并优先保留不可被成功收尾清掉的活跃上游来源；这是保守保护，不代表官方增加了新 TTL。

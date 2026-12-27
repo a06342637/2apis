@@ -159,7 +159,7 @@ def test_diagnostic_type_is_finite(value, expected):
     ({"name": "SECRET"}, "inline_name_or_type"), ({"name": "read"}, "inline_arguments"),
     ({"type": "function", "function": {}, "SECRET-extra": 1}, "nested_outer_fields_or_type"),
     ({"type": "function", "function": {}}, "nested_function_fields"),
-    ({"type": "function", "function": {"name": "read", "arguments": {"SECRET": 1}}},
+    ({"type": "function", "function": {"name": "read", "arguments": [{"SECRET": 1}]}},
      "nested_arguments_type"),
 ])
 def test_invalid_call_shape_diagnostics_do_not_widen_acceptance_or_leak(caplog, call, reason):
