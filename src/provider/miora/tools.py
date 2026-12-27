@@ -820,7 +820,9 @@ def _client_call_fields(
     if not isinstance(function, dict) or set(function) != {"name", "arguments"}:
         raise _call_shape_error("nested_function_fields", call)
     arguments = function["arguments"]
-    if not isinstance(arguments, str):
+    # Text-bridge proposals may encode the same JSON object directly or as a string.
+    # Both still pass declared-name/choice/schema checks; native ACP events are not decoded here.
+    if not isinstance(arguments, (str, dict)):
         raise _call_shape_error("nested_arguments_type", call)
     return _normalize_declared_name(function["name"], aliases), _decode_arguments(arguments)
 

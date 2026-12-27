@@ -74,7 +74,7 @@
 
 ### 方式一：Docker Compose（推荐）
 
-支持 Linux AMD64 / ARM64。镜像示例跟随当前源码版本（`docker pull ghcr.io/a06342637/2apis:v0.1.82`），仅在对应镜像发布后可拉取；尚未发布的源码请使用下文的本地构建方式。
+支持 Linux AMD64 / ARM64。镜像示例跟随当前源码版本（`docker pull ghcr.io/a06342637/2apis:v0.1.83`），仅在对应镜像发布后可拉取；尚未发布的源码请使用下文的本地构建方式。
 
 ```bash
 cat > .env <<'EOF'
@@ -183,6 +183,12 @@ Miora 沙箱准备阶段若明确返回 `FailedOperation.RequestInProgress` 且�
 
 - **API Key 渠道绑定升级为多选白名单**：`provider_binding` 支持逗号分隔多选渠道（空串 = 自动/全部渠道），保留已选顺序并去重，同时全链路兼容既有账号绑定（`credential_ids`）、正式分组绑定（`group_ids`）、`/v1/models`、`/v1/user/balance`、`/v1/tools/*`、Miora 预检与文生图/视频媒体服务。
 - **新增 Key 级模型别名（`api_keys.model_aliases`，Schema 51 → 52）**：语法与全局 `MODEL_ALIASES` 一致（`对外名=模型@渠道;…`），保存时严格校验段语法与目标模型存在性；请求入口按鉴权快照改写，优先级高于全局别名且不绕过模型白名单与渠道白名单。
+
+### v0.1.83：Miora 嵌套工具参数对象兼容
+
+- **修复合法等价提案被误拒绝**：文本工具桥接的 `function.arguments` 现在可为 JSON 对象或 JSON 字符串，和原有平铺对象统一走声明函数、参数 schema、tool choice 与并行限制；出站参数仍序列化为 JSON 字符串，相关 ID / index 仍由网关生成。
+- **不放宽权限或未知结构**：数组、null、标量、未声明函数、额外信封字段、缺失必填参数或类型不符仍拒绝。原生 ACP 工具事件不进入此解码路径，原生输出与审批拒绝仍严格拦截，refusal 不重放，不减少工具集或降低 effort。
+- **验收范围**：增加三种参数表示等价、非法类型与 schema、choice / parallel、真实 MioraClient 53 工具首轮交接及 native / refusal 边界回归。修复的是已证实的格式兼容缺口，不承诺所有上游 refusal 或 53 工具请求已恢复。
 
 ### v0.1.82：小浣熊限流保护、冷却合并与 Miora 有界恢复
 

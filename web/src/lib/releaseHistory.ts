@@ -9,6 +9,14 @@ export type ReleaseNote = {
 // Add one entry for every Neon2API release. Grouping and ordering are derived from the version.
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: "0.1.83", title: "Miora 嵌套工具参数对象兼容",
+    categories: ["Miora", "工具兼容", "安全边界"],
+    changes: [
+      "文本工具提案的嵌套 function.arguments 对象与 JSON 字符串统一走既有函数白名单、参数 schema、choice 和并行校验；客户端出站仍为 JSON 字符串。",
+      "增加等价参数与 53 工具首轮交接回归；保留原生工具、权限与 refusal 保护，不接收未知函数或非法参数，不宣称上游拒绝全部恢复。",
+    ],
+  },
+  {
     version: "0.1.82", title: "小浣熊启动节流、冷却合并与 Miora 有界恢复",
     categories: ["小浣熊", "Miora", "稳定性", "诊断"],
     changes: [

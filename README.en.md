@@ -1,4 +1,9 @@
-# 2apis · v0.1.82
+# 2apis · v0.1.83
+
+## v0.1.83: equivalent nested tool arguments
+
+Miora text-bridge proposals may use an object or JSON string for nested `function.arguments`. Both follow the existing declared-function, schema, choice and parallel checks, and downstream arguments remain JSON strings with gateway-owned correlation IDs. Invalid types and envelopes remain rejected. Native ACP execution, permission boundaries and terminal refusals are unchanged; this fixes a proven representation mismatch, not every upstream refusal.
+
 
 ## v0.1.82: bounded provider recovery and monotonic cooldowns
 
