@@ -9,6 +9,15 @@ export type ReleaseNote = {
 // Add one entry for every Neon2API release. Grouping and ordering are derived from the version.
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: "0.1.86", title: "Miora 可空输出预算回退与 ACP 脱敏诊断",
+    categories: ["Miora", "兼容性", "诊断"],
+    changes: [
+      "非空 max_completion_tokens 优先，否则回退 max_tokens；两者均为空或缺失时不生成预算提示，显式零值仍拒绝。保留消息次数和顺序，输出预算不保证硬截断。",
+      "默认关闭、按单 Key 启用的请求结构与 ACP 终态诊断，仅记录脱敏后的结构、阶段和固定错误分类，不记录消息正文、工具定义或凭据。",
+      "明确拒绝仍终止本轮、不自动重放；新增诊断不改变响应、异常、取消或重试行为，不宣称已解决首次拒绝。",
+    ],
+  },
+  {
     version: "0.1.85", title: "小浣熊账号临时隔离与出口诊断",
     categories: ["小浣熊", "稳定性", "诊断"],
     changes: [

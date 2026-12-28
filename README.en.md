@@ -1,4 +1,10 @@
-# 2apis · v0.1.85
+# 2apis · v0.1.86
+
+## v0.1.86 Miora nullable output budget and redacted ACP diagnostics
+
+Miora prefers non-null `max_completion_tokens` and falls back to `max_tokens`. If both are null or absent, no budget hint is sent; explicit zero remains invalid. Message count and order are preserved, and the ACP text hint is not a hard output cap.
+
+Optional, per-key request-shape and ACP stage/terminal diagnostics are disabled by default and selected through `MIORA_DIAGNOSTIC_KEY_ID`. They record redacted structure, allowlisted labels, presence flags and bounded integer error codes rather than message bodies, tool definitions, identifiers, credentials or metadata contents. Explicit refusals still terminate without replay. Diagnostics do not change refusal, response, error, cancellation or retry behavior, and are not evidence that the initial upstream refusal is resolved.
 
 ## v0.1.85 Raccoon isolation and egress diagnostics
 

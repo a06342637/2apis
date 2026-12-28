@@ -74,7 +74,7 @@
 
 ### 方式一：Docker Compose（推荐）
 
-支持 Linux AMD64 / ARM64。镜像示例跟随当前源码版本（`docker pull ghcr.io/a06342637/2apis:v0.1.85`），仅在对应镜像发布后可拉取；尚未发布的源码请使用下文的本地构建方式。
+支持 Linux AMD64 / ARM64。镜像示例跟随当前源码版本（`docker pull ghcr.io/a06342637/2apis:v0.1.86`），仅在对应镜像发布后可拉取；尚未发布的源码请使用下文的本地构建方式。
 
 ```bash
 cat > .env <<'EOF'
@@ -193,6 +193,12 @@ Miora 沙箱准备阶段若明确返回 `FailedOperation.RequestInProgress` 且�
 
 - **API Key 渠道绑定升级为多选白名单**：`provider_binding` 支持逗号分隔多选渠道（空串 = 自动/全部渠道），保留已选顺序并去重，同时全链路兼容既有账号绑定（`credential_ids`）、正式分组绑定（`group_ids`）、`/v1/models`、`/v1/user/balance`、`/v1/tools/*`、Miora 预检与文生图/视频媒体服务。
 - **新增 Key 级模型别名（`api_keys.model_aliases`，Schema 51 → 52）**：语法与全局 `MODEL_ALIASES` 一致（`对外名=模型@渠道;…`），保存时严格校验段语法与目标模型存在性；请求入口按鉴权快照改写，优先级高于全局别名且不绕过模型白名单与渠道白名单。
+
+### v0.1.86 Miora 可空输出预算回退与 ACP 脱敏诊断
+
+- Miora 的 OpenAI 兼容输出预算优先使用非空的 `max_completion_tokens`，否则回退 `max_tokens`。两者均为空或缺失时不生成预算提示；显式零值仍拒绝，保留客户端消息次数与顺序，预算提示不保证硬截断。
+- 默认关闭的单 Key 请求结构与 ACP 阶段、终态诊断通过 `MIORA_DIAGNOSTIC_KEY_ID` 启用，具体配置见上文「Miora 请求对照（可选）」。仅记录脱敏结构、固定分类、存在标记及有界整数错误码，不记录消息正文、工具定义、标识符、凭据或元数据内容。
+- 明确 refusal 仍终止本轮、不自动重放；ACP 诊断不改变拒绝、异常、取消、正常响应或重试行为，不代表首次上游拒绝已经解决。
 
 ### v0.1.85 小浣熊账号临时隔离与出口诊断
 
