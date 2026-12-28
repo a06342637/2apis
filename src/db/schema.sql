@@ -64,6 +64,9 @@ CREATE TABLE IF NOT EXISTS credentials (
     -- 上游点名的恢复时刻属于「等一会就好」，人工 revive 不该顺手解掉。
     -- NULL = 无冷却或老库未回填（按「本地冷却」处理，revive 照旧清除）。
     cooling_kind     TEXT,
+    raccoon_denials  INTEGER NOT NULL DEFAULT 0,  -- 200114 拒绝轮次，独立于风控计数
+    raccoon_last_ok  INTEGER,                     -- 最近成功对话时间
+    raccoon_last_edge INTEGER,                    -- 最近确认的出口拦截时间
     err_count        INTEGER NOT NULL DEFAULT 0,
     quota_remaining  REAL,
     quota_total      REAL,

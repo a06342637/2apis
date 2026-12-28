@@ -23,6 +23,7 @@ from ..engine.scheduler import (
     Candidate,
     ErrorOutcome,
     ModelCooldown,
+    clamp_retry_at,
     expiring_credits,
     expiry_windows,
 )
@@ -760,6 +761,42 @@ class CredentialRepository:
                     detail=f"渠道级冷却至 {until}（整批同源账号被上游风控限制）")
         return cursor.rowcount
 
+    def note_raccoon_edge(self, credential_id: str) -> None:
+        """A shared egress failure must not penalize the credential."""
+        with self._db.transaction() as conn:
+            conn.execute("UPDATE credentials SET raccoon_last_edge = ? "
+                         "WHERE id = ? AND provider = 'raccoon'", (_now(None), credential_id))
+
+    def note_raccoon_denial(self, credential_id: str, retry_at: int | None) -> None:
+        """Coalesce concurrent 200114 responses without disturbing other penalties."""
+        with self._db.transaction() as conn:
+            now = _now(None)
+            row = conn.execute(
+                "SELECT cooling_until, cooling_kind, raccoon_denials FROM credentials "
+                "WHERE id = ? AND provider = 'raccoon'", (credential_id,)).fetchone()
+            if row is None:
+                return
+            previous = row["cooling_until"] or 0
+            active = previous > now
+            count = row["raccoon_denials"]
+            if active and count:
+                until, _ = clamp_retry_at(retry_at, now, previous - now)
+                if until == previous:
+                    return
+            else:
+                delay = min(1800, 300 * 2 ** min(count, 3))
+                until, _ = clamp_retry_at(retry_at, now, delay)
+                count += 1
+            # Do not erase an active risk/credit deadline or its attribution.
+            kind = row["cooling_kind"] if active else "raccoon_200114"
+            until = max(previous, until)
+            conn.execute(
+                "UPDATE credentials SET cooling_until=?, cooling_kind=?, raccoon_denials=? "
+                "WHERE id=?", (until, kind, count, credential_id))
+            _record_credential_event(
+                conn, credential_id, "cooldown_start", reason="raccoon_200114",
+                detail=f"模型服务受限 200114，第 {count} 轮，账号冷却至 {until}", now=now)
+
     def save_success(self, credential_id: str, *, model: str | None = None) -> None:
         """成功：清账号级错误累计；`model` 命中负缓存条目时一并清除。
 
@@ -767,6 +804,11 @@ class CredentialRepository:
         不代表限流已解除；只有 11102 负缓存（reason 以 blocked 标记）才清。
         """
         with self._db.transaction() as conn:
+            now = _now(None)
+            conn.execute(
+                "UPDATE credentials SET raccoon_last_ok = ?, raccoon_denials = "
+                "CASE WHEN cooling_until > ? THEN raccoon_denials ELSE 0 END "
+                "WHERE id = ? AND provider = 'raccoon'", (now, now, credential_id))
             # 并发成功收尾不代表风控解除，不能擦掉活跃 restricted 的退避层级。
             conn.execute(
                 "UPDATE credentials SET err_count = 0 WHERE id = ? AND NOT "
@@ -1241,7 +1283,7 @@ class CredentialRepository:
         """
         rows = self._db.connect().execute(
             "SELECT id, provider, health, cooling_until, cooling_kind, disabled, enabled, "
-            "err_count, pinned, "
+            "err_count, pinned, raccoon_denials, "
             "quota_remaining, quota_cycle_end, quota_expiry_ladder, routing_weight, "
             "allowed_models, token_expires_at, data_enc "
             "FROM credentials").fetchall()
@@ -1274,7 +1316,7 @@ class CredentialRepository:
                 Candidate(
                     credential_id=row["id"], provider=row["provider"], health=row["health"],
                     cooling_until=row["cooling_until"], disabled=bool(row["disabled"]),
-                    cooling_kind=row["cooling_kind"],
+                    cooling_kind=row["cooling_kind"], raccoon_denials=row["raccoon_denials"],
                     enabled=bool(row["enabled"]), err_count=row["err_count"],
                     pinned=bool(row["pinned"]), cycle_end=row["quota_cycle_end"],
                     quota_remaining=row["quota_remaining"],
@@ -1452,7 +1494,7 @@ class CredentialRepository:
             "created_at, added_by, "
             "quota_expiry_ladder, quota_packages, quota_detail, data_enc, "
             "web_cookie_state, routing_weight, login_secret, has_refresh_token, "
-            "miora_exhausted_at, "
+            "miora_exhausted_at, raccoon_denials, raccoon_last_ok, raccoon_last_edge, "
             "checkin_paused, token_expires_at, token_issued_at, "
             # 编辑版本号 + 账号级模型白名单：管理台编辑对话框据此带
             # `expected_updated_at`（冲突检测）并回显 glob 列表。

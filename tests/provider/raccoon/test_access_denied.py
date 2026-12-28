@@ -307,3 +307,63 @@ async def test_provider_access_denied_keeps_credential_and_does_not_replay(with_
     assert [event.content for event in seen] == (["partial"] if with_output else [])
     assert calls == ["/api/web/llm/v2/chat/completions"]
     assert credential == {"access_token": "token", "uid": "u", "nickname": "unchanged"}
+
+
+async def test_edge_block_is_distinct_from_account_denial():
+    from src.provider.raccoon.client import EdgeBlocked
+
+    def handler(_request):
+        return httpx.Response(403, headers={"x-tt-system-error": "3"}, text="private")
+
+    with pytest.raises(EdgeBlocked) as caught:
+        [event async for event in client(handler).stream_chat({"messages": []}, "m", "t")]
+    assert caught.value.status_code == 403
+    assert caught.value.error_code == "upstream_edge_blocked"
+    assert "private" not in caught.value.public_message
+
+
+async def test_denial_retains_retry_after(monkeypatch):
+    from src.provider.raccoon.client import ModelServiceDenied
+
+    monkeypatch.setattr("src.provider.raccoon.client.time.time", lambda: NOW)
+
+    def handler(_request):
+        return httpx.Response(403, headers={"Retry-After": "900"}, json={"code": 200114})
+
+    with pytest.raises(ModelServiceDenied) as caught:
+        [event async for event in client(handler).stream_chat({"messages": []}, "m", "t")]
+    assert caught.value.retry_at == NOW + 900
+
+
+@pytest.mark.parametrize("body,expected", [
+    (b"not json", None), (b"[]", None), (b'{"resetAt":1}', None),
+    (b'{"resetAt":1700000000000}', None), (b'{"resetAt":true}', None),
+    (b'{"resetAt":17000000000000}', None),
+    (b'{"resetAt":1700000120}', NOW + 120),
+    (b'{"error":{"reset_at":1700000120001}}', NOW + 121),
+])
+def test_raccoon_reset_epochs(monkeypatch, body, expected):
+    monkeypatch.setattr(raccoon_events.time, "time", lambda: NOW)
+    assert UpstreamHTTPError(429, body).retry_at == expected
+    assert UpstreamHTTPError(429, body, retry_at=NOW + 30).retry_at == NOW + 30
+
+
+async def test_sse_reset_epoch(monkeypatch):
+    monkeypatch.setattr(raccoon_events.time, "time", lambda: NOW)
+
+    def handler(_request):
+        return httpx.Response(200, text=sse_text_done({
+            "error": {"code": "user_model_rate_limited", "resetAt": NOW + 90},
+        }))
+
+    events = [event async for event in client(handler).stream_chat({"messages": []}, "m", "t")]
+    assert events[0].retry_at == NOW + 90
+
+
+async def test_risk_control_takes_precedence_over_edge_header():
+    def handler(_request):
+        return httpx.Response(403, headers={"x-tt-system-error": "3"}, json={"code": 200109})
+
+    with pytest.raises(UpstreamHTTPError) as caught:
+        [event async for event in client(handler).stream_chat({"messages": []}, "m", "t")]
+    assert caught.value.kind() is base.ErrKind.RESTRICTED

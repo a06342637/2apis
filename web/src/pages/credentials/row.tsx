@@ -269,6 +269,28 @@ export function Row({
           {state === "cooling" && (
             <div className="text-xs text-muted-foreground">{formatDuration(cooldown)}</div>
           )}
+          {credential.provider === "raccoon" && (
+            <div className="space-y-0.5 text-xs text-muted-foreground">
+              {(credential.raccoon_denials ?? 0) > 0 && (
+                <div className="text-amber-700 dark:text-amber-400">
+                  200114 服务受限 · {credential.raccoon_denials} 轮
+                  {(credential.raccoon_denials ?? 0) >= 3 && " · 请检查账号权限"}
+                  {state === "ready" && " · 待验证"}
+                </div>
+              )}
+              {state === "cooling" && credential.cooling_until && (
+                <div>
+                  {credential.cooling_kind === "restricted" && "账号风控 · "}
+                  预计解冻 {formatTime(credential.cooling_until)}
+                </div>
+              )}
+              {credential.raccoon_last_edge != null && (
+                <div>最近出口拦截 403 · {formatTime(credential.raccoon_last_edge)}</div>
+              )}
+              <div>最近成功 {credential.raccoon_last_ok == null
+                ? "暂无记录" : formatTime(credential.raccoon_last_ok)}</div>
+            </div>
+          )}
           {credential.disabled_reason && state === "disabled" && (
             <div className="text-xs text-muted-foreground">
               {credential.disabled_reason}

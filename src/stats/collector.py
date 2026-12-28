@@ -100,7 +100,8 @@ CONTROLLED_ERROR_TYPES = frozenset({
     "upstream_upload_timeout", "upstream_first_event_timeout", "upstream_idle_timeout",
     "upstream_upload_repeat", "upstream_upload_too_large",
     "upstream_tool_blocked", "upstream_invalid_tool_response", "upstream_incomplete_response",
-    "upstream_empty_response", "upstream_access_denied", "upstream_refusal", "truncated_stream",
+    "upstream_empty_response", "upstream_access_denied", "upstream_refusal",
+    "upstream_edge_blocked", "truncated_stream",
     "unclassified_error", "content_rejected",
 })
 MAX_MODEL_LENGTH = 64

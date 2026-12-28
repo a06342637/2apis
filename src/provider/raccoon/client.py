@@ -235,6 +235,8 @@ class UpstreamHTTPError(base.UpstreamHTTPError):
         if retry_at is None:
             now = int(time.time())
             hint = raccoon_events.risk_control_retry_at(body, now)
+            if status == 429 and hint is None:
+                hint = raccoon_events.http_reset_epoch(body, now)
             if hint is not None:
                 retry_at = hint
                 retry_after_seconds = float(hint - now)
@@ -244,6 +246,22 @@ class UpstreamHTTPError(base.UpstreamHTTPError):
 
 class UpstreamProtocolViolation(base.UpstreamProtocolViolation):
     """上游返回了本渠道约定之外的东西（模型回显不一致等）。"""
+
+
+class ModelServiceDenied(base.UpstreamAccessDenied):
+    """A structured 200114 from the chat endpoint, never inferred from free text."""
+
+    def __init__(self, headers: Any) -> None:
+        super().__init__("raccoon 200114",
+                         public="upstream denied access; no automatic replay performed")
+        self.retry_at = base.parse_retry_after(headers, int(time.time()))
+
+
+class EdgeBlocked(base.UpstreamTurnFailure):
+    """Confirmed edge denial, not a login or account failure."""
+
+    error_code = "upstream_edge_blocked"
+    status_code = 403
 
 
 class RaccoonQueueTimeout(UpstreamProtocolViolation):
@@ -340,9 +358,11 @@ class RaccoonClient(LazyClients):
             if response.status_code >= 400:
                 raw = _annotate_waf_403(response, await base.read_body_bounded(response))
                 if response.status_code == 403 and raccoon_events.is_access_denied_body(raw):
-                    raise base.UpstreamAccessDenied(
-                        "raccoon HTTP 403 business code 200114",
-                        public="upstream denied access; no automatic replay performed")
+                    raise ModelServiceDenied(response.headers)
+                if (response.status_code == 403 and response.headers.get("x-tt-system-error")
+                        and raccoon_events.classify_status(403, raw) in (
+                            base.ErrKind.OTHER, base.ErrKind.REQUEST)):
+                    raise EdgeBlocked("raccoon edge blocked", public="upstream edge blocked access")
                 raise UpstreamHTTPError(response.status_code, raw,
                                         **base.retry_hints(response.headers, body=raw))
             async for frame in iter_frames(response.aiter_bytes()):
@@ -350,9 +370,7 @@ class RaccoonClient(LazyClients):
                     if event.kind is EventKind.ERROR:
                         if response.status_code == 200 and raccoon_events.is_access_denied_code(
                                 event.error_code):
-                            raise base.UpstreamAccessDenied(
-                                "raccoon SSE business code 200114",
-                                public="upstream denied access; no automatic replay performed")
+                            raise ModelServiceDenied(response.headers)
                         hints = base.retry_hints(response.headers)
                         if hints["retry_at"] is not None:
                             event.retry_at = hints["retry_at"]

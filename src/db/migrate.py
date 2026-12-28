@@ -124,7 +124,8 @@ SCHEMA_NAME = "schema.sql"
 # 52：api_keys 新增 model_aliases；Key 级模型别名（与全局 MODEL_ALIASES 同语法，''=未配置）。
 # 53：usage_events 新增 input_tokens_estimate（发出请求时的输入 token 估算，与
 # 上游真实 input_tokens 的比值用于按 (渠道, 模型) 校准上下文压缩预算）。
-SCHEMA_VERSION = 53
+# 54：小浣熊模型服务拒绝轮次和对话、出口诊断时间。
+SCHEMA_VERSION = 54
 
 # (表, 列定义)：历史库升级时逐条补列
 _MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -151,6 +152,9 @@ _MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
     ("credentials", "quota_detail TEXT"),
     ("credentials", "checkin_paused INTEGER NOT NULL DEFAULT 0"),
     ("credentials", "miora_exhausted_at INTEGER"),
+    ("credentials", "raccoon_denials INTEGER NOT NULL DEFAULT 0"),
+    ("credentials", "raccoon_last_ok INTEGER"),
+    ("credentials", "raccoon_last_edge INTEGER"),
     ("credentials", "quota_zero_token TEXT"),
     ("credentials", "web_cookie_state TEXT"),  # 网页明细源状态：NULL/ok/expired
     # 调度权重：NULL/0 = 默认；正数越大越优先（管理员显式偏好，见 Scheduler.select）

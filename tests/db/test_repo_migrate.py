@@ -987,3 +987,23 @@ def test_api_key_model_aliases_migrates_legacy_v51_rows(memory_repo):
     )
     assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
     assert SCHEMA_VERSION >= 52
+
+
+def test_raccoon_v53_upgrade_keeps_existing_cooldown():
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    apply_schema(conn)
+    for name in ("raccoon_denials", "raccoon_last_ok", "raccoon_last_edge"):
+        conn.execute(f"ALTER TABLE credentials DROP COLUMN {name}")
+    conn.execute("PRAGMA user_version = 53")
+    conn.execute(
+        "INSERT INTO credentials(id,provider,data_enc,created_at,enabled,cooling_until) "
+        "VALUES('old','raccoon',X'00',1,0,555)")
+    apply_schema(conn)
+    query = ("SELECT enabled,cooling_until,raccoon_denials,raccoon_last_ok,raccoon_last_edge "
+             "FROM credentials WHERE id='old'")
+    assert tuple(conn.execute(query).fetchone()) == (0, 555, 0, None, None)
+    conn.execute("UPDATE credentials SET raccoon_denials=3")
+    apply_schema(conn)
+    assert tuple(conn.execute(query).fetchone()) == (0, 555, 3, None, None)
+    conn.close()
