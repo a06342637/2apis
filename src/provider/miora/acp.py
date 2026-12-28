@@ -30,6 +30,7 @@ from ..base import (
     read_body_bounded,
     retry_hints,
 )
+from . import diagnostics
 from .events import SUCCESS_STOP_REASONS, classify_status, parse_update
 
 logger = logging.getLogger(__name__)
@@ -386,6 +387,8 @@ class AcpConnection:
                             async with asyncio.timeout_at(deadline):
                                 await self._reject_request(frame)
                     elif frame.get("id") == request_id:
+                        diagnostics.acp_observe(
+                            "rpc_reply", frame, method=method, is_prompt=is_prompt)
                         result = frame
                         self.prompt_terminal_source = (
                             "rpc_error" if "error" in frame else "rpc_result")
@@ -411,12 +414,17 @@ class AcpConnection:
                             return
                     elif "id" not in frame:
                         # 迟到的上一轮 RPC 响应不是当前轮的内容或终态。
+                        if is_prompt:
+                            diagnostics.acp_observe_notification(
+                                frame.get("method"), frame.get("params"), session_id=session_id)
                         if is_prompt and self._prompt_progress(frame, session_id):
                             idle_deadline = now() + self.timeout
                         if is_prompt and frame.get("method") == "session/endTurn":
                             candidate = frame.get("params")
                             if (isinstance(candidate, dict)
                                     and candidate.get("sessionId") == session_id):
+                                diagnostics.acp_observe(
+                                    "end_turn", candidate, method="session/endTurn", is_prompt=True)
                                 end_params = candidate
                                 reason = candidate.get("stopReason")
                                 self.prompt_terminal_source = "get_end_turn"

@@ -968,3 +968,40 @@ async def test_finish_shielded_and_aenter_aexit_complete_cleanup_under_asyncio_c
     conn2 = AcpConnection(_OpaqueClient(), URL, "tok")
     with pytest.raises(RuntimeError, match="boom"):
         await conn2.__aenter__()
+
+
+async def test_acp_diagnostics_isolate_concurrent_keys_and_ignore_stale_frames(monkeypatch, caplog):
+    import logging
+
+    from src import request_context
+    from src.provider.miora import diagnostics
+
+    monkeypatch.setenv("MIORA_DIAGNOSTIC_KEY_ID", "selected")
+    caplog.set_level(logging.INFO, logger=diagnostics.__name__)
+    submitted = []
+
+    async def run(key, code):
+        request_context.set_api_key_id(key)
+        async with httpx.AsyncClient() as client:
+            connection = AcpConnection(client, URL, "synthetic")
+
+            async def post(request):
+                submitted.append(key)
+                for session, value in (("stale", 9998), ("current", code)):
+                    connection._queue.put_nowait({
+                        "method": "session/endTurn",
+                        "params": {"sessionId": session, "stopReason": "refusal",
+                                   "error": {"code": value, "message": "PRIVATE"}},
+                    })
+
+            monkeypatch.setattr(connection, "_post", post)
+            with pytest.raises(UpstreamIncompleteResponse) as exc:
+                _ = [frame async for frame in connection.rpc_frames(
+                    "session/prompt", {"sessionId": "current"})]
+            assert exc.value.stop_reason == "refusal"
+
+    await asyncio.gather(run("selected", 4321), run("other", 9999))
+    assert sorted(submitted) == ["other", "selected"]
+    logs = " ".join(r.getMessage() for r in caplog.records if r.name == diagnostics.__name__)
+    assert "4321" in logs and "refusal" in logs
+    assert not any(value in logs for value in ("9998", "9999", "PRIVATE", "current"))

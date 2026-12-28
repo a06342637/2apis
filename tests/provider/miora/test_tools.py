@@ -109,6 +109,11 @@ def test_output_budget():
         in prepare_prompt({"max_completion_tokens": 20, "max_tokens": 50})[0]["text"]
     )
     assert "output budget" not in prepare_prompt({"max_tokens": None})[0]["text"]
+    assert "within 8192 tokens" in prepare_prompt(
+        {"max_completion_tokens": None, "max_tokens": 8192})[0]["text"]
+    assert "output budget" not in prepare_prompt({"maxTokens": 128000})[0]["text"]
+    with pytest.raises(MioraToolRequestError):
+        prepare_prompt({"max_completion_tokens": 0, "max_tokens": 8192})
     for budget in (0, -1, True, "5", 5.0):
         with pytest.raises(MioraToolRequestError, match="正整数"):
             prepare_prompt({"max_tokens": budget})

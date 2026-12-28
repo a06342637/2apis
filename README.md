@@ -74,7 +74,7 @@
 
 ### 方式一：Docker Compose（推荐）
 
-支持 Linux AMD64 / ARM64。镜像示例跟随当前源码版本（`docker pull ghcr.io/a06342637/2apis:v0.1.85`），仅在对应镜像发布后可拉取；尚未发布的源码请使用下文的本地构建方式。
+支持 Linux AMD64 / ARM64。镜像示例跟随当前源码版本（`docker pull ghcr.io/a06342637/2apis:v0.1.86`），仅在对应镜像发布后可拉取；尚未发布的源码请使用下文的本地构建方式。
 
 ```bash
 cat > .env <<'EOF'
@@ -154,6 +154,16 @@ codex -c "model_providers.neon2api={ name='neon2api', base_url='http://127.0.0.1
 | `ALLOWED_HOSTS` | 允许访问的 Host 白名单 |
 | `TRUST_PROXY_HEADERS` | 置于反代后启用，信任 `X-Forwarded-For` / `X-Forwarded-Proto` |
 
+### Miora 请求对照（可选）
+
+仅在诊断期间将环境变量 `MIORA_DIAGNOSTIC_KEY_ID` 设为目标 API Key 的数据库 ID，勿填写密钥。重启生效，移除后重启关闭。默认关闭。使用专绑 Miora 的 Key 调用 `/v1/chat/completions`，按响应头 `X-Request-ID` 在服务端日志查找 `Miora comparison`。
+
+- `ingress` 记录解析成功的入站请求体字节数，`acp_text` 记录该 Key 向 Miora 提交的文本块 UTF-8 总字节数，后者不含图片和 RPC 封装。两者口径不同。
+- `legacy / completion / camel` 分别对应 `max_tokens / max_completion_tokens / maxTokens`。非空的 completion 优先，为空时使用 legacy。camel 不参与预算。ACP 以文本提示表达输出预算，无法保证硬截断。
+- `repeated_users` 统计与前一条完全一致的相邻用户消息，`history` 仅列最近八条含推理字段的助手消息的零起始位置、类型及字符串字符数和字节数。不写入消息正文、工具定义或指纹。
+
+Miora ACP 临时诊断（日志搜索 `miora.acp`）沿用现有按单 Key 开关与请求上下文校验。阶段名表示即将执行该步骤；stack_exit 表示栈退出时运行到了该回调，不表示资源关闭成功。响应及通知仅记录固定分类、布尔存在标记，以及有符号 32 位整数错误码。不输出原文、未知字段名、标识符、凭据或元数据内容。absent 表示字段缺失，other 表示值不在白名单或格式不支持。排查结束后移除开关并重启。管理员及具备服务日志读取权限的人员可以查看这些记录，关闭开关不会删除已有日志。诊断沿用服务日志的保留和轮转设置。
+
 ---
 
 ## 架构与文档
@@ -183,6 +193,12 @@ Miora 沙箱准备阶段若明确返回 `FailedOperation.RequestInProgress` 且�
 
 - **API Key 渠道绑定升级为多选白名单**：`provider_binding` 支持逗号分隔多选渠道（空串 = 自动/全部渠道），保留已选顺序并去重，同时全链路兼容既有账号绑定（`credential_ids`）、正式分组绑定（`group_ids`）、`/v1/models`、`/v1/user/balance`、`/v1/tools/*`、Miora 预检与文生图/视频媒体服务。
 - **新增 Key 级模型别名（`api_keys.model_aliases`，Schema 51 → 52）**：语法与全局 `MODEL_ALIASES` 一致（`对外名=模型@渠道;…`），保存时严格校验段语法与目标模型存在性；请求入口按鉴权快照改写，优先级高于全局别名且不绕过模型白名单与渠道白名单。
+
+### v0.1.86 Miora 可空输出预算回退与 ACP 脱敏诊断
+
+- Miora 的 OpenAI 兼容输出预算优先使用非空的 `max_completion_tokens`，否则回退 `max_tokens`。两者均为空或缺失时不生成预算提示；显式零值仍拒绝，保留客户端消息次数与顺序，预算提示不保证硬截断。
+- 默认关闭的单 Key 请求结构与 ACP 阶段、终态诊断通过 `MIORA_DIAGNOSTIC_KEY_ID` 启用，具体配置见上文「Miora 请求对照（可选）」。仅记录脱敏结构、固定分类、存在标记及有界整数错误码，不记录消息正文、工具定义、标识符、凭据或元数据内容。
+- 明确 refusal 仍终止本轮、不自动重放；ACP 诊断不改变拒绝、异常、取消、正常响应或重试行为，不代表首次上游拒绝已经解决。
 
 ### v0.1.85 小浣熊账号临时隔离与出口诊断
 

@@ -181,6 +181,63 @@ async def test_models_and_text_stream_reuse_project_runtime_catalog(acp, api):
         await client.aclose()
 
 
+async def test_parallel_turns_use_fresh_sessions_and_filter_foreign_updates(acp, api, monkeypatch):
+    requests, transport = api
+    sessions = {}
+    active = set()
+    submitted = []
+    paired = asyncio.Event()
+
+    async def handle(request):
+        response = await transport.handle_async_request(request)
+        if not request.url.path.endswith("/cloud-agent/sessions"):
+            return response
+        session = json.loads(request.content)["clientInstanceId"]
+        assert session not in sessions
+        sessions[session] = request.headers["Authorization"]
+        return httpx.Response(200, json={"code": 0, "data": {"sessionId": session}})
+
+    async def frames(self, method, params):
+        assert method == "session/prompt"
+        session = params["sessionId"]
+        owner = sessions[session]
+        assert owner not in active
+        active.add(owner)
+        submitted.append(session)
+        if len(active) == 2:
+            paired.set()
+        await asyncio.wait_for(paired.wait(), timeout=5)
+        text = params["prompt"][0]["text"].split("Conversation JSON:\n", 1)[1]
+        messages = json.loads(text)
+        assert len(messages) == 1
+        label = messages[0]["content"]
+        assert owner == "Bearer " + label[0]
+        yield update("agent_message_chunk", "foreign", session="unrelated")
+        yield update("agent_message_chunk", label, session=session)
+        active.remove(owner)
+        yield {"result": {"stopReason": "end_turn"}}
+
+    monkeypatch.setattr(acp, "rpc_frames", frames)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+        client = MioraClient(short_client=http, stream_client=http)
+
+        async def ask(label):
+            cred = MioraCredential(label[0], uid=label[0])
+            body = {"messages": [{"role": "user", "content": label}]}
+            events = [e async for e in client.stream_chat(cred, body, "hy4flash-free")]
+            return "".join(e.content for e in events if e.kind == EventKind.CONTENT)
+
+        labels = ['A-one "例"\n', "A-two", "B-one"]
+        assert await asyncio.gather(*(ask(label) for label in labels)) == labels
+        assert len(set(submitted)) == len(submitted) == 3
+        assert not active
+        assert sum(r.url.path.endswith("/sessions") for r in requests) == len(sessions)
+        loaded = [p["sessionId"] for m, p in acp.calls if m == "session/load"]
+        assert sorted(loaded) == sorted(sessions)
+        assert sum(m == "close" for m, _ in acp.calls) == len(sessions)
+        await client.aclose()
+
+
 async def test_missing_catalog_snapshot_discards_session_and_recovers(acp, api, monkeypatch):
     requests, transport = api
     original_call = acp.call

@@ -46,6 +46,7 @@ from ..http_json import json_or_raise
 from ..lazy_clients import LazyClients
 from ..model_policy import model_retired
 from ..proxy import SHORT_TIMEOUT, STREAM_TIMEOUT
+from . import diagnostics
 from .access import model_access
 from .acp import AcpConnection, AcpHTTPError, AcpPermissionDenied
 from .credential import MioraCredential, jwt_subject
@@ -1429,15 +1430,20 @@ class MioraClient(LazyClients):
         async with AsyncExitStack() as stack:
             connect_attempt = 0
             while True:
+                stack.callback(diagnostics.acp_stage, "stack_exit")
+                diagnostics.acp_stage("prepare")
                 endpoint, token, session = await self._prepare_turn(
                     credential, account, payload, tier,
                 )
                 try:
                     setup_started = time.monotonic()
+                    diagnostics.acp_stage("connect")
                     connection = await stack.enter_async_context(
                         self._connection(credential, account, endpoint, token)
                     )
+                    diagnostics.acp_stage("initialize")
                     loaded = await self._initialize(connection, session)
+                    diagnostics.acp_stage("set_model")
                     model_selection = await connection.call(
                         "session/set_model", {"sessionId": session, "modelId": raw_model}
                     )
@@ -1473,7 +1479,10 @@ class MioraClient(LazyClients):
             prompt_started = time.monotonic()
             callback_count = denial_ack_count = 0
             logger.info("Miora prompt submitted: prompt_attempts=1")
+            if diagnostics.enabled():
+                diagnostics.log_shape(payload, prompt=prompt)
             try:
+                diagnostics.acp_stage("prompt")
                 async with aclosing(connection.rpc_frames("session/prompt", {
                         "sessionId": session, "prompt": prompt})) as frames:
                     async for frame in frames:
