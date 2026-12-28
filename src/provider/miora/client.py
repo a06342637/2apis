@@ -1430,15 +1430,20 @@ class MioraClient(LazyClients):
         async with AsyncExitStack() as stack:
             connect_attempt = 0
             while True:
+                stack.callback(diagnostics.acp_stage, "stack_exit")
+                diagnostics.acp_stage("prepare")
                 endpoint, token, session = await self._prepare_turn(
                     credential, account, payload, tier,
                 )
                 try:
                     setup_started = time.monotonic()
+                    diagnostics.acp_stage("connect")
                     connection = await stack.enter_async_context(
                         self._connection(credential, account, endpoint, token)
                     )
+                    diagnostics.acp_stage("initialize")
                     loaded = await self._initialize(connection, session)
+                    diagnostics.acp_stage("set_model")
                     model_selection = await connection.call(
                         "session/set_model", {"sessionId": session, "modelId": raw_model}
                     )
@@ -1477,6 +1482,7 @@ class MioraClient(LazyClients):
             if diagnostics.enabled():
                 diagnostics.log_shape(payload, prompt=prompt)
             try:
+                diagnostics.acp_stage("prompt")
                 async with aclosing(connection.rpc_frames("session/prompt", {
                         "sessionId": session, "prompt": prompt})) as frames:
                     async for frame in frames:

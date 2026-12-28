@@ -162,6 +162,8 @@ codex -c "model_providers.neon2api={ name='neon2api', base_url='http://127.0.0.1
 - `legacy / completion / camel` 分别对应 `max_tokens / max_completion_tokens / maxTokens`。非空的 completion 优先，为空时使用 legacy。camel 不参与预算。ACP 以文本提示表达输出预算，无法保证硬截断。
 - `repeated_users` 统计与前一条完全一致的相邻用户消息，`history` 仅列最近八条含推理字段的助手消息的零起始位置、类型及字符串字符数和字节数。不写入消息正文、工具定义或指纹。
 
+Miora ACP 临时诊断（日志搜索 `miora.acp`）沿用现有按单 Key 开关与请求上下文校验。阶段名表示即将执行该步骤；stack_exit 表示栈退出时运行到了该回调，不表示资源关闭成功。响应及通知仅记录固定分类、布尔存在标记，以及有符号 32 位整数错误码。不输出原文、未知字段名、标识符、凭据或元数据内容。absent 表示字段缺失，other 表示值不在白名单或格式不支持。排查结束后移除开关并重启。管理员及具备服务日志读取权限的人员可以查看这些记录，关闭开关不会删除已有日志。诊断沿用服务日志的保留和轮转设置。
+
 ---
 
 ## 架构与文档
