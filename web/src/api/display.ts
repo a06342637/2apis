@@ -661,6 +661,7 @@ export type UsageErrorType =
   | "unclassified_error"
   | "upstream_blocked"
   | "upstream_access_denied"
+  | "upstream_edge_blocked"
   | "upstream_refusal"
   | "upstream_error"
   | "upstream_protocol"
@@ -698,6 +699,7 @@ export const USAGE_ERROR_LABEL: Record<UsageErrorType, string> = {
   unclassified_error: "未归类异常",
   upstream_blocked: "上游不认此模型",
   upstream_access_denied: "上游拒绝访问",
+  upstream_edge_blocked: "小浣熊出口拦截（403）",
   upstream_refusal: "上游拒绝本次请求",
   upstream_error: "渠道错误",
   upstream_protocol: "渠道响应异常",

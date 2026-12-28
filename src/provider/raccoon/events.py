@@ -101,6 +101,29 @@ def error_body(code: str, message: Any) -> str:
     return literal + " " + (str(message) if message is not None else "")
 
 
+def reset_epoch(payload: Any, now: int) -> int | None:
+    """Only accept a future epoch in a structured field (seconds or milliseconds)."""
+    if not isinstance(payload, dict):
+        return None
+    for key in ("resetAt", "reset_at"):
+        value = payload.get(key)
+        if isinstance(value, int) and now < value < 10**13:
+            seconds = (value + 999) // 1000 if value >= 10**12 else value
+            if seconds > now:
+                return seconds
+    return None
+
+
+def http_reset_epoch(body: bytes, now: int) -> int | None:
+    try:
+        payload = json.loads(body)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    return reset_epoch(payload, now) or reset_epoch(payload.get("error"), now)
+
+
 def _error_event(error: dict[str, Any]) -> Event:
     raw_code = error.get("code")
     code = (raw_code if isinstance(raw_code, (str, int))
@@ -112,7 +135,7 @@ def _error_event(error: dict[str, Any]) -> Event:
     now = int(time.time())
     hints = retry_hints({}, now=now, body=body)
     if hints["retry_at"] is None:
-        retry_at = risk_control_retry_at(body, now)
+        retry_at = risk_control_retry_at(body, now) or reset_epoch(error, now)
         if retry_at is not None:
             hints = {"retry_at": retry_at, "retry_after_seconds": float(retry_at - now)}
     return Event(

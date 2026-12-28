@@ -3771,7 +3771,8 @@ class Executor:
         """
         credential_id = candidate.credential_id
         cooling = candidate.cooling_until
-        if cooling is not None and cooling <= now:
+        if ((cooling is not None and cooling <= now)
+                or (cooling is None and candidate.raccoon_denials)):
             return (credential_id, "")
         scope = self._model_scope(candidate.provider, target.model, candidate.credential_id)
         model_until = candidate.model_cooling_until(scope)
@@ -3979,6 +3980,15 @@ class Executor:
         记录——归因面板看不到，已出帧的 token（上游可能已真实计费）全部漏记。
         字段口径与 `_record_success` / 收尾行保持一致。
         """
+        from ..provider.raccoon.client import EdgeBlocked, ModelServiceDenied
+
+        if isinstance(error, ModelServiceDenied):
+            self._deps.credentials.note_raccoon_denial(credential_id, error.retry_at)
+            if self._deps.half_open is not None:
+                self._deps.half_open.reset(credential_id, "")
+        elif isinstance(error, EdgeBlocked):
+            self._deps.credentials.note_raccoon_edge(credential_id)
+            logger.warning("小浣熊出口拦截 HTTP 403，检查代理健康状态")
         self._deps.record(
             username=username, provider=provider_id, credential_id=credential_id,
             model=model, ok=False,
@@ -4583,6 +4593,7 @@ def _failure_type(kind: ErrKind | None, error: Exception | None = None, *,
     if isinstance(error, UpstreamTurnFailure) and error.error_code in (
         "upstream_tool_blocked", "upstream_invalid_tool_response", "upstream_incomplete_response",
         "upstream_empty_response", "upstream_access_denied", "upstream_refusal",
+        "upstream_edge_blocked",
         "account_queue_full", "account_queue_timeout",
     ):
         return error.error_code

@@ -1,4 +1,8 @@
-# 2apis · v0.1.84
+# 2apis · v0.1.85
+
+## v0.1.85 Raccoon isolation and egress diagnostics
+
+Structured 200114 denials end the request without replay and isolate the account for 5, 10, 20, then 30 minutes. One normal request probes recovery. Confirmed edge failures are recorded separately. The dashboard shows recovery and last success. Back up the database before schema v54 and restore the matching backup for rollback.
 
 ## v0.1.84 Raccoon admission and Miora streaming
 

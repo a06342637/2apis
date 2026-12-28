@@ -175,6 +175,7 @@ class GeminiStreamTranslator:
         self.done_sent = True
         http_code, status = {
             "invalid_request": (400, "INVALID_ARGUMENT"),
+            "upstream_edge_blocked": (403, "PERMISSION_DENIED"),
             "upstream_access_denied": (403, "PERMISSION_DENIED"),
             "upstream_refusal": (400, "FAILED_PRECONDITION"),
             "account_queue_full": (503, "UNAVAILABLE"),

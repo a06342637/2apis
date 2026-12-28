@@ -9,6 +9,14 @@ export type ReleaseNote = {
 // Add one entry for every Neon2API release. Grouping and ordering are derived from the version.
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: "0.1.85", title: "小浣熊账号临时隔离与出口诊断",
+    categories: ["小浣熊", "稳定性", "诊断"],
+    changes: [
+      "200114 触发账号隔离，连续拒绝按 5、10、20、30 分钟退避。当前请求不重放，到期后仅放行一次恢复验证。",
+      "区分出口拦截与模型服务受限，面板显示隔离轮次、预计解冻和最近成功。普通限流识别秒和毫秒恢复时间。",
+    ],
+  },
+  {
     version: "0.1.84", title: "小浣熊排队上限与 Miora 流式拒绝处理",
     categories: ["小浣熊", "Miora", "稳定性"],
     changes: [

@@ -100,6 +100,25 @@ describe("CredentialsPage", () => {
     expect(screen.queryByTestId("open-add-dialog")).not.toBeInTheDocument();
   });
 
+  it("小浣熊展示账号隔离告警、出口记录和恢复时间", async () => {
+    const now = Math.floor(Date.now() / 1000);
+    mockFetch({
+      "/api/credentials": listBody([makeCredential({
+        id: "rc-denied", provider: "raccoon", cooling_until: now + 300,
+        cooling_kind: "raccoon_200114", raccoon_denials: 3,
+        raccoon_last_ok: now - 900, raccoon_last_edge: now - 600,
+      })]),
+    });
+    renderPage(<CredentialsPage />, ADMIN);
+    await settle();
+    await expandCredentialGroups();
+    const row = screen.getByTestId(/^row-/);
+    expect(row).toHaveTextContent("200114 服务受限 · 3 轮 · 请检查账号权限");
+    expect(row).toHaveTextContent("最近出口拦截 403");
+    expect(row).toHaveTextContent("预计解冻");
+    expect(row).toHaveTextContent("最近成功");
+  });
+
   it("冷却中的凭证显示剩余时间", async () => {
     const future = Math.floor(Date.now() / 1000) + 7200;
     mockFetch({

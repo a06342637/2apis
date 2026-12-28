@@ -53,7 +53,7 @@ MAX_ROUND_ROBIN_RECORDS = 4096
 # 就会被 revive 静默解掉。
 UPSTREAM_COOLDOWN_KINDS = frozenset({
     ErrKind.SOFT.value, ErrKind.CREDIT.value,
-    ErrKind.PLAN.value, ErrKind.RESTRICTED.value,
+    ErrKind.PLAN.value, ErrKind.RESTRICTED.value, "raccoon_200114",
 })
 # 模型级限流（6004）软冷却基数与封顶（有界指数退避）
 MODEL_COOLDOWN_SECONDS = 600
@@ -280,6 +280,7 @@ class Candidate:
     # 不写 cooling_until，因此同账号的其他模型仍然可选
     model_cooldowns: Mapping[str, ModelCooldown] | None = None
     # 已有账号级冷却来源；Miora 明确 x0 模型仅可豁免信用耗尽，不豁免其他失败。
+    raccoon_denials: int = 0
     cooling_kind: str | None = None
     # access token 到期 epoch 与是否具备自动续签能力（用于全渠道不可续签 Token 到期优先）。
     token_expires_at: int | None = None

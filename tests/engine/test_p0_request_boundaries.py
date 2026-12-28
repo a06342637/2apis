@@ -285,3 +285,77 @@ async def test_transient_failure_can_only_rotate_inside_key_channel(memory_repo,
 def repo(memory_repo):
     """These P0 request boundaries do not test disk permissions or file locking."""
     return memory_repo
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("edge", [False, True])
+async def test_raccoon_isolation_is_terminal_and_scoped(memory_repo, stream, edge):
+    from src.engine.half_open import HalfOpenGuard
+    from src.provider.raccoon.client import EdgeBlocked, ModelServiceDenied
+
+    failure = EdgeBlocked("edge") if edge else ModelServiceDenied({})
+    executor, providers, stats, ids = _engine(memory_repo, "raccoon", failure)
+    guard = HalfOpenGuard()
+    if stream:
+        executor._deps.half_open = guard
+    request = parse_chat_request({
+        "model": "deepseek-v4.1-flash-1214", "stream": stream,
+        "messages": [{"role": "user", "content": "test"}],
+    })
+    args = dict(username="u", provider_binding="raccoon", credential_ids=tuple(ids))
+    if stream:
+        data = b"".join([part async for part in executor.stream(request, **args)])
+        assert failure.error_code.encode() in data
+    else:
+        with pytest.raises(type(failure)):
+            await executor.complete(request, **args)
+    assert len(providers["raccoon"].calls) == 1
+    assert len(stats.events) == 1 and stats.events[0]["error_type"] == failure.error_code
+    cid = stats.events[0]["credential_id"]
+    credentials, db = memory_repo
+    rows = {r["id"]: r for r in credentials.list_all()}
+    assert all(r["cooling_until"] is None for k, r in rows.items() if k != cid)
+    assert rows[cid]["err_count"] == 0
+    if edge:
+        assert rows[cid]["raccoon_last_edge"] and rows[cid]["cooling_until"] is None
+    else:
+        assert rows[cid]["cooling_kind"] == "raccoon_200114"
+        assert rows[cid]["raccoon_denials"] == 1
+        credentials.purge_expired_account_cooldowns(now=rows[cid]["cooling_until"])
+        candidate = next(c for c in credentials.candidates() if c.credential_id == cid)
+        key = executor._half_open_key(candidate, resolve("m", "m"), int(time.time()))
+        assert key == (cid, "")
+        assert guard.acquire(key) and not guard.acquire(key)
+        credentials.save_success(cid)
+        recovered = next(c for c in credentials.candidates() if c.credential_id == cid)
+        assert not recovered.raccoon_denials
+
+
+def test_raccoon_denial_rounds_and_late_responses(memory_repo, monkeypatch):
+    repo, db = memory_repo
+    cid = repo.add(provider="raccoon", credential_data={"uid": "one"})
+    now = 1_800_000_000
+    monkeypatch.setattr("src.db.repo.time.time", lambda: now)
+    repo.note_raccoon_denial("missing", None)
+    for count, delay in enumerate([300, 600, 1200, 1800, 1800], 1):
+        repo.note_raccoon_denial(cid, None)
+        now += 1
+        repo.note_raccoon_denial(cid, None)
+        repo.save_success(cid)
+        row = repo.list_all()[0]
+        assert row["raccoon_denials"] == count and row["raccoon_last_ok"] == now
+        assert row["cooling_until"] == now - 1 + delay
+        now = row["cooling_until"]
+    repo.note_raccoon_denial(cid, None)
+    repo.note_raccoon_denial(cid, now + 3600)
+    assert repo.list_all()[0]["cooling_until"] == now + 3600
+    assert repo.list_all()[0]["raccoon_denials"] == 6
+    now += 3601
+    repo.save_success(cid)
+    assert repo.list_all()[0]["raccoon_denials"] == 0
+    db.connect().execute("UPDATE credentials SET cooling_until=?,cooling_kind='restricted',"
+                         "err_count=2 WHERE id=?", (now + 7200, cid))
+    repo.note_raccoon_denial(cid, None)
+    row = repo.list_all()[0]
+    assert row["cooling_until"] == now + 7200 and row["cooling_kind"] == "restricted"
+    assert row["err_count"] == 2
