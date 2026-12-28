@@ -139,7 +139,9 @@ async def test_raccoon_queue_budget_capped_at_thirty_seconds(memory_repo, monkey
     from src.provider.raccoon.client import CHAT_QUEUE_TIMEOUT_SECONDS
 
     upstream = OfflineUpstream()
-    executor, provider, _, http = engine(memory_repo, upstream, ["single"])
+    # Unrelated accounts in the same pool must not lift the bound route's cap.
+    memory_repo[0].add(provider="miora", credential_data={"uid": "other"})
+    executor, _, _, http = engine(memory_repo, upstream, ["single"])
     monkeypatch.setattr(executor._deps, "account_admission_timeout_seconds", 60)
     acquire = executor._account_queue.acquire
     budgets = []

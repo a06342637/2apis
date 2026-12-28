@@ -3055,8 +3055,8 @@ class Executor:
     ) -> _PreparedExecution | None:
         scope = self._scope()
         # Legacy providers/fakes retain the original selection and retry semantics.
-        has_hooks = any(self._supports_admission(c.provider)
-                        for c in scope.all_rows(self._registered(target)))
+        route_rows = scope.all_rows(self._registered(target))
+        has_hooks = any(self._supports_admission(c.provider) for c in route_rows)
         if not has_hooks:
             if pinned is not None:
                 cid, data = pinned
@@ -3180,7 +3180,7 @@ class Executor:
 
         if scope.admission_deadline is None:
             timeout = max(0.0, float(live(self._deps.account_admission_timeout_seconds)() or 0))
-            if set(allowed.values()) == {"raccoon"}:
+            if {c.provider for c in route_rows} == {"raccoon"}:
                 timeout = min(timeout, 30.0)
             scope.admission_deadline = self._clock() + timeout
         try:
