@@ -3179,8 +3179,10 @@ class Executor:
             return min(waits, default=None)
 
         if scope.admission_deadline is None:
-            scope.admission_deadline = self._clock() + max(
-                0.0, float(live(self._deps.account_admission_timeout_seconds)() or 0))
+            timeout = max(0.0, float(live(self._deps.account_admission_timeout_seconds)() or 0))
+            if set(allowed.values()) == {"raccoon"}:
+                timeout = min(timeout, 30.0)
+            scope.admission_deadline = self._clock() + timeout
         try:
             return await self._account_queue.acquire(
                 try_acquire, key_id=get_api_key_id(), pool=frozenset(allowed),

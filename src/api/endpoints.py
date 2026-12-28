@@ -33,6 +33,7 @@ from .chat_media_gate import chat_account_tables, ensure_chat_endpoint, force_im
 from .deps import ApiKeyPrincipal, Services, _ensure_not_paused, get_services, read_json_body
 from .miora_preflight import miora_account_scope, preflight_miora
 from .streaming import (
+    MIORA_START_GRACE_SECONDS,
     respond_with_keepalive,
     respond_with_stream_start,
     wait_before_response,
@@ -250,19 +251,23 @@ async def dispatch_chat(
             # Anthropic 用具名 ping；chat / Responses 使用 SSE 注释心跳。
             keepalive_frame = translator.keepalive() if translator is not None else SSE_COMMENT
             terminal: dict[str, str] = {}
+            # Miora endTurn can refuse after the normal header grace and first ping.
+            miora_only = bool(miora_ids) or target.providers == ("miora",)
+            grace = MIORA_START_GRACE_SECONDS if miora_only else None
             frames = with_keepalive(
                 executor.stream_guarded(
                     chat_request, username=principal.username, translator=translator,
                     provider_binding=binding, **execution_scope,
                     on_terminal=lambda code, message: terminal.update(code=code, message=message),
-                ), keepalive_frame=keepalive_frame,
+                ), keepalive_frame=keepalive_frame, first_interval=grace,
             )
         except BaseException:
             lease.release()
             raise
         return await respond_with_stream_start(
             _release_when_done(frames, lease), terminal,
-            media_type="text/event-stream", release=lease.release, receive=request.receive)
+            media_type="text/event-stream", release=lease.release, receive=request.receive,
+            start_grace=grace)
     # 未发头时持续监听断开，即使上游尚未返回任何事件。发头后由响应接管 receive。
     keepalive = float(getattr(settings, "nonstream_keepalive_seconds", 0) or 0)
     return await respond_with_keepalive(

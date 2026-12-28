@@ -133,3 +133,26 @@ async def test_alias_credentials_share_two_slots_and_cancelled_waiter_owns_none(
                 job.cancel()
         await asyncio.gather(*jobs, return_exceptions=True)
         await http.aclose()
+
+
+async def test_raccoon_queue_budget_capped_at_thirty_seconds(memory_repo, monkeypatch):
+    from src.provider.raccoon.client import CHAT_QUEUE_TIMEOUT_SECONDS
+
+    upstream = OfflineUpstream()
+    executor, provider, _, http = engine(memory_repo, upstream, ["single"])
+    monkeypatch.setattr(executor._deps, "account_admission_timeout_seconds", 60)
+    acquire = executor._account_queue.acquire
+    budgets = []
+
+    async def inspect_budget(*args, **kwargs):
+        budgets.append(kwargs["deadline"] - executor._clock())
+        return await acquire(*args, **kwargs)
+
+    monkeypatch.setattr(executor._account_queue, "acquire", inspect_budget)
+    upstream.release.set()
+    try:
+        await complete(executor, "only")
+        assert CHAT_QUEUE_TIMEOUT_SECONDS == 30
+        assert budgets == [pytest.approx(30, abs=.5)]
+    finally:
+        await http.aclose()

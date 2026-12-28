@@ -323,7 +323,7 @@ HOT_SETTINGS: tuple[HotSetting, ...] = (
                "调用外部续签服务时附带的 Authorization: Bearer 令牌（可选，留空不发送）。",
                group="raccoon_account"),
     HotSetting("raccoon_chat_min_interval", float, "小浣熊聊天最小间隔（秒）",
-               "小浣熊同账号每次请求起点都遵守此间隔，即使已有流在途（0 关闭，默认）。"
+               "小浣熊同账号每次请求起点都遵守此间隔，即使已有流在途（默认 5 秒，0 关闭）。"
                "间隔仅向上抖动，与其余渠道和不同账号各自独立。",
                minimum=0.0, group="raccoon_account"),
     HotSetting("lingxi_chat_min_interval", float, "灵犀聊天最小间隔（秒）",
@@ -335,7 +335,7 @@ HOT_SETTINGS: tuple[HotSetting, ...] = (
                "user_model_rate_limited）。默认 2 留余量；0 关闭上限。",
                minimum=0, group="raccoon_account"),
     HotSetting("raccoon_request_window_seconds", float, "小浣熊滚动窗口（秒）",
-               "默认 0 关闭窗口，保持旧部署行为；保守配置可设 60 秒 / 6 次。"
+               "默认 60 秒 / 6 次，设为 0 关闭窗口。"
                "窗口满时本地等待，不占未来名额；间隔和在途上限仍独立生效。",
                minimum=0.0, group="raccoon_account"),
     HotSetting("raccoon_max_requests_per_window", int, "小浣熊窗口内最多请求数",

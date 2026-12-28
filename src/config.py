@@ -457,9 +457,9 @@ class Settings(BaseSettings):
     kilo_chat_min_interval: float = 0
     # 小浣熊聊天最小间隔：真实账号渠道，上游按**请求频率**限流（实测 6 并发
     # 即 429 `user_model_rate_limited`），并发上限由 pacer 的 max_concurrency
-    # 兜住（默认 2）；间隔默认 0 保持兼容，配置后每次真实启动都遵守最小间隔，
+    # 兜住（默认 2）；间隔默认 5 秒，配置后每次真实启动都遵守最小间隔，
     # 即使同 UID 已有流在途也不直通；沿用现有仅向上的随机抖动。
-    raccoon_chat_min_interval: float = 0
+    raccoon_chat_min_interval: float = 5
     # WPS 灵犀聊天最小间隔：真实账号渠道，上游按 run 计费且并发未取证，默认 0；
     # 需要给同一账号限速时调大（run 缓存与单飞已把重复计费压在客户端）。
     lingxi_chat_min_interval: float = 0
@@ -472,10 +472,10 @@ class Settings(BaseSettings):
     # 小浣熊每账号并发上限：实测 5 并发放行、第 6 个 429。取 2 留余量，避免
     # 与用户其它客户端抢同一账号的并发额度。0 关闭上限。
     raccoon_max_concurrency: int = 2
-    # 小浣熊独立滑动窗口：默认 0 秒 / 6 次（窗口关闭），保持旧部署行为；
+    # 小浣熊独立滑动窗口：默认 60 秒 / 6 次；
     # 生产可显式热配 60 秒 / 6 次，不将本地保守建议当成上游硬门槛。
     # 窗口次数与在途并发上限独立；任一窗口参数为 0 时关闭窗口限制。
-    raccoon_request_window_seconds: float = Field(default=0, ge=0)
+    raccoon_request_window_seconds: float = Field(default=60, ge=0)
     raccoon_max_requests_per_window: int = Field(default=6, ge=0)
     # Qoder 聊天最小间隔：真实账号渠道，上游有账号级频率风控，默认 5s
     # （对齐 CodeBuddy）。与 CB/TRAE/zen/kilo 各自独立，互不排队。

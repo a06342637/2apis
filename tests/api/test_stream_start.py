@@ -166,3 +166,20 @@ async def test_cancelled_while_waiting_cleans_pending_and_iterator(monkeypatch):
     with pytest.raises(asyncio.CancelledError):
         await task
     assert mark == ["closed"]
+
+
+async def test_miora_delayed_refusal_precedes_headers_and_heartbeat(monkeypatch):
+    monkeypatch.setattr(streaming_module, "STREAM_START_GRACE_SECONDS", .001)
+    terminal = {}
+
+    async def refused():
+        await asyncio.sleep(.02)
+        terminal.update(code="upstream_refusal", message="refused")
+        yield b"private"
+
+    grace = streaming_module.MIORA_START_GRACE_SECONDS
+    assert grace == 30
+    frames = streaming_module.with_keepalive(refused(), interval=.001, first_interval=grace)
+    response = await respond_with_stream_start(frames, terminal, start_grace=grace)
+    assert response.status_code == 400
+    assert b"upstream_refusal" in response.body and b"private" not in response.body

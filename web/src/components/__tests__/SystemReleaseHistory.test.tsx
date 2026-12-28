@@ -84,7 +84,8 @@ describe("SystemReleaseHistory", () => {
     expect(versions).toContain("0.1.81");
     expect(versions).toContain("0.1.82");
     expect(versions).toContain("0.1.83");
-    expect(versions).toHaveLength(77);
+    expect(versions[0]).toBe("0.1.84");
+    expect(versions).toHaveLength(78);
     expect(RELEASE_NOTES.filter(({ published }) => published === false).map(({ version }) => version))
       .toEqual(["0.1.57"]);
     expect(RELEASE_NOTES.every(({ title, changes, categories }) =>
@@ -115,7 +116,8 @@ describe("SystemReleaseHistory", () => {
       .filter((row) => !row.textContent?.includes("v0.1.80")
         && !row.textContent?.includes("v0.1.81")
         && !row.textContent?.includes("v0.1.82")
-        && !row.textContent?.includes("v0.1.83"));
+        && !row.textContent?.includes("v0.1.83")
+        && !row.textContent?.includes("v0.1.84"));
     expect(subgroups[0]).toHaveTextContent("v0.1.71 – v0.1.74");
     expect(subgroups[1]).toHaveTextContent("v0.1.66 – v0.1.70");
     expect(subgroups[2]).toHaveTextContent("v0.1.61 – v0.1.65");
@@ -129,7 +131,8 @@ describe("SystemReleaseHistory", () => {
       .filter((row) => !row.textContent?.includes("v0.1.80")
         && !row.textContent?.includes("v0.1.81")
         && !row.textContent?.includes("v0.1.82")
-        && !row.textContent?.includes("v0.1.83"));
+        && !row.textContent?.includes("v0.1.83")
+        && !row.textContent?.includes("v0.1.84"));
     expect(rows[0]).toHaveTextContent("v0.1.74");
     expect(rows[0]).toHaveTextContent("SQLite 进程内写锁、中文上下文压缩校准、按模型空闲超时与到期积分告警");
     expect(rows[1]).toHaveTextContent("v0.1.73");
