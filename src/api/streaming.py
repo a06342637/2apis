@@ -34,6 +34,7 @@ JSON_KEEPALIVE_BYTES = b"\n"
 # **不能取消在途取帧任务**——取消会穿透关闭上游流，慢上下文首字 40–71s
 # 的请求会被误杀成空回复。
 STREAM_START_GRACE_SECONDS = 5.0
+MIORA_START_GRACE_SECONDS = 30.0
 
 
 async def _wait_for_disconnect(receive: Receive) -> None:
@@ -65,7 +66,8 @@ async def wait_before_response(tasks: set[asyncio.Future[Any]], *, receive: Rece
 
 async def with_keepalive(frames: AsyncIterator[bytes],
                          interval: float | None = None,
-                         keepalive_frame: bytes = SSE_COMMENT) -> AsyncIterator[bytes]:
+                         keepalive_frame: bytes = SSE_COMMENT, *,
+                         first_interval: float | None = None) -> AsyncIterator[bytes]:
     """在上游无输出的空隙插入心跳帧。
 
     `keepalive_frame` 由出口协议决定：chat / Responses 用 SSE 注释帧（被客户端
@@ -89,7 +91,8 @@ async def with_keepalive(frames: AsyncIterator[bytes],
         while True:
             if pending is None:
                 pending = asyncio.ensure_future(anext(iterator))
-            ticker = asyncio.ensure_future(asyncio.sleep(interval))
+            ticker = asyncio.ensure_future(asyncio.sleep(first_interval or interval))
+            first_interval = None
             done, _ = await asyncio.wait({pending, ticker},
                                          return_when=asyncio.FIRST_COMPLETED)
             pending_ready = pending in done
@@ -233,6 +236,7 @@ async def respond_with_stream_start(frames: AsyncIterator[bytes],
                                     media_type: str = "text/event-stream",
                                     release: Callable[[], None] | None = None,
                                     *, receive: Receive | None = None,
+                                    start_grace: float | None = None,
                                     ) -> Response:
     """拉首帧后再发响应头：无效请求返回 400，运营暂停返回 503。
 
@@ -249,7 +253,7 @@ async def respond_with_stream_start(frames: AsyncIterator[bytes],
     owner = _OwnedSSEIterator(frames, release)
     try:
         pending = owner.prefetch()
-        grace_wait = asyncio.sleep(STREAM_START_GRACE_SECONDS)
+        grace_wait = asyncio.sleep(start_grace or STREAM_START_GRACE_SECONDS)
         try:
             grace = asyncio.ensure_future(grace_wait)
         except BaseException:

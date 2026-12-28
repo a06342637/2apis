@@ -9,6 +9,14 @@ export type ReleaseNote = {
 // Add one entry for every Neon2API release. Grouping and ordering are derived from the version.
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: "0.1.84", title: "小浣熊排队上限与 Miora 流式拒绝处理",
+    categories: ["小浣熊", "Miora", "稳定性"],
+    changes: [
+      "小浣熊单账号默认并发 2，启动间隔 5 秒，每 60 秒最多启动 6 次。专属请求本地排队上限 30 秒。",
+      "Miora 专属流式请求在首帧前最多等待 30 秒再发送响应头，期间明确拒绝返回 HTTP 400。正常内容到达后立即发送。",
+    ],
+  },
+  {
     version: "0.1.83", title: "Miora 嵌套工具参数对象兼容",
     categories: ["Miora", "工具兼容", "安全边界"],
     changes: [

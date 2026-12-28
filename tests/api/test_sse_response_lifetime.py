@@ -409,6 +409,10 @@ async def test_playground_unstarted_prefetch_releases_admitted_user_quota(monkey
     entered = False
     preflight = []
 
+    def checked_target(*_args, **_kwargs):
+        preflight.append("checked")
+        return SimpleNamespace(model="chat", providers=("miora",))
+
     async def source(_request, **_kwargs):
         nonlocal entered
         entered = True
@@ -416,7 +420,7 @@ async def test_playground_unstarted_prefetch_releases_admitted_user_quota(monkey
 
     services = SimpleNamespace(
         executor=SimpleNamespace(
-            preflight=lambda *_args, **_kwargs: preflight.append("checked"),
+            preflight=checked_target,
             stream_guarded=source),
         user_repo=SimpleNamespace(get=lambda _username: {"quota": '{"max_concurrency":1}'}),
         user_quota=guard, settings=SimpleNamespace(default_model="chat"),

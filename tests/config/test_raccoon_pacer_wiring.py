@@ -9,11 +9,11 @@ from tests.helpers.auth import isolated_settings, settings_with
 from tests.helpers.stores import MemoryStore
 
 
-def test_raccoon_window_defaults_preserve_existing_deployments_and_env_aliases():
+def test_raccoon_window_defaults_balanced_and_env_aliases():
     settings = settings_with()
     assert settings.raccoon_max_concurrency == 2
-    assert settings.raccoon_chat_min_interval == 0
-    assert settings.raccoon_request_window_seconds == 0
+    assert settings.raccoon_chat_min_interval == 5
+    assert settings.raccoon_request_window_seconds == 60
     assert settings.raccoon_max_requests_per_window == 6
     configured = settings_with(RACCOON_REQUEST_WINDOW_SECONDS=60,
                                RACCOON_MAX_REQUESTS_PER_WINDOW=6)
@@ -45,7 +45,7 @@ def test_raccoon_window_settings_hot_parse_reset_and_group():
     assert runtime.raccoon_request_window_seconds == runtime.raccoon_max_requests_per_window == 0
     runtime.set("raccoon_request_window_seconds", None)
     runtime.set("raccoon_max_requests_per_window", None)
-    assert runtime.raccoon_request_window_seconds == 0
+    assert runtime.raccoon_request_window_seconds == 60
     assert runtime.raccoon_max_requests_per_window == 6
 
 
@@ -56,7 +56,8 @@ async def test_raccoon_wiring_strict_start_only_and_production_policy_hot_update
     try:
         assert pacer.allow_concurrent and pacer.strict_start_interval
         assert pacer.max_concurrency == 2
-        assert pacer.min_seconds == pacer.max_seconds == pacer.window_seconds == 0
+        assert pacer.min_seconds == pacer.max_seconds == 5
+        assert pacer.window_seconds == 60
         assert pacer.max_requests_per_window == 6
         for name, provider in services.registry.items():
             other = getattr(provider, "pacer", None)

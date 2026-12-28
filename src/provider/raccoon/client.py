@@ -41,7 +41,7 @@ logger = logging.getLogger(__name__)
 
 #: 上游主机（网页与 API 同域）
 RACCOON_HOST = "https://xiaohuanxiong.com"
-CHAT_QUEUE_TIMEOUT_SECONDS = 60.0
+CHAT_QUEUE_TIMEOUT_SECONDS = 30.0
 EP_CHAT = "/api/web/llm/v2/chat/completions"
 EP_MODELS = "/api/web/llm/v2/model_catalog"
 EP_BALANCE = "/api/web/points/v1/balance"

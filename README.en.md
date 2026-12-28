@@ -1,4 +1,8 @@
-# 2apis · v0.1.83
+# 2apis · v0.1.84
+
+## v0.1.84 Raccoon admission and Miora streaming
+
+Raccoon defaults to two concurrent calls per account, five seconds between starts and six starts per rolling minute. Raccoon-only queue waits are capped at 30 seconds. Miora-only streams allow up to 30 seconds before committing headers so a pre-output refusal can return HTTP 400. Keep client read timeouts above 30 seconds.
 
 ## v0.1.83: equivalent nested tool arguments
 
