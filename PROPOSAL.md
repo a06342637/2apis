@@ -1,5 +1,11 @@
 # Neon2API 设计文档
 
+## Miora 输出预算与历史诊断（未发布）
+
+OpenAI 兼容接口允许可空的输出限制。Miora 的 `output_budget` 选择非空的 `max_completion_tokens`，否则读取 `max_tokens`。两者均缺失或为空时不生成预算提示。显式零值仍拒绝。保持客户端提交的消息次数和顺序，禁止根据相同文本推断重试。上游明确返回 refusal 时终止本轮，不自动重放。
+
+通过 `MIORA_DIAGNOSTIC_KEY_ID` 选择单个已鉴权 Key。仅专绑 Miora 的 Chat Completions 请求记录入口结构，Miora ACP 提交阶段记录文本大小和结构，沿用原有 request_id 关联。不持久化跨轮正文或比较指纹。默认关闭，详见 README。
+
 ## v0.1.83：Miora 文本工具提案参数表示兼容
 
 - 文本桥接中嵌套 `function.arguments` 允许字符串或 JSON 对象，均进入既有 `_decode_arguments`、函数白名单、choice、parallel 与 schema 校验；客户端出站仍是 JSON 字符串，网关相关 ID / index 保持自建。

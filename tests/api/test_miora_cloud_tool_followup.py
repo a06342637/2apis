@@ -110,6 +110,10 @@ class MockMiora:
             return httpx.Response(200, json={"jsonrpc": "2.0", "id": frame["id"], "result": result})
         prompt = frame["params"]["prompt"][0]["text"]
         self.prompts.append(prompt)
+        if self.next_turn == "refusal":
+            await stream.queue.put(packet({"jsonrpc": "2.0", "method": "session/endTurn",
+                "params": {"sessionId": "session", "stopReason": "refusal"}}))
+            return httpx.Response(202)
         if self.next_turn == "native-handoff":
             self.recovery_request_id = frame["id"]
             # A proposal generated before the denial is a discarded draft.
@@ -121,7 +125,9 @@ class MockMiora:
             permission["params"]["toolCall"] = {"toolCallId": "native-fixture"}
             await stream.queue.put(packet(permission))
             return httpx.Response(202)
-        if self.next_turn == "initial":
+        if self.next_turn == "plain":
+            text = "Hello"
+        elif self.next_turn == "initial":
             text = json.dumps({"content": None, "tool_calls": [{"name": TOOL, "arguments": {}}]})
         elif self.next_turn in ("local-file", "local-file-with-metadata"):
             call = {"type": "function", "function": {
@@ -214,6 +220,55 @@ def wire_app(tmp_path, monkeypatch):
         wait_for_startup(app, client)
         client.cookies.set("coding2api_session", create_session_token("root", SECRET))
         yield app, client, wire
+
+
+def test_chat_history_after_refusal_and_scoped_diagnostics(wire_app, monkeypatch):
+    app, client, wire = wire_app
+    import_account(client)
+    wait_for_probes(app, client)
+    key = app.state.api_keys.create("root", "comparison", provider_binding="miora")
+    monkeypatch.setenv("MIORA_DIAGNOSTIC_KEY_ID", key["id"])
+    headers = {"Authorization": "Bearer " + key["api_key"]}
+    path = "/v1/chat/completions"
+    first = {"role": "user", "content": "Hi"}
+    reply = {"role": "assistant", "content": "Hello", "reasoning_content": "样例"}
+    repeat = {"role": "user", "content": "fixture-private"}
+    body = {"model": MODEL, "max_tokens": 8192, "max_completion_tokens": None,
+            "messages": [first]}
+    wire.next_turn = "plain"
+    initial = client.post(path, json=body, headers=headers)
+    assert initial.status_code == 200
+    assert "within 8192 tokens" in wire.prompts[0]
+    wire.next_turn = "refusal"
+    failed = client.post(path, json=body | {"stream": True, "max_tokens": 128000,
+        "messages": [first, reply, repeat, repeat]}, headers=headers)
+    assert failed.status_code == 400
+    assert failed.json()["error"]["code"] == "upstream_refusal"
+    assert len(wire.prompts) == 2
+    assert wire.prompts[-1].count("fixture-private") == 2
+    assert wire.prompts[-1].count("样例") == 1
+    wire.next_turn = "plain"
+    follow = body | {"messages": [first, reply, {"role": "user", "content": "Say hello"}]}
+    assert client.post(path, json=follow, headers=headers).status_code == 200
+    assert len(wire.prompts) == 3 and "fixture-private" not in wire.prompts[-1]
+    other = client.post(path, json=body, headers=api_headers(app))
+    assert other.status_code == 200
+    assert app.state.services.log_repo.flush()
+
+    def comparison(response):
+        logs = client.get("/api/logs", params={"request_id": response.headers["x-request-id"]})
+        return [row["message"] for row in logs.json()["lines"]
+                if row["message"].startswith("Miora comparison:")]
+
+    assert not comparison(other)
+    messages = comparison(failed)
+    assert len(messages) == 2
+    assert any(f"stage=ingress bytes={len(failed.request.content)} " in s for s in messages)
+    assert any(f"stage=acp_text bytes={len(wire.prompts[1].encode())} " in s for s in messages)
+    for message in messages:
+        assert "legacy=128000 completion=null camel=absent budget=128000" in message
+        assert "repeated_users=1 history_count=1 history=1:str/2/6" in message
+        assert "fixture-private" not in message and "样例" not in message
 
 
 def conversation(anthropic):

@@ -317,6 +317,12 @@ def client_handoff_contract(payload: dict) -> str:
     return contract
 
 
+def output_budget(payload: dict) -> Any:
+    """A null completion limit leaves the caller's legacy limit in effect."""
+    value = payload.get("max_completion_tokens")
+    return payload.get("max_tokens") if value is None else value
+
+
 def prepare_prompt(payload: dict) -> list[dict]:
     """ACP text/image blocks：每轮完整历史隔离发送，保留角色、图片与客户端工具结果。"""
     definitions = _definitions(payload)
@@ -331,7 +337,7 @@ def prepare_prompt(payload: dict) -> list[dict]:
             "Attached image blocks correspond in order to image_index 1.."
             f"{len(image_blocks)} in Conversation JSON.\n"
         )
-    budget = payload.get("max_completion_tokens", payload.get("max_tokens"))
+    budget = output_budget(payload)
     if budget is not None:
         if type(budget) is not int or budget <= 0:
             raise MioraToolRequestError("Miora 输出 token 预算必须是正整数")

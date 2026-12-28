@@ -154,6 +154,14 @@ codex -c "model_providers.neon2api={ name='neon2api', base_url='http://127.0.0.1
 | `ALLOWED_HOSTS` | 允许访问的 Host 白名单 |
 | `TRUST_PROXY_HEADERS` | 置于反代后启用，信任 `X-Forwarded-For` / `X-Forwarded-Proto` |
 
+### Miora 请求对照（可选）
+
+仅在诊断期间将环境变量 `MIORA_DIAGNOSTIC_KEY_ID` 设为目标 API Key 的数据库 ID，勿填写密钥。重启生效，移除后重启关闭。默认关闭。使用专绑 Miora 的 Key 调用 `/v1/chat/completions`，按响应头 `X-Request-ID` 在服务端日志查找 `Miora comparison`。
+
+- `ingress` 记录解析成功的入站请求体字节数，`acp_text` 记录该 Key 向 Miora 提交的文本块 UTF-8 总字节数，后者不含图片和 RPC 封装。两者口径不同。
+- `legacy / completion / camel` 分别对应 `max_tokens / max_completion_tokens / maxTokens`。非空的 completion 优先，为空时使用 legacy。camel 不参与预算。ACP 以文本提示表达输出预算，无法保证硬截断。
+- `repeated_users` 统计与前一条完全一致的相邻用户消息，`history` 仅列最近八条含推理字段的助手消息的零起始位置、类型及字符串字符数和字节数。不写入消息正文、工具定义或指纹。
+
 ---
 
 ## 架构与文档

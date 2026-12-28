@@ -146,6 +146,31 @@ def test_request_shape_logs_only_allowlist_and_counts(caplog, choice, effort):
     assert "SECRET" not in caplog.text and "secret-invalid" not in caplog.text
 
 
+def test_comparison_requires_explicit_matching_key(monkeypatch):
+    from src.provider.miora import diagnostics
+
+    monkeypatch.setattr(diagnostics, "get_api_key_id", lambda: "fixture-a")
+    monkeypatch.delenv("MIORA_DIAGNOSTIC_KEY_ID", raising=False)
+    assert not diagnostics.enabled()
+    monkeypatch.setenv("MIORA_DIAGNOSTIC_KEY_ID", "fixture-b")
+    assert not diagnostics.enabled()
+    monkeypatch.setenv("MIORA_DIAGNOSTIC_KEY_ID", "fixture-a")
+    assert diagnostics.enabled()
+
+
+def test_comparison_does_not_echo_untrusted_values(caplog):
+    from src.provider.miora.diagnostics import log_shape
+
+    caplog.set_level(logging.INFO)
+    log_shape({"messages": [
+        {"role": "assistant", "reasoning_content": value}
+        for value in (None, "", {"private": "PRIVATE"}, "PRIVATE")
+    ], "maxTokens": "PRIVATE", "max_tokens": 0, "tools": []}, body_bytes=200)
+    assert "legacy=0 completion=absent camel=other budget=0" in caplog.text
+    assert "history=0:null,1:str/0/0,2:other,3:str/7/7" in caplog.text
+    assert "PRIVATE" not in caplog.text
+
+
 @pytest.mark.parametrize(("value", "expected"), [(None, "null"), (True, "boolean"), (1, "number"),
     (1.2, "number"), ("s", "string"), ([], "array"), ({}, "object"), (object(), "other")])
 def test_diagnostic_type_is_finite(value, expected):

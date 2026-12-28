@@ -18,7 +18,7 @@ from fastapi import Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from ..auth.access import model_allowed, parse_provider_bindings
-from ..compat.openai.request import ChatRequest, InvalidRequest
+from ..compat.openai.request import ChatRequest, InvalidRequest, parse_chat_request
 from ..config import Settings
 from ..engine.compress import estimate_messages
 from ..engine.executor import Executor, NoHealthyCredential, StreamSink
@@ -26,6 +26,7 @@ from ..engine.sse import SSE_COMMENT
 from ..key_quota import Lease, QuotaExceeded
 from ..model_alias import alias_target
 from ..provider.base import Model, aclose_stream
+from ..provider.miora import diagnostics
 from ..request_context import MIORA_CATALOG_SCOPE_KEY
 from ..runtime_settings import RuntimeSettings
 from .account_models import account_model_tables
@@ -142,8 +143,12 @@ async def dispatch_compat(
     body = await read_json_body(request)
     if on_body is not None:
         on_body(body)
+    chat = parse(body)
+    if (parse is parse_chat_request and diagnostics.enabled()
+            and parse_provider_bindings(principal.provider_binding) == ("miora",)):
+        diagnostics.log_shape(body, body_bytes=len(await request.body()))
     return await dispatch_chat(
-        get_services(request), executor, settings, request, principal, parse(body),
+        get_services(request), executor, settings, request, principal, chat,
         translator_for=translator_for, convert=convert,
     )
 
