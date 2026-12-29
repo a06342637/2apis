@@ -156,7 +156,7 @@ codex -c "model_providers.neon2api={ name='neon2api', base_url='http://127.0.0.1
 
 ### Miora 请求对照（可选）
 
-仅在诊断期间将环境变量 `MIORA_DIAGNOSTIC_KEY_ID` 设为目标 API Key 的数据库 ID，勿填写密钥。重启生效，移除后重启关闭。默认关闭。使用专绑 Miora 的 Key 调用 `/v1/chat/completions`，按响应头 `X-Request-ID` 在服务端日志查找 `Miora comparison`。
+仅在诊断期间将环境变量 `MIORA_DIAGNOSTIC_KEY_ID` 设为目标 API Key 的数据库 ID，勿填写密钥。同时设置 `MIORA_DIAGNOSTIC_UNTIL_EPOCH` 为未来 24 小时内的 Unix 秒数，重启生效，到期自动停止采集。默认关闭，缺少截止时间或使用通配符均不启用。仅目标 Key 在明确拒绝后最多额外观察 250 毫秒，记录同一请求的 RPC 结果分类和 GET/POST 来源，不重放请求。使用专绑 Miora 的 Key 调用 `/v1/chat/completions`，按响应头 `X-Request-ID` 在服务端日志查找 `Miora comparison`。
 
 - `ingress` 记录解析成功的入站请求体字节数，`acp_text` 记录该 Key 向 Miora 提交的文本块 UTF-8 总字节数，后者不含图片和 RPC 封装。两者口径不同。
 - `legacy / completion / camel` 分别对应 `max_tokens / max_completion_tokens / maxTokens`。非空的 completion 优先，为空时使用 legacy。camel 不参与预算。ACP 以文本提示表达输出预算，无法保证硬截断。

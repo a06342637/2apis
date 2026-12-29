@@ -2,6 +2,7 @@
 
 import logging
 import os
+import time
 from typing import Any
 
 from ...compat.openai.request import MAX_OUTPUT_TOKENS
@@ -10,11 +11,18 @@ from .events import SUCCESS_STOP_REASONS
 from .tools import output_budget
 
 logger = logging.getLogger(__name__)
+_MAX_DEADLINE = time.time() + 24 * 3600
 
 
 def enabled() -> bool:
     key_id = os.getenv("MIORA_DIAGNOSTIC_KEY_ID")
-    return bool(key_id) and key_id == get_api_key_id()
+    if not key_id or key_id == "*" or key_id != get_api_key_id():
+        return False
+    try:
+        deadline = int(os.getenv("MIORA_DIAGNOSTIC_UNTIL_EPOCH", ""))
+    except ValueError:
+        return False
+    return time.time() < deadline <= _MAX_DEADLINE
 
 
 def _limit(value: Any) -> str:
@@ -61,8 +69,9 @@ def log_shape(payload: dict, *, body_bytes: int = 0, prompt: list[dict] | None =
 
 
 _ACP_MISSING = object()
-_ACP_STAGES = ("prepare", "connect", "initialize", "set_model", "prompt", "stack_exit")
-_ACP_EVENTS = ("rpc_reply", "end_turn", "notification")
+_ACP_STAGES = ("prepare", "connect", "initialize", "set_model", "prompt", "stack_exit",
+               "late_rpc_missing")
+_ACP_EVENTS = ("rpc_reply", "late_rpc_reply", "end_turn", "notification")
 _ACP_METHODS = (
     "initialize", "session/new", "session/load", "session/set_model",
     "session/set_mode", "session/prompt", "session/endTurn", "session/update",
@@ -103,20 +112,22 @@ def acp_stage(stage: str) -> None:
 
 
 def acp_observe(event: str, payload: Any, *, method: Any = _ACP_MISSING,
-                is_prompt: bool = False) -> None:
+                is_prompt: bool = False, source: str = "unknown") -> None:
     try:
         if not enabled():
             return
         kind = _acp_label(event, _ACP_EVENTS)
         root = _acp_dict(payload)
-        body = _acp_dict(root.get("result")) if kind == "rpc_reply" else root
+        body = _acp_dict(root.get("result")) if kind in ("rpc_reply", "late_rpc_reply") else root
         raw_error = root.get("error", body.get("error", _ACP_MISSING))
         err = _acp_dict(raw_error)
         data = _acp_dict(err.get("data"))
+        meta = _acp_dict(body.get("_meta", root.get("_meta")))
+        reason = meta.get("refusalReason", meta.get("reason", _ACP_MISSING))
         logger.info(
             "miora.acp event=%s method=%s prompt=%s result=%s error=%s "
             "stop=%s code=%s type=%s data=%s message=%s "
-            "errorCode=%s errorType=%s meta=%s",
+            "errorCode=%s errorType=%s meta=%s source=%s metaReason=%s dataCode=%s dataType=%s",
             kind, _acp_label(method, _ACP_METHODS), is_prompt is True,
             "result" in root, raw_error is not _ACP_MISSING,
             _acp_label(body.get("stopReason", root.get("stopReason", _ACP_MISSING)),
@@ -128,6 +139,10 @@ def acp_observe(event: str, payload: Any, *, method: Any = _ACP_MISSING,
             _acp_label(root.get("errorType", body.get("errorType", _ACP_MISSING)),
                        _ACP_TYPES),
             "_meta" in root or "_meta" in body or "_meta" in err or "_meta" in data,
+            _acp_label(source, ("get", "post", "unknown")),
+            _acp_label(reason, _ACP_TYPES + _ACP_REASONS),
+            _acp_code(data.get("code", _ACP_MISSING)),
+            _acp_label(data.get("type", _ACP_MISSING), _ACP_TYPES),
         )
     except Exception:
         # Never log an exception, raw frame, or fallback representation.

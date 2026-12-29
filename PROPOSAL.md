@@ -4,7 +4,7 @@
 
 OpenAI 兼容接口允许可空的输出限制。Miora 的 `output_budget` 选择非空的 `max_completion_tokens`，否则读取 `max_tokens`。两者均缺失或为空时不生成预算提示。显式零值仍拒绝。保持客户端提交的消息次数和顺序，禁止根据相同文本推断重试。上游明确返回 refusal 时终止本轮，不自动重放。
 
-通过 `MIORA_DIAGNOSTIC_KEY_ID` 选择单个已鉴权 Key。仅专绑 Miora 的 Chat Completions 请求记录入口结构，Miora ACP 提交阶段记录文本大小和结构，沿用原有 request_id 关联。不持久化跨轮正文或比较指纹。默认关闭，详见 README。
+通过 `MIORA_DIAGNOSTIC_KEY_ID` 选择单个已鉴权 Key，必须同时设置 24 小时内的 `MIORA_DIAGNOSTIC_UNTIL_EPOCH`。区分 GET 和 POST 终态来源，明确拒绝后仅观察同一 RPC 最多 250 毫秒，忽略内容且不重放，不改变错误分类。仅专绑 Miora 的 Chat Completions 请求记录入口结构，Miora ACP 提交阶段记录文本大小和结构，沿用原有 request_id 关联。不持久化跨轮正文或比较指纹。默认关闭，详见 README。
 
 在已有请求或会话匹配之后旁路观测 ACP 结果及错误形状。stop 优先取 result.stopReason；error、errorCode、errorType 优先取外层响应，缺失时才查看 result。显式 null 不当作缺失。data、message 和 _meta 只报告存在性，不解释内容。诊断不改写帧，不改变拒绝、异常、取消及正常响应的处理，不重试，也不据此推断上游原因或宣称已解决首次拒绝。
 

@@ -53,7 +53,8 @@ def test_private_strings_never_reach_record_arguments(caplog):
         "event": "rpc_reply", "method": "other", "prompt": "False",
         "result": "True", "error": "True", "stop": "other",
         "code": "other", "type": "other", "data": "True", "message": "True",
-        "errorCode": "other", "errorType": "other", "meta": "True",
+        "errorCode": "other", "errorType": "other", "meta": "True", "source": "unknown",
+        "metaReason": "absent", "dataCode": "absent", "dataType": "absent",
     }
     assert caplog.messages[0] == "miora.acp stage=other"
     for record in caplog.records:
@@ -94,7 +95,8 @@ def test_invalid_or_empty_payload(payload, caplog):
         "event": "rpc_reply", "method": "absent", "prompt": "False",
         "result": "False", "error": "False", "stop": "absent",
         "code": "absent", "type": "absent", "data": "False", "message": "False",
-        "errorCode": "absent", "errorType": "absent", "meta": "False",
+        "errorCode": "absent", "errorType": "absent", "meta": "False", "source": "unknown",
+        "metaReason": "absent", "dataCode": "absent", "dataType": "absent",
     }
 
 
@@ -195,3 +197,12 @@ def test_prompt_shape_counts_repeats_without_echoing_text(caplog):
                  "max_tokens": 42, "maxTokens": -1}, prompt=[{"text": "PRIVATE"}])
     assert "stage=acp_text bytes=7 legacy=42 completion=null camel=other" in caplog.text
     assert "repeated_users=1" in caplog.text and "PRIVATE" not in caplog.text
+
+
+def test_late_reply_safe_details(caplog):
+    payload = {"_meta": {"refusalReason": "PRIVATE"}, "error": {
+        "message": "PRIVATE", "data": {"code": -1, "type": "invalid_params", "value": "PRIVATE"}}}
+    fields = observe(caplog, "late_rpc_reply", payload, source="PRIVATE")
+    assert fields["source"] == fields["metaReason"] == "other"
+    assert fields["dataCode"] == "-1" and fields["dataType"] == "invalid_params"
+    assert "PRIVATE" not in caplog.text

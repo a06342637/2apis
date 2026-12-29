@@ -41,7 +41,7 @@ async def test_terminal_diagnostics_are_finite_and_reset(monkeypatch, source, re
         assert connection.prompt_stop_reason == (
             "missing" if source == "error" else reason if reason in ("end_turn", "refusal")
             else "missing" if reason is None else "unknown")
-        assert connection.prompt_terminal_source in ("rpc_result", "rpc_error", "get_end_turn")
+        assert connection.prompt_terminal_source in ("rpc_result", "rpc_error", "unknown_end_turn")
         # An unrelated following control RPC must not inherit previous terminal/callback state.
         async def empty_post(request):
             await connection._queue.put({"id": request["id"], "result": {}})
