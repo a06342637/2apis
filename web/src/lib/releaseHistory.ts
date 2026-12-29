@@ -9,6 +9,15 @@ export type ReleaseNote = {
 // Add one entry for every Neon2API release. Grouping and ordering are derived from the version.
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: "0.1.88", title: "Miora 普通答复兼容与超时归因修复",
+    categories: ["Miora", "兼容性", "统计"],
+    changes: [
+      "工具可选时，普通 JSON 标量答复保留原文，不再误报工具格式错误或追加纠正请求。必选函数和参数校验继续生效。",
+      "上游首事件超时等失败耗尽准入期限后保留真实错误及凭证，避免被后续账号排队超时覆盖。",
+      "保留插件、原生权限和明确拒绝保护。Miora 内部模型网关 HTTP 500 的具体原因仍待确认。",
+    ],
+  },
+  {
     version: "0.1.87", title: "Miora ACP 来源识别与限时诊断",
     categories: ["Miora", "诊断"],
     changes: [

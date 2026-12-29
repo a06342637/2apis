@@ -1,4 +1,9 @@
-# 2apis · v0.1.87
+# 2apis · v0.1.88
+
+## v0.1.88 Miora ordinary replies and timeout attribution
+
+Optional tool declarations now allow JSON scalar answers as unchanged text. Required functions, tool envelopes, argument validation, native permissions and explicit refusal handling retain their existing checks. Executed upstream failures that consume the admission deadline keep their original error and credential attribution. Existing plugins require no changes. The underlying Miora model gateway HTTP 500 cause remains unconfirmed.
+
 
 ## v0.1.87 Miora ACP transport and time-limited diagnostics
 
