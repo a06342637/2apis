@@ -443,6 +443,8 @@ class ExecutorDeps:
     # 粘性账号忙碌时自动溢出到空闲账号（多代理/子智能体并发防撞锁）。
     # 默认 False 保持独立单测语义；main.py 装配绑定 runtime（默认 True，可热更）。
     sticky_busy_spillover_enabled: Any = False
+    # Miora refusal recovery is opt-in and disabled by default.
+    miora_refusal_retry_enabled: bool | Callable[[], bool] = False
     # 截断续写上限：上游 finish_reason=length 时同凭证续写，最多该次数；
     # 0 关闭。续写在事件流包装器内完成，不参与凭证轮换
     max_auto_continues: int = 0
@@ -758,6 +760,36 @@ class Executor:
         self._dead_quota_probes: dict[str, tuple[float, bool]] = {}
 
     # ---------------------------------------------------- 请求作用域候选快照
+
+    MIORA_REFUSAL_RETRY_MAX_ELAPSED_SECONDS = 45.0
+
+    def _miora_refusal_retry_enabled(self) -> bool:
+        value = self._deps.miora_refusal_retry_enabled
+        return bool(value() if callable(value) else value)
+
+    def _pick_miora_refusal_retry_target(
+        self, current_id: str, target: ModelTarget, tried: set[str],
+    ) -> tuple[str, dict[str, Any], str] | None:
+        """Choose another healthy Miora credential, or restart the current one."""
+        scope = self._scope()
+        all_rows = scope.all_rows(self._registered(target))
+        rows = self._selectable(all_rows, target, int(time.time()), scope)
+        current_row = next(
+            (row for row in all_rows if row.credential_id == current_id),
+            None,
+        )
+        if current_row is None or current_row.provider != "miora":
+            return None
+        for candidate in rows:
+            if candidate.provider != "miora" or candidate.credential_id in tried:
+                continue
+            data = self._safe_credential_data(candidate.credential_id)
+            if data is not None:
+                return candidate.credential_id, data, "switch_credential"
+        data = self._safe_credential_data(current_id)
+        if data is not None:
+            return current_id, data, "same_credential_new_session"
+        return None
 
     def _new_scope(self, model: str | None = None, *, credential_ids: tuple[str, ...] = (),
                    credential_models: dict[str, dict[str, Model]] | None = None,
@@ -1652,6 +1684,9 @@ class Executor:
         # 原号重试一次；`effort_cap` 覆盖后续轮次的出站档位。
         effort_cap: str | None = None
         effort_retried = False
+        refusal_retry_error: UpstreamTurnFailure | None = None
+        refusal_retry_credential_id: str | None = None
+        refusal_retries_used = 0
         # 内容拒绝（可识别的上游内容/渠道风控）：不换号、不冷却、不转回退
         # 模型；本项直接收尾。真正记账/冻结命中在 `_record_content_rejection`。
         content_rejected = False
@@ -1685,6 +1720,15 @@ class Executor:
             pinned = None
             pick = prepared
             if pick is None:
+                if refusal_retry_error is not None:
+                    self._record_unclassified_failure(
+                        username=state.username, provider_id="miora",
+                        credential_id=refusal_retry_credential_id or "",
+                        model=target.model,
+                        started=state.started, error=refusal_retry_error,
+                        usage=state.translator.usage)
+                    state.recorded = True
+                    raise refusal_retry_error
                 # 走到这里 emitted 必为 False：已出帧的路径在上面 `if emitted or
                 # not should_rotate` 就 return 了，所以 `terminal()` 在这里**必定**
                 # 抛 `_ModelExhausted`（交给回退链下一项）。直接抛，不留永远
@@ -1886,6 +1930,34 @@ class Executor:
                 turn_error = await self._credit_turn_failure(
                     error, credential_id, provider_id, allow_rotate=not emitted)
                 if turn_error is None:
+                    can_retry = (refusal_retries_used == 0 and self._miora_refusal_retry_enabled()
+                                 and provider_id == "miora" and not emitted
+                                 and isinstance(error, UpstreamIncompleteResponse)
+                                 and error.stop_reason == "refusal"
+                                 and error.retryable_before_output
+                                 and self._clock() - state.started
+                                 < self.MIORA_REFUSAL_RETRY_MAX_ELAPSED_SECONDS)
+                    if can_retry:
+                        retry_target = self._pick_miora_refusal_retry_target(
+                            credential_id, target, tried)
+                        if retry_target is None:
+                            self._record_unclassified_failure(
+                                username=state.username, provider_id=provider_id,
+                                credential_id=credential_id, model=target.model,
+                                started=state.started, error=error,
+                                usage=state.translator.usage)
+                            state.recorded = True
+                            raise error
+                        refusal_retries_used = 1
+                        refusal_retry_error = error
+                        state.translator.usage = None
+                        retry_id, retry_data, retry_mode = retry_target
+                        refusal_retry_credential_id = retry_id
+                        pinned = (retry_id, retry_data)
+                        logger.info(
+                            "Miora refusal recovery retry mode=%s credential=%s elapsed_ms=%d",
+                            retry_mode, retry_id, _elapsed_ms(state.started))
+                        continue
                     self._record_unclassified_failure(
                         username=state.username, provider_id=provider_id,
                         credential_id=credential_id,
@@ -2506,6 +2578,9 @@ class Executor:
         # 推理档位降级：与 _stream_loop 同口径（上游拒档 → 原号降一档重试一次）
         effort_cap: str | None = None
         effort_retried = False
+        refusal_retries_used = 0
+        refusal_retry_error: UpstreamTurnFailure | None = None
+        refusal_retry_credential_id: str | None = None
         prefer_native_tools = (
             _has_active_client_tools(request)
             and (not target.forced or len(target.providers) > 1)
@@ -2524,6 +2599,14 @@ class Executor:
             pinned = None
             pick = prepared
             if pick is None:
+                if refusal_retry_error is not None:
+                    self._record_unclassified_failure(
+                        username=username, provider_id="miora",
+                        credential_id=refusal_retry_credential_id or "",
+                        model=target.model,
+                        started=started, error=refusal_retry_error,
+                        usage=None)
+                    raise refusal_retry_error
                 if last_kind in REJECT_KINDS:
                     # 所有候选上游都拒绝了该模型：400 而非 503
                     raise InvalidRequest(_reject_message(
@@ -2631,6 +2714,36 @@ class Executor:
                     error, credential_id, provider_id,
                     allow_rotate=all(e.kind is EventKind.USAGE for e in events))
                 if turn_error is None:
+                    can_retry = (refusal_retries_used == 0 and self._miora_refusal_retry_enabled()
+                                 and provider_id == "miora"
+                                 and all(e.kind is EventKind.USAGE for e in events)
+                                 and isinstance(error, UpstreamIncompleteResponse)
+                                 and error.stop_reason == "refusal"
+                                 and error.retryable_before_output
+                                 and self._clock() - started
+                                 < self.MIORA_REFUSAL_RETRY_MAX_ELAPSED_SECONDS)
+                    if can_retry:
+                        retry_target = self._pick_miora_refusal_retry_target(
+                            credential_id, target, tried)
+                        if retry_target is None:
+                            original_usage = _last_usage(events)
+                            self._record_unclassified_failure(
+                                username=username, provider_id=provider_id,
+                                credential_id=credential_id, model=target.model,
+                                started=started, error=error,
+                                usage=original_usage)
+                            raise error
+                        refusal_retries_used = 1
+                        refusal_retry_error = error
+                        events.clear()
+                        first_event_at = None
+                        retry_id, retry_data, retry_mode = retry_target
+                        refusal_retry_credential_id = retry_id
+                        pinned = (retry_id, retry_data)
+                        logger.info(
+                            "Miora refusal recovery retry mode=%s credential=%s elapsed_ms=%d",
+                            retry_mode, retry_id, _elapsed_ms(started))
+                        continue
                     self._record_unclassified_failure(
                         username=username, provider_id=provider_id, credential_id=credential_id,
                         model=target.model, started=started, error=error, usage=_last_usage(events))

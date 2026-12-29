@@ -69,6 +69,11 @@ def log_shape(payload: dict, *, body_bytes: int = 0, prompt: list[dict] | None =
 
 
 _ACP_MISSING = object()
+_ACP_META_KEYS = frozenset(("refusalReason", "reason", "stopReason", "stopDetail",
+                            "category", "errorType", "errorCode", "code", "type",
+                            "status", "source", "usage", "quota", "model", "provider",
+                            "retryable", "traceId", "requestId", "sessionId", "details",
+                            "message", "error", "info", "warnings", "claudeCode", "miora"))
 _ACP_STAGES = ("prepare", "connect", "initialize", "set_model", "prompt", "stack_exit",
                "late_rpc_missing")
 _ACP_EVENTS = ("rpc_reply", "late_rpc_reply", "end_turn", "notification")
@@ -94,6 +99,18 @@ def _acp_label(value: Any, allowed: tuple[str, ...]) -> str:
     if value is _ACP_MISSING:
         return "absent"
     return value if type(value) is str and value in allowed else "other"
+
+
+def _acp_meta_keys(meta: dict) -> str:
+    """Return only safe top-level ACP _meta key names, never their values."""
+    safe = sorted({key for key in meta if type(key) is str and key in _ACP_META_KEYS})
+    filtered = len(safe) != len(meta)
+    if len(safe) > 12:
+        safe = safe[:12]
+        filtered = True
+    if filtered:
+        safe.append("other")
+    return ",".join(safe) if safe else "absent"
 
 
 def _acp_code(value: Any) -> int | str:
@@ -122,12 +139,22 @@ def acp_observe(event: str, payload: Any, *, method: Any = _ACP_MISSING,
         raw_error = root.get("error", body.get("error", _ACP_MISSING))
         err = _acp_dict(raw_error)
         data = _acp_dict(err.get("data"))
-        meta = _acp_dict(body.get("_meta", root.get("_meta")))
-        reason = meta.get("refusalReason", meta.get("reason", _ACP_MISSING))
+        meta = {}
+        for container in (body, root, err, data):
+            candidate = _acp_dict(container.get("_meta"))
+            if candidate:
+                meta = candidate
+                break
+        reason = _ACP_MISSING
+        for key in ("refusalReason", "reason", "stopReason", "stopDetail", "category", "errorType"):
+            if key in meta:
+                reason = meta[key]
+                break
         logger.info(
             "miora.acp event=%s method=%s prompt=%s result=%s error=%s "
             "stop=%s code=%s type=%s data=%s message=%s "
-            "errorCode=%s errorType=%s meta=%s source=%s metaReason=%s dataCode=%s dataType=%s",
+            "errorCode=%s errorType=%s meta=%s source=%s "
+            "metaReason=%s metaKeys=%s dataCode=%s dataType=%s",
             kind, _acp_label(method, _ACP_METHODS), is_prompt is True,
             "result" in root, raw_error is not _ACP_MISSING,
             _acp_label(body.get("stopReason", root.get("stopReason", _ACP_MISSING)),
@@ -141,6 +168,7 @@ def acp_observe(event: str, payload: Any, *, method: Any = _ACP_MISSING,
             "_meta" in root or "_meta" in body or "_meta" in err or "_meta" in data,
             _acp_label(source, ("get", "post", "unknown")),
             _acp_label(reason, _ACP_TYPES + _ACP_REASONS),
+            _acp_meta_keys(meta),
             _acp_code(data.get("code", _ACP_MISSING)),
             _acp_label(data.get("type", _ACP_MISSING), _ACP_TYPES),
         )

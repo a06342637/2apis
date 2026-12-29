@@ -368,6 +368,9 @@ HOT_SETTINGS: tuple[HotSetting, ...] = (
                "开启后将实时流式透传模型思考过程以压低首字，正文与工具 JSON 仍完整校验后下发；"
                "但已吐出思考后若上游触发 refusal 或工具格式异常，将直接返回错误由客户端重试。",
                group="miora_throttle"),
+    HotSetting("miora_refusal_retry_enabled", bool, "Miora 零输出拒答单次静默重试",
+               "默认关闭；仅允许零输出、零回调的 Miora refusal 单次恢复重试。",
+               group="miora_throttle"),
     HotSetting("miora_chat_min_interval", float, "Miora 聊天最小间隔（秒）",
                "同账号请求起点至少相隔此秒数，并向上小幅抖动；默认 5，0 关闭间隔。"
                "多个账号各自排队，不共享等待。配合滚动窗口降低突发频率。",
@@ -1230,6 +1233,10 @@ class RuntimeSettings:
     @property
     def miora_tool_stream_reasoning(self) -> bool:
         return bool(self.get("miora_tool_stream_reasoning"))
+
+    @property
+    def miora_refusal_retry_enabled(self) -> bool:
+        return bool(self.get("miora_refusal_retry_enabled"))
 
     @property
     def sticky_busy_spillover_enabled(self) -> bool:
