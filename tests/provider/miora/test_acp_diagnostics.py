@@ -54,7 +54,7 @@ def test_private_strings_never_reach_record_arguments(caplog):
         "result": "True", "error": "True", "stop": "other",
         "code": "other", "type": "other", "data": "True", "message": "True",
         "errorCode": "other", "errorType": "other", "meta": "True", "source": "unknown",
-        "metaReason": "absent", "dataCode": "absent", "dataType": "absent",
+        "metaReason": "absent", "metaKeys": "other", "dataCode": "absent", "dataType": "absent",
     }
     assert caplog.messages[0] == "miora.acp stage=other"
     for record in caplog.records:
@@ -96,7 +96,7 @@ def test_invalid_or_empty_payload(payload, caplog):
         "result": "False", "error": "False", "stop": "absent",
         "code": "absent", "type": "absent", "data": "False", "message": "False",
         "errorCode": "absent", "errorType": "absent", "meta": "False", "source": "unknown",
-        "metaReason": "absent", "dataCode": "absent", "dataType": "absent",
+        "metaReason": "absent", "metaKeys": "absent", "dataCode": "absent", "dataType": "absent",
     }
 
 

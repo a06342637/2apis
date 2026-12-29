@@ -9,6 +9,17 @@ function note(version: string): ReleaseNote {
 }
 
 describe("SystemReleaseHistory", () => {
+  it("v0.1.90展示 Miora 零输出拒答单次恢复、白名单诊断与紧凑 JSON 序列化", () => {
+    render(<SystemReleaseHistory currentVersion="0.1.90" />);
+    const release = screen.getByText("v0.1.90").closest("details")!;
+    expect(within(release).getByText("当前版本")).toBeInTheDocument();
+    expect(within(release).getByRole("link", { hidden: true }))
+      .toHaveAttribute("href", "https://github.com/a06342637/2apis/releases/tag/v0.1.90");
+    expect(release).toHaveTextContent("miora_refusal_retry_enabled");
+    expect(release).toHaveTextContent("_ACP_META_KEYS");
+    expect(release).toHaveTextContent("紧凑 JSON");
+  });
+
   it("v0.1.89展示 Miora 免审内置工具防护与旧思考精简", () => {
     render(<SystemReleaseHistory currentVersion="0.1.89" />);
     const release = screen.getByText("v0.1.89").closest("details")!;
@@ -139,8 +150,9 @@ describe("SystemReleaseHistory", () => {
     expect(versions).toContain("0.1.86");
     expect(versions).toContain("0.1.87");
     expect(versions).toContain("0.1.88");
-    expect(versions[0]).toBe("0.1.89");
-    expect(versions).toHaveLength(83);
+    expect(versions).toContain("0.1.89");
+    expect(versions[0]).toBe("0.1.90");
+    expect(versions).toHaveLength(84);
     expect(RELEASE_NOTES.filter(({ published }) => published === false).map(({ version }) => version))
       .toEqual(["0.1.57"]);
     expect(RELEASE_NOTES.every(({ title, changes, categories }) =>
@@ -177,6 +189,7 @@ describe("SystemReleaseHistory", () => {
         && !row.textContent?.includes("v0.1.86")
         && !row.textContent?.includes("v0.1.87")
         && !row.textContent?.includes("v0.1.88")
+        && !row.textContent?.includes("v0.1.90")
         && !row.textContent?.includes("v0.1.89"));
     expect(subgroups[0]).toHaveTextContent("v0.1.71 – v0.1.74");
     expect(subgroups[1]).toHaveTextContent("v0.1.66 – v0.1.70");
@@ -197,6 +210,7 @@ describe("SystemReleaseHistory", () => {
         && !row.textContent?.includes("v0.1.86")
         && !row.textContent?.includes("v0.1.87")
         && !row.textContent?.includes("v0.1.88")
+        && !row.textContent?.includes("v0.1.90")
         && !row.textContent?.includes("v0.1.89"));
     expect(rows[0]).toHaveTextContent("v0.1.74");
     expect(rows[0]).toHaveTextContent("SQLite 进程内写锁、中文上下文压缩校准、按模型空闲超时与到期积分告警");

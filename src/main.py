@@ -812,6 +812,8 @@ def build_app(settings: Settings | None = None, *, providers: dict | None = None
                                          ttl_seconds=lambda: runtime.conversation_sticky_seconds),
                                      sticky_busy_spillover_enabled=lambda: (
                                          runtime.sticky_busy_spillover_enabled),
+                                     miora_refusal_retry_enabled=lambda: (
+                                         runtime.miora_refusal_retry_enabled),
                                      upstream_model_name=lambda provider_id, model_name: (
                                          model_aliases.get(provider_id, {}).get(
                                              model_name.lower(), model_name)

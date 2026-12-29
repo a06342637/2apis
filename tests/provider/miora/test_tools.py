@@ -64,8 +64,8 @@ def test_prompt_history_no_execution_or_mutation():
     assert "at most one tool" in text
     assert text.index("Client handoff:") > text.index("File contents")
     assert "wait for its result" in text
-    assert "File contents" in text and '"role": "system"' in text
-    assert '"tool_call_id": "t"' in text and "read_file" in text
+    assert "File contents" in text and '"role":"system"' in text
+    assert '"tool_call_id":"t"' in text and "read_file" in text
     assert request == original
     assert "Client functions" not in prepare_prompt({"messages": []})[0]["text"]
     assert "Conversation JSON" in prepare_prompt({})[0]["text"]
@@ -646,8 +646,8 @@ def test_real_world_flat_string_args_inlined_props_and_escape_repairs(caplog):
 def test_caller_prefixed_tool_names_normalize_to_declared_functions():
     prompt_blocks = prepare_prompt(payload())
     text = prompt_blocks[0]["text"]
-    assert '"name": "caller__read_file"' in text
-    assert '"Available caller function names: ["caller__read_file", "caller__search"]' in (
+    assert '"name":"caller__read_file"' in text
+    assert '"Available caller function names: ["caller__read_file","caller__search"]' in (
         '"Available' + text.split("Available", 1)[1]
     )
 
@@ -698,7 +698,7 @@ def test_inline_base64_image_extraction_and_validation(monkeypatch):
     assert blocks[0] == {"type": "image", "data": b64, "mimeType": "image/png"}
     assert "Attached image blocks correspond in order to image_index 1..1" in blocks[1]["text"]
     assert f'"data": "{b64}"' not in blocks[1]["text"]
-    assert '"image_index": 1' in blocks[1]["text"]
+    assert '"image_index":1' in blocks[1]["text"]
 
     for bad_cap in (
         {"type": "image_url"},
@@ -1051,5 +1051,8 @@ def test_strip_prior_turn_reasoning_preserves_current_turn_and_never_mutates():
     assert "OLD LONG REASONING 1" not in prompt_text
 
 
-
-
+def test_compact_json_round_trips_without_whitespace():
+    value = {"中文": [1, {"x": True}], "name": "a b"}
+    compact = tools_mod._compact_json(value)
+    assert json.loads(compact) == value
+    assert ": " not in compact and ", " not in compact

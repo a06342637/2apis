@@ -1,6 +1,8 @@
 """Terminal diagnostics retain only safe enums and reset on every ACP RPC."""
 from __future__ import annotations
 
+import logging
+
 import httpx
 import pytest
 
@@ -76,3 +78,34 @@ async def test_mixed_prompt_rpc_error_diagnostics_never_claim_conflicting_refusa
         assert connection.prompt_terminal_source == "rpc_error"
         assert connection.prompt_stop_reason == "missing"
         assert "SECRET" not in caplog.text and "refusal" not in caplog.text
+
+
+def test_acp_meta_keys_are_safe_sorted_and_bounded():
+    from src.provider.miora.diagnostics import _acp_meta_keys
+    assert _acp_meta_keys({"reason": 1, "category": 2, "SECRET-key": 3}) == "category,reason,other"
+    assert _acp_meta_keys({}) == "absent"
+    legal = {key: i for i, key in enumerate(("reason", "category", "stopReason", "stopDetail",
+        "refusalReason", "errorType", "errorCode", "code", "type", "status", "source",
+        "usage", "quota", "model"))}
+    assert _acp_meta_keys(legal).endswith(",other")
+    assert _acp_meta_keys({"SECRET-key": 1}) == "other"
+
+
+def test_acp_observe_meta_reason_candidates_are_redacted(monkeypatch, caplog):
+    from src.provider.miora import diagnostics
+    with caplog.at_level(logging.INFO, logger=diagnostics.__name__):
+        monkeypatch.setattr(diagnostics, "enabled", lambda: True)
+        diagnostics.acp_observe(
+            "rpc_reply", {"result": {"_meta": {"stopDetail": "refusal", "secret value": "x"}}})
+        diagnostics.acp_observe("rpc_reply", {"_meta": {"reason": "refusal"}})
+        diagnostics.acp_observe("rpc_reply", {"error": {"_meta": {"category": "refusal"}}})
+        diagnostics.acp_observe("rpc_reply", {"error": {"data": {
+            "_meta": {"errorType": "refusal"}}}})
+        diagnostics.acp_observe("rpc_reply", {"result": {"_meta": {}}})
+    assert "metaReason=refusal" in caplog.text
+    assert "metaKeys=stopDetail,other" in caplog.text
+    assert "metaKeys=reason" in caplog.text
+    assert "metaKeys=category" in caplog.text
+    assert "metaKeys=errorType" in caplog.text
+    assert "metaKeys=absent" in caplog.text
+    assert "SECRET-key" not in caplog.text and "secret value" not in caplog.text

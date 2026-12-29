@@ -74,7 +74,7 @@
 
 ### 方式一：Docker Compose（推荐）
 
-支持 Linux AMD64 / ARM64。镜像示例跟随当前源码版本（`docker pull ghcr.io/a06342637/2apis:v0.1.89`），仅在对应镜像发布后可拉取；尚未发布的源码请使用下文的本地构建方式。
+支持 Linux AMD64 / ARM64。镜像示例跟随当前源码版本（`docker pull ghcr.io/a06342637/2apis:v0.1.90`），仅在对应镜像发布后可拉取；尚未发布的源码请使用下文的本地构建方式。
 
 ```bash
 cat > .env <<'EOF'
@@ -285,3 +285,10 @@ Miora 沙箱准备阶段若明确返回 `FailedOperation.RequestInProgress` 且�
 ### 小浣熊新模型命名归一与窗口解析（v0.1.67）
 
 补齐小浣熊近期新增与已有连字符版本号模型的规范命名映射（`sn-glm-5-4` → `glm-5.4`、`sn-kimi-k3-1-pro` → `kimi-k3.1-pro`、`sn-deepseek-v4-1-flash-1214` → `deepseek-v4.1-flash-1214`、`sn-sensenova-6-9-flash` → `sensenova-6.9-flash`），使 `kimi-k3.1-pro` 可与 CodeArts / Miora 同名合并、其余新品展示与对外 ID 统一使用小数点版本号；转发仍按真实目录原 ID 下发。同时解析上游目录 `params.context_window` 与 `params.max_tokens`，补齐小浣熊模型的上下文长度与最大输出元数据。
+
+
+## v0.1.90 Miora 零输出拒答单次恢复、白名单 _meta 诊断与紧凑 JSON 序列化
+
+- Plan A 新增 `miora_refusal_retry_enabled`，默认关闭。启用后只对零输出、零回调的 Miora `refusal` 做一次静默恢复，优先切换另一健康 Miora 凭证，再回退同凭证新 ACP session；重试前先探测额度，拒答不触发冷却、不跨渠道回退，且受 45 秒上限约束。
+- Plan B 严格使用 `_ACP_META_KEYS` 白名单记录 `_meta` 诊断，并扩展 `metaReason` 候选；不会泄露原始值或未知键。
+- Plan C 为 handoff contract、caller names 与 Conversation JSON 提供无损紧凑 JSON 序列化，保持字段和值不变。

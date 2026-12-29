@@ -681,3 +681,10 @@ APP_SECRET、账号、API Key 与 Tunnel 配置保留，应用不持有 Docker s
 - 小浣熊聊天 HTTP 403 或 SSE 错误帧中明确的 200114 仍终止当前请求，不跨账号重放。账号按 5、10、20、30 分钟递增隔离，较长的有效 Retry-After 仍生效。隔离期间的迟到响应不重复升级，原有长冷却不缩短。到期后用下一次正常请求验证，成功后清零。手动停用账号不会自动启用。
 - 凭证面板从本版开始记录最近成功对话、最近出口拦截和 200114 轮次。连续 3 轮提示检查权限。带 x-tt-system-error 的边缘拦截单列 upstream_edge_blocked，不累计账号失败。普通 429 支持 resetAt / reset_at 秒或毫秒时间戳，沿用上游提示和本地退避下限。保留 200108、200109 策略。
 - SQLite v54 增加三列。升级前备份，回退旧版时需同步恢复升级前的数据库。默认并发 2、启动间隔 5 秒、每分钟 6 次保持不变。
+
+
+## v0.1.90：Miora 零输出拒答单次恢复、白名单 _meta 诊断与紧凑 JSON 序列化
+
+- Plan A 新增 `miora_refusal_retry_enabled`，默认 `False`。启用后只对零输出、零回调的 Miora `refusal` 做一次静默恢复，优先另一健康 Miora 凭证，再回退同凭证新 ACP session；重试前先执行额度探测，拒答不触发冷却、不跨提供商回退，恢复窗口封顶 45 秒。
+- Plan B 严格使用 `_ACP_META_KEYS` 白名单记录 `_meta` 诊断，并扩展 `metaReason` 候选。诊断只保留允许的键名和安全原因，不泄露原始值或未知键。
+- Plan C 为 handoff contract、caller names 与 Conversation JSON 使用无损紧凑 JSON 序列化，保持字段和值不变。

@@ -1,4 +1,10 @@
-# 2apis · v0.1.89
+# 2apis · v0.1.90
+
+## v0.1.90 Miora zero-output refusal recovery, allowlisted _meta diagnostics, and compact JSON serialization
+
+- Plan A adds `miora_refusal_retry_enabled`, disabled by default. When enabled, one silent recovery is attempted only for a zero-output, zero-callback Miora `refusal`, preferring another healthy Miora credential and then a new ACP session on the same credential. Quota is probed before retry, refusal causes no cooldown or cross-provider escape, and the recovery window is capped at 45 seconds.
+- Plan B enforces the `_ACP_META_KEYS` allowlist and extends the safe `metaReason` candidates. Diagnostics never expose raw values or unknown keys.
+- Plan C uses lossless compact JSON serialization for the handoff contract, caller names, and Conversation JSON while preserving fields and values.
 
 ## v0.1.89 Miora auto-approved cloud tool guard and prior reasoning trim
 

@@ -9,6 +9,15 @@ export type ReleaseNote = {
 // Add one entry for every Neon2API release. Grouping and ordering are derived from the version.
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: "0.1.90", title: "Miora 零输出拒答单次恢复、白名单 _meta 诊断与紧凑 JSON 序列化",
+    categories: ["Miora", "拒答恢复", "诊断", "协议兼容"],
+    changes: [
+      "新增 miora_refusal_retry_enabled，默认关闭。启用后只对零输出零回调 refusal 做一次静默恢复，优先另一健康 Miora 凭证，再尝试同凭证新 ACP session；额度探测优先，45 秒封顶，不冷却、不跨渠道。",
+      "ACP 诊断严格按 _ACP_META_KEYS 白名单记录顶层键名，扩展 metaReason 候选，不泄露原始值或未知键。",
+      "handoff contract、caller names 与 Conversation JSON 使用无损紧凑 JSON 序列化，字段和值保持不变。",
+    ],
+  },
+  {
     version: "0.1.89", title: "Miora 免审内置工具防护与旧思考精简",
     categories: ["Miora", "工具桥接", "诊断"],
     changes: [

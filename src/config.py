@@ -133,6 +133,8 @@ class Settings(BaseSettings):
     # Miora 带客户端 tools 时是否实时流式透传模型思考（默认关）。
     # 已输出思考后禁止格式纠正；true refusal 始终不进行内部 prompt 重放。
     miora_tool_stream_reasoning: bool = False
+    # Miora 零输出拒答单次静默恢复重试，默认关闭以保持既有行为。
+    miora_refusal_retry_enabled: bool = False
     # 小浣熊首次导入后自动领取桌面端 / 移动端新人积分（幂等，各 3000 分）。
     raccoon_auto_claim_points_on_import: bool = True
     # 小浣熊后台自动续签（仅在配置外部续签服务或凭证含账号密码时生效）。
