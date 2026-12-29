@@ -9,6 +9,14 @@ export type ReleaseNote = {
 // Add one entry for every Neon2API release. Grouping and ordering are derived from the version.
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: "0.1.87", title: "Miora ACP 来源识别与限时诊断",
+    categories: ["Miora", "诊断"],
+    changes: [
+      "区分 GET 和 POST 通道。开启诊断后，明确拒绝时最多再观察 250 毫秒，记录同一 RPC 的迟到结果，不自动重放。",
+      "诊断默认关闭，需指定单个 Key 和 24 小时内的截止时间。日志仅记录脱敏信息，上游拒绝的具体原因仍待确认。",
+    ],
+  },
+  {
     version: "0.1.86", title: "Miora 可空输出预算回退与 ACP 脱敏诊断",
     categories: ["Miora", "兼容性", "诊断"],
     changes: [

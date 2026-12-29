@@ -1,4 +1,8 @@
-# 2apis · v0.1.86
+# 2apis · v0.1.87
+
+## v0.1.87 Miora ACP transport and time-limited diagnostics
+
+Diagnostics require both a single database key ID in `MIORA_DIAGNOSTIC_KEY_ID` and a Unix timestamp within 24 hours in `MIORA_DIAGNOSTIC_UNTIL_EPOCH`. Pass both variables into the container. Diagnostics now distinguish GET and POST. After a refusal, the selected request can wait up to 250 ms for a matching RPC reply. Only redacted fields are logged. The refusal remains final and the request is never replayed. The upstream cause remains unconfirmed.
 
 ## v0.1.86 Miora nullable output budget and redacted ACP diagnostics
 
