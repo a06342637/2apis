@@ -332,7 +332,6 @@ def test_calls_text_and_fenced_json():
         'Here is the result: {"tool_calls": [',
         '```json\n{"content":',
         "[]",
-        "null",
         "{}",
         '{"content":1,"tool_calls":[]}',
         '{"content":null,"tool_calls":{}}',

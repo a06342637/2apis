@@ -74,7 +74,7 @@
 
 ### 方式一：Docker Compose（推荐）
 
-支持 Linux AMD64 / ARM64。镜像示例跟随当前源码版本（`docker pull ghcr.io/a06342637/2apis:v0.1.87`），仅在对应镜像发布后可拉取；尚未发布的源码请使用下文的本地构建方式。
+支持 Linux AMD64 / ARM64。镜像示例跟随当前源码版本（`docker pull ghcr.io/a06342637/2apis:v0.1.88`），仅在对应镜像发布后可拉取；尚未发布的源码请使用下文的本地构建方式。
 
 ```bash
 cat > .env <<'EOF'
@@ -154,6 +154,10 @@ codex -c "model_providers.neon2api={ name='neon2api', base_url='http://127.0.0.1
 | `ALLOWED_HOSTS` | 允许访问的 Host 白名单 |
 | `TRUST_PROXY_HEADERS` | 置于反代后启用，信任 `X-Forwarded-For` / `X-Forwarded-Proto` |
 
+v0.1.88 的超时归因修正会保留上游尝试的真实错误及凭证。已执行的上游请求耗尽账号准入期限后，不再用后续的账号排队超时覆盖原始失败。实际未获得执行名额的超时仍记录为 `account_queue_timeout`。
+
+v0.1.88 允许 Miora 在工具选择为 auto 或 none 时，将数字、布尔值、null 和 JSON 字符串形式的普通答复按原文返回，不再误报工具响应格式错误。JSON 对象和数组仍需符合既有工具信封规则；required、指定函数、参数 schema、原生权限和明确拒绝处理保持原有约束。
+
 ### Miora 请求对照（可选）
 
 仅在诊断期间将环境变量 `MIORA_DIAGNOSTIC_KEY_ID` 设为目标 API Key 的数据库 ID，勿填写密钥。同时设置 `MIORA_DIAGNOSTIC_UNTIL_EPOCH` 为未来 24 小时内的 Unix 秒数，重启生效，到期自动停止采集。默认关闭，缺少截止时间或使用通配符均不启用。仅目标 Key 在明确拒绝后最多额外观察 250 毫秒，记录同一请求的 RPC 结果分类和 GET/POST 来源，不重放请求。使用专绑 Miora 的 Key 调用 `/v1/chat/completions`，按响应头 `X-Request-ID` 在服务端日志查找 `Miora comparison`。
@@ -195,6 +199,12 @@ Miora 沙箱准备阶段若明确返回 `FailedOperation.RequestInProgress` 且�
 
 - **API Key 渠道绑定升级为多选白名单**：`provider_binding` 支持逗号分隔多选渠道（空串 = 自动/全部渠道），保留已选顺序并去重，同时全链路兼容既有账号绑定（`credential_ids`）、正式分组绑定（`group_ids`）、`/v1/models`、`/v1/user/balance`、`/v1/tools/*`、Miora 预检与文生图/视频媒体服务。
 - **新增 Key 级模型别名（`api_keys.model_aliases`，Schema 51 → 52）**：语法与全局 `MODEL_ALIASES` 一致（`对外名=模型@渠道;…`），保存时严格校验段语法与目标模型存在性；请求入口按鉴权快照改写，优先级高于全局别名且不绕过模型白名单与渠道白名单。
+
+### v0.1.88 Miora 普通答复兼容与超时归因修复
+
+- 修复工具可选时普通 JSON 标量答复被误判为工具格式错误，保留原始文本，避免额外纠正请求。
+- 上游请求耗尽账号准入期限后，保留真实失败类型与凭证，不让后续排队错误覆盖归因。
+- 保留必选函数、参数 schema、原生权限及明确拒绝保护。Miora 网关 HTTP 500 的具体服务端原因仍待确认。
 
 ### v0.1.87 Miora ACP 来源识别与限时诊断
 
