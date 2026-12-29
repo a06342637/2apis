@@ -1,4 +1,10 @@
-# 2apis · v0.1.88
+# 2apis · v0.1.89
+
+## v0.1.89 Miora auto-approved cloud tool guard and prior reasoning trim
+
+The Miora tool-bridge instruction and handoff contract now explicitly forbid auto-approved built-in cloud tools (`ToolSearch`, `DeferExecuteTool`, `Fetch`/`WebFetch`, `WebSearch`, `Agent`/`Task`, `Skill`, `TodoWrite`, and MCP/cloud tools) and clarify that `caller__*` aliases exist only on the caller's machine. When serializing ACP `Conversation JSON`, `assistant.reasoning_content` strictly before the final `user` message is stripped while preserving current-turn reasoning and all client tool definitions and history.
+
+Diagnostics now include `fetch`, allowlisted built-in tool labels, and `invalid_native_start` subreasons (`repeat_pending` / `max_attempts`). Only zero-leak metadata/policy-blocked frames (`ToolSearch`, failed `DeferExecuteTool`, and `WebFetch` blocked by security center network policy) recover in-turn, and a validated caller JSON proposal is still required. Public `Fetch`/`Agent`/`WebSearch`, completed `DeferExecuteTool`, and `execute`/`edit` remain fail-closed; before any visible output, without permission callbacks or mutating attempts, only known non-mutating built-in blocks or `invalid_native_start`/`missing_client_proposal` share the single (`cap=1`) silent corrective retry budget (unknown `kind=other` outputs are not replayed).
 
 ## v0.1.88 Miora ordinary replies and timeout attribution
 
