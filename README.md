@@ -202,7 +202,7 @@ Miora 沙箱准备阶段若明确返回 `FailedOperation.RequestInProgress` 且�
 
 ### v0.1.89 Miora 免审内置工具防护与旧思考精简
 
-- Prompt 显式封禁 Miora 免审内置云端工具（`ToolSearch`、`DeferExecuteTool`、`Fetch`/`WebFetch`、`WebSearch`、`Agent`/`Task`、`Skill`、`TodoWrite` 及云端 MCP），并在编码 ACP `Conversation JSON` 时仅剥离早于最后一条 `user` 的旧轮次 `assistant.reasoning_content`（保留当轮思考、全部客户端工具定义与历史记录）。
+- Prompt 显式封禁 Miora 免审内置云端工具（`ToolSearch`、`DeferExecuteTool`、`Fetch`/`WebFetch`、`WebSearch`、`Agent`/`Task`、`Skill`、`TodoWrite` 及云端 MCP），并在携带客户端工具编码 ACP `Conversation JSON` 时仅剥离早于最后一条 `user` 的旧轮次 `assistant.reasoning_content`（无工具纯对话保持原样，保留当轮思考、全部客户端工具定义与历史记录）。
 - 诊断新增 `fetch` 类型、白名单内置工具标签（`tool=<label>`）与 `invalid_native_start` 子因（`repeat_pending` / `max_attempts`）；仅同回合容忍零数据泄漏的 `ToolSearch`、`DeferExecuteTool` 失败回执及 `WebFetch` 安全中心策略拦截，回合结束仍强制校验合法客户端 JSON 提案。
 - 公网 `Fetch`/`Agent`/`WebSearch`、`DeferExecuteTool` 完成输出与 `execute`/`edit` 继续严格拦截；未出可见帧、无权限回调且本轮无 `execute`/`edit` 接触时，仅针对已知非写内置工具拦截或 `invalid_native_start`/`missing_client_proposal` 共享 `cap=1` 预算静默纠偏重试 1 次（未知 `kind=other` 输出不重放）。
 

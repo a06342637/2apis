@@ -372,7 +372,9 @@ def prepare_prompt(payload: dict) -> list[dict]:
         prompt += f"Keep the final output within {budget} tokens (best-effort output budget).\n"
     # One name mapping for registry, forced choice, history tool names, and footer.
     wire_names = _caller_wire_names(definitions) if choice != "none" else {}
-    trimmed_messages = _strip_prior_turn_reasoning(prompt_messages)
+    trimmed_messages = (
+        _strip_prior_turn_reasoning(prompt_messages) if wire_names else prompt_messages
+    )
     serialized_messages = _alias_history_messages(trimmed_messages, wire_names)
     prompt += "\nConversation JSON:\n" + json.dumps(serialized_messages, ensure_ascii=False)
     if wire_names or choice == "none":
