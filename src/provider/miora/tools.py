@@ -904,6 +904,10 @@ def parse_response(text: str, payload: dict) -> list[Event]:
             ):
                 return [Event(kind=EventKind.CONTENT, content=text)]
             raise _response_error("invalid_json") from error
+    # Optional functions permit ordinary text, including JSON scalar literals.
+    # Preserve the original text. Objects and arrays still need a valid tool envelope.
+    if choice in ("auto", "none") and not isinstance(response, (dict, list)):
+        return [Event(kind=EventKind.CONTENT, content=text)]
     if not isinstance(response, dict) or set(response) != {"content", "tool_calls"}:
         raise _envelope_mismatch(response)
     content, calls = response["content"], response["tool_calls"]

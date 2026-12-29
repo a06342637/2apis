@@ -39,6 +39,7 @@ class MockMiora:
         self.streams = {}
         self.closed = 0
         self.next_turn = "initial"
+        self.plain_answer = "Hello"
         self.local_answer = None
         self.recovery_reply = None
         self.recovery_request_id = None
@@ -126,7 +127,7 @@ class MockMiora:
             await stream.queue.put(packet(permission))
             return httpx.Response(202)
         if self.next_turn == "plain":
-            text = "Hello"
+            text = self.plain_answer
         elif self.next_turn == "initial":
             text = json.dumps({"content": None, "tool_calls": [{"name": TOOL, "arguments": {}}]})
         elif self.next_turn in ("local-file", "local-file-with-metadata"):
