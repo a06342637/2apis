@@ -972,10 +972,12 @@ async def test_finish_shielded_and_aenter_aexit_complete_cleanup_under_asyncio_c
 
 async def test_acp_diagnostics_isolate_concurrent_keys_and_ignore_stale_frames(monkeypatch, caplog):
     import logging
+    import time
 
     from src import request_context
     from src.provider.miora import diagnostics
 
+    monkeypatch.setenv("MIORA_DIAGNOSTIC_UNTIL_EPOCH", str(int(time.time()) + 600))
     monkeypatch.setenv("MIORA_DIAGNOSTIC_KEY_ID", "selected")
     caplog.set_level(logging.INFO, logger=diagnostics.__name__)
     submitted = []

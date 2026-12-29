@@ -25,6 +25,9 @@ from src.request_context import (
 async def test_acp_stage_stack_exit_per_pre_prompt_attempt(
     monkeypatch, caplog, status, failure_stage, key_id,
 ):
+    import time
+
+    monkeypatch.setenv("MIORA_DIAGNOSTIC_UNTIL_EPOCH", str(int(time.time()) + 600))
     monkeypatch.setenv("MIORA_DIAGNOSTIC_KEY_ID", "test-selected-key")
     monkeypatch.setattr(diagnostics.logger, "disabled", False)
     monkeypatch.setattr(diagnostics.logger, "propagate", True)

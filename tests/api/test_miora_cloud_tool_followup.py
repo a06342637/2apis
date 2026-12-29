@@ -227,6 +227,9 @@ def test_chat_history_after_refusal_and_scoped_diagnostics(wire_app, monkeypatch
     import_account(client)
     wait_for_probes(app, client)
     key = app.state.api_keys.create("root", "comparison", provider_binding="miora")
+    import time
+
+    monkeypatch.setenv("MIORA_DIAGNOSTIC_UNTIL_EPOCH", str(int(time.time()) + 600))
     monkeypatch.setenv("MIORA_DIAGNOSTIC_KEY_ID", key["id"])
     headers = {"Authorization": "Bearer " + key["api_key"]}
     path = "/v1/chat/completions"

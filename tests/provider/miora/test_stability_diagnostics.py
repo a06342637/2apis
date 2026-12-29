@@ -152,6 +152,9 @@ def test_comparison_requires_explicit_matching_key(monkeypatch):
     monkeypatch.setattr(diagnostics, "get_api_key_id", lambda: "fixture-a")
     monkeypatch.delenv("MIORA_DIAGNOSTIC_KEY_ID", raising=False)
     assert not diagnostics.enabled()
+    import time
+
+    monkeypatch.setenv("MIORA_DIAGNOSTIC_UNTIL_EPOCH", str(int(time.time()) + 600))
     monkeypatch.setenv("MIORA_DIAGNOSTIC_KEY_ID", "fixture-b")
     assert not diagnostics.enabled()
     monkeypatch.setenv("MIORA_DIAGNOSTIC_KEY_ID", "fixture-a")

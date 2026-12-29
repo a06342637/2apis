@@ -134,6 +134,14 @@ async def _run_cancel_once(awaitable: Any) -> None:
         raise
 
 
+class _WireFrame(dict):
+    """Only local transport code sets the source, never a JSON property."""
+
+    def __init__(self, frame: dict, source: str):
+        super().__init__(frame)
+        self.source = source
+
+
 class AcpConnection:
     """单请求连接；关闭只释放连接，不删除项目、运行时或会话。"""
 
@@ -214,7 +222,7 @@ class AcpConnection:
     async def _read(self, response: httpx.Response) -> None:
         try:
             async for frame in jsonrpc_frames(response):
-                await self._publish(frame)
+                await self._publish(_WireFrame(frame, "get"))
             await self._queue.put(UpstreamProtocolViolation("Miora ACP 通知流提前结束"))
         except Exception as error:
             await self._queue.put(error)
@@ -261,7 +269,7 @@ class AcpConnection:
                             ):
                                 received_result = True
                             if expects_result:
-                                await self._publish(frame)
+                                await self._publish(_WireFrame(frame, "post"))
                 except (httpx.ReadError, httpx.RemoteProtocolError, httpx.ReadTimeout):
                     # 200 SSE 的 POST 读取中断与缺少终态的 EOF 同义；GET 决定能否恢复。
                     # 已派发的 RPC error 不会消失；非 prompt 控制请求仍上抛原异常。
@@ -279,7 +287,7 @@ class AcpConnection:
                     raise UpstreamProtocolViolation("Miora ACP 返回了无效响应")
                 _check_callback_ack(frame, is_callback_reply)
                 if expects_result:
-                    await self._publish(frame)
+                    await self._publish(_WireFrame(frame, "post"))
             elif response.status_code != 202:
                 raise UpstreamProtocolViolation("Miora ACP 返回了未知响应类型")
         except Exception as error:
@@ -324,6 +332,26 @@ class AcpConnection:
                     event.kind in (EventKind.CONTENT, EventKind.REASONING)
                     for event in parse_update(frame)))
 
+    async def _observe_late_reply(self, request_id: int, deadline: float) -> None:
+        """The refusal is final. Observe one matching RPC without yielding or replying."""
+        now = asyncio.get_running_loop().time
+        limit = min(deadline, now() + 0.25)
+        try:
+            async with asyncio.timeout_at(limit):
+                # A prefilled queue can be drained without ever suspending.
+                while now() < limit:
+                    frame = await self._queue.get()
+                    if (isinstance(frame, dict) and "method" not in frame
+                            and type(frame.get("id")) is int and frame["id"] == request_id
+                            and ("error" in frame or "result" in frame)):
+                        diagnostics.acp_observe(
+                            "late_rpc_reply", dict(frame), method="session/prompt",
+                            is_prompt=True, source=getattr(frame, "source", "unknown"))
+                        return
+        except TimeoutError:
+            pass
+        diagnostics.acp_stage("late_rpc_missing")
+
     async def rpc_frames(self, method: str, params: dict) -> AsyncIterator[
             dict | AcpPermissionDenied]:
         self._next_id += 1
@@ -363,6 +391,9 @@ class AcpConnection:
                     if frame.request_id == request_id:
                         post_eof = True
                 else:
+                    source = getattr(frame, "source", "unknown")
+                    if isinstance(frame, _WireFrame):
+                        frame = dict(frame)
                     if "method" in frame and "id" in frame:
                         self.prompt_callback_seen = True
                         self.prompt_callback_count += 1
@@ -388,7 +419,7 @@ class AcpConnection:
                                 await self._reject_request(frame)
                     elif frame.get("id") == request_id:
                         diagnostics.acp_observe(
-                            "rpc_reply", frame, method=method, is_prompt=is_prompt)
+                            "rpc_reply", frame, method=method, is_prompt=is_prompt, source=source)
                         result = frame
                         self.prompt_terminal_source = (
                             "rpc_error" if "error" in frame else "rpc_result")
@@ -424,17 +455,20 @@ class AcpConnection:
                             if (isinstance(candidate, dict)
                                     and candidate.get("sessionId") == session_id):
                                 diagnostics.acp_observe(
-                                    "end_turn", candidate, method="session/endTurn", is_prompt=True)
+                                    "end_turn", candidate, method="session/endTurn",
+                                    is_prompt=True, source=source)
                                 end_params = candidate
                                 reason = candidate.get("stopReason")
-                                self.prompt_terminal_source = "get_end_turn"
+                                self.prompt_terminal_source = f"{source}_end_turn"
                                 self.prompt_stop_reason = (
                                     reason if isinstance(reason, str) and reason in (
                                         (*SUCCESS_STOP_REASONS, *_FAILED_STOP_REASONS))
                                     else "missing" if reason is None else "unknown")
                                 if reason is not None and reason not in SUCCESS_STOP_REASONS:
-                                    # GET 明确宣告失败时立即结束；不能等待或借用
-                                    # POST 的成功 result 将本轮部分回答收成成功。
+                                    # Never let a later RPC change this terminal decision.
+                                    if (reason == "refusal" and result is None
+                                            and diagnostics.enabled()):
+                                        await self._observe_late_reply(request_id, deadline)
                                     label = reason if reason in _FAILED_STOP_REASONS else "unknown"
                                     logger.warning("Miora ACP turn failed: stop_reason=%s", label)
                                     is_refusal = (
