@@ -2030,7 +2030,10 @@ class Executor:
                 # 也不让上游连接白挂着。等完回到 while 顶部用 `pinned` 重开。
                 await asyncio.sleep(queued_wait)
                 continue
-            if not self._deps.scheduler.should_rotate(attempts) or emitted:
+            # A completed upstream attempt can consume the absolute admission budget.
+            # Finish with its real cause instead of acquiring an already-expired queue ticket.
+            if (not self._deps.scheduler.should_rotate(attempts) or emitted
+                    or self._admission_expired()):
                 if last_kind in REJECT_KINDS:
                     # 流已开始（200 已发出），以 invalid_request 错误帧结束
                     yield terminal(
@@ -2871,7 +2874,8 @@ class Executor:
                 # 租约与上游流都释放**之后**才等（同 _stream_loop）
                 await asyncio.sleep(queued_wait)
                 continue
-            if not self._deps.scheduler.should_rotate(attempts):
+            if (not self._deps.scheduler.should_rotate(attempts)
+                    or self._admission_expired()):
                 if last_kind in REJECT_KINDS:
                     raise InvalidRequest(_reject_message(
                         target.model, last_error, self._suggestions(target.model)))
@@ -3046,6 +3050,12 @@ class Executor:
                 lease.release()
                 self._account_queue.notify()
             raise
+
+    def _admission_expired(self) -> bool:
+        deadline = self._scope().admission_deadline
+        # Zero disables waiting but still allows immediately available reservations.
+        timeout = float(live(self._deps.account_admission_timeout_seconds)() or 0)
+        return deadline is not None and timeout > 0 and self._clock() >= deadline
 
     async def _prepare_execution(
         self, request: ChatRequest, target: ModelTarget, tried: set[str],

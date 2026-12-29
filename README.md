@@ -154,6 +154,8 @@ codex -c "model_providers.neon2api={ name='neon2api', base_url='http://127.0.0.1
 | `ALLOWED_HOSTS` | 允许访问的 Host 白名单 |
 | `TRUST_PROXY_HEADERS` | 置于反代后启用，信任 `X-Forwarded-For` / `X-Forwarded-Proto` |
 
+待发布的超时归因修正会保留上游尝试的真实错误及凭证。已执行的上游请求耗尽账号准入期限后，不再用后续的账号排队超时覆盖原始失败。实际未获得执行名额的超时仍记录为 `account_queue_timeout`。
+
 ### Miora 请求对照（可选）
 
 仅在诊断期间将环境变量 `MIORA_DIAGNOSTIC_KEY_ID` 设为目标 API Key 的数据库 ID，勿填写密钥。同时设置 `MIORA_DIAGNOSTIC_UNTIL_EPOCH` 为未来 24 小时内的 Unix 秒数，重启生效，到期自动停止采集。默认关闭，缺少截止时间或使用通配符均不启用。仅目标 Key 在明确拒绝后最多额外观察 250 毫秒，记录同一请求的 RPC 结果分类和 GET/POST 来源，不重放请求。使用专绑 Miora 的 Key 调用 `/v1/chat/completions`，按响应头 `X-Request-ID` 在服务端日志查找 `Miora comparison`。
