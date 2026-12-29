@@ -100,6 +100,9 @@ class MioraCloudToolBlocked(UpstreamTurnFailure):
     status_code = 422
     reason: str = ""
     retryable: bool = False
+    kind_label: str = "other"
+    tool_label: str = ""
+    safe_to_retry: bool = False
 
 
 _BENIGN_DENIAL_TEXTS = frozenset({
@@ -130,11 +133,29 @@ def _native_notice_texts(value: Any) -> list[str] | None:
     return texts
 
 
-_SAFE_TOOL_KINDS = frozenset({"read", "edit", "execute", "search", "other"})
+_SAFE_TOOL_KINDS = frozenset({"read", "edit", "execute", "search", "fetch", "other"})
+_SAFE_BUILTIN_TOOLS = {
+    "toolsearch": "tool_search",
+    "deferexecutetool": "defer_execute",
+    "fetch": "fetch",
+    "webfetch": "fetch",
+    "agent": "agent",
+    "websearch": "web_search",
+    "skill": "skill",
+}
 
 
 def _safe_tool_kind(value: Any) -> str:
     return value if isinstance(value, str) and value in _SAFE_TOOL_KINDS else "other"
+
+
+def _safe_builtin_tool(title: Any) -> str:
+    if not isinstance(title, str):
+        return ""
+    stripped = title.strip()
+    if not stripped:
+        return ""
+    return _SAFE_BUILTIN_TOOLS.get(stripped.split(None, 1)[0].lower(), "")
 
 
 def _native_output_shape(value: Any) -> str:
@@ -219,16 +240,58 @@ def _is_tool_use_error_text(text: str) -> bool:
     )
 
 
+_WEBFETCH_POLICY_BLOCK_MARKER = "webfetch blocked by security center network policy"
+
+
 def _is_sandbox_tool_error(
     update: dict,
     content_texts: list[str] | None,
     raw_texts: list[str] | None,
     *,
     verified_noop_cmd: bool = False,
+    tool_kind: str = "other",
+    builtin_tool: str = "",
 ) -> bool:
     """Allow an auto-approved cloud read-only/noop tool's empty/error notice (no data leak)."""
     raw = update.get("rawOutput")
     status = update.get("status")
+    if (
+        builtin_tool == "tool_search"
+        and status in ("completed", "failed")
+        and bool(content_texts)
+        and (raw is None or raw_texts is not None)
+    ):
+        return True
+    if (
+        builtin_tool == "defer_execute"
+        and status == "failed"
+        and bool(content_texts)
+        and (
+            raw is None
+            or raw_texts is not None
+            or (
+                isinstance(raw, dict)
+                and bool(raw)
+                and set(raw) <= {"is_error", "tool_error_code"}
+                and raw.get("is_error") is not False
+            )
+        )
+    ):
+        return True
+    if (
+        (tool_kind == "fetch" or builtin_tool == "fetch")
+        and status == "failed"
+        and bool(content_texts)
+        and all(_WEBFETCH_POLICY_BLOCK_MARKER in text for text in content_texts)
+        and (
+            raw is None
+            or (
+                raw_texts is not None
+                and all(_WEBFETCH_POLICY_BLOCK_MARKER in t for t in raw_texts)
+            )
+        )
+    ):
+        return True
     if (
         status == "failed"
         and bool(content_texts)
@@ -306,6 +369,7 @@ class _ToolHandoff:
     declared_names: frozenset[str] = frozenset()
     attempts: dict[str, str] = field(default_factory=dict)
     kinds: dict[str, str] = field(default_factory=dict)
+    builtin_tools: dict[str, str] = field(default_factory=dict)
     early_denials: set[str] = field(default_factory=set)
     noop_commands: set[str] = field(default_factory=set)
     caller_prefixed: set[str] = field(default_factory=set)
@@ -384,6 +448,10 @@ class _ToolHandoff:
                 content_texts,
                 raw_texts,
                 verified_noop_cmd=tool_id in self.noop_commands,
+                tool_kind=self.kinds.get(tool_id, _safe_tool_kind(update.get("kind"))),
+                builtin_tool=self.builtin_tools.get(
+                    tool_id, _safe_builtin_tool(update.get("title")),
+                ),
             )
         )
         # Only a matched local denial can make a failed update's {} an empty receipt.
@@ -409,14 +477,20 @@ class _ToolHandoff:
                 status if status in ("pending", "in_progress", "completed", "failed") else "other"
             )
             safe_kind = self.kinds.get(tool_id) or _safe_tool_kind(update.get("kind"))
+            tool_label = self.builtin_tools.get(tool_id) or _safe_builtin_tool(
+                update.get("title")
+            )
+            tool_diag = f" tool={tool_label}" if tool_label else ""
             raise self.blocked(
                 "native_output_present",
                 diagnostic=(
                     f" phase={'update' if is_update else 'start'} status={safe_status}"
                     f" raw_output={_native_output_shape(raw_output)}"
                     f" content={_native_output_shape(content)} denial_ack={state == 'denied'}"
-                    f" kind={safe_kind}"
+                    f" kind={safe_kind}{tool_diag}"
                 ),
+                kind_label=safe_kind,
+                tool_label=tool_label,
             )
         if is_new or is_repeat_pending_start:
             if update["sessionUpdate"] != "tool_call":
@@ -424,7 +498,11 @@ class _ToolHandoff:
             if status != "pending":
                 raise self.blocked("native_start_not_pending")
             if not is_new or len(self.attempts) >= MAX_NATIVE_TOOL_ATTEMPTS:
-                raise self.blocked("invalid_native_start")
+                subreason = "repeat_pending" if not is_new else "max_attempts"
+                raise self.blocked(
+                    "invalid_native_start",
+                    diagnostic=f" subreason={subreason}",
+                )
             title = _text(update.get("title"))
             if title.startswith("caller__") or (
                 update.get("kind") == "other" and title in self.declared_names
@@ -435,6 +513,9 @@ class _ToolHandoff:
                 self.caller_prefixed.add(tool_id)
                 return
             self.kinds[tool_id] = _safe_tool_kind(update.get("kind"))
+            tool_label = _safe_builtin_tool(title)
+            if tool_label:
+                self.builtin_tools[tool_id] = tool_label
             self.attempts[tool_id] = "denied" if tool_id in self.early_denials else "pending"
             self.early_denials.discard(tool_id)
             self.pending += 1
@@ -470,13 +551,25 @@ class _ToolHandoff:
         if not (has_text and self.only_unknown_caller_attempts()):
             raise self.blocked("missing_client_proposal")
 
-    def blocked(self, reason: str, *, diagnostic: str = "") -> MioraCloudToolBlocked:
+    def has_mutating_attempt(self) -> bool:
+        return any(kind in ("execute", "edit") for kind in self.kinds.values())
+
+    def blocked(
+        self,
+        reason: str,
+        *,
+        diagnostic: str = "",
+        kind_label: str = "other",
+        tool_label: str = "",
+    ) -> MioraCloudToolBlocked:
         logger.warning("Miora ACP turn blocked: upstream_tool_blocked "
                        "(client_functions=%s reason=%s pending=%s)%s",
                        self.allowed, reason, self.pending, diagnostic)
         error = MioraCloudToolBlocked(
             "Miora requested cloud tool execution; the gateway blocked it")
         error.reason = reason
+        error.kind_label = kind_label
+        error.tool_label = tool_label
         return error
 
 
@@ -1251,6 +1344,30 @@ class MioraClient(LazyClients):
                                 else:
                                     tool_seen = True
                             yield event
+                except MioraCloudToolBlocked as error:
+                    if not can_retry or emitted or not error.safe_to_retry:
+                        raise
+                    attempt += 1
+                    logger.info(
+                        "Miora cloud-tool block recovery: reason=%s kind=%s "
+                        "extra_turn_attempts=%d cap=1",
+                        error.reason, error.kind_label, attempt,
+                    )
+                    reset_first_event_deadline()
+                    current_prompt = [*prompt, {
+                        "type": "text",
+                        "text": (
+                            "\nCorrection: Your previous attempt invoked a Miora built-in cloud "
+                            "tool (such as ToolSearch, DeferExecuteTool, Fetch, WebSearch, or "
+                            "Agent), which is forbidden and was blocked. Do NOT invoke ANY "
+                            "native Miora tool. All caller__* functions exist only on the "
+                            "caller's machine. Follow the exact caller contract below and return "
+                            "only the JSON function proposal (or final text if no tool is "
+                            "needed).\n"
+                            + client_handoff_contract(payload)
+                        ),
+                    }]
+                    continue
                 except MioraToolResponseError as error:
                     if not can_retry or emitted:
                         raise
@@ -1584,6 +1701,35 @@ class MioraClient(LazyClients):
             except MioraCloudToolBlocked as error:
                 error.retryable = (
                     not yielded_visible and error.reason == "client_functions_disabled"
+                )
+                known_non_mutating = error.reason in (
+                    "invalid_native_start",
+                    "missing_client_proposal",
+                ) or (
+                    error.reason in (
+                        "native_output_present",
+                        "unconfirmed_native_failure",
+                        "pending_at_terminal",
+                    )
+                    and (
+                        error.kind_label in ("fetch", "search")
+                        or error.tool_label in (
+                            "fetch",
+                            "agent",
+                            "web_search",
+                            "tool_search",
+                            "defer_execute",
+                            "skill",
+                        )
+                    )
+                )
+                error.safe_to_retry = (
+                    tools
+                    and not yielded_visible
+                    and denial_ack_count == 0
+                    and error.kind_label not in ("execute", "edit")
+                    and not handoff.has_mutating_attempt()
+                    and known_non_mutating
                 )
                 raise
             except UpstreamIncompleteResponse as error:

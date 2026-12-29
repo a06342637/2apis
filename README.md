@@ -74,7 +74,7 @@
 
 ### 方式一：Docker Compose（推荐）
 
-支持 Linux AMD64 / ARM64。镜像示例跟随当前源码版本（`docker pull ghcr.io/a06342637/2apis:v0.1.88`），仅在对应镜像发布后可拉取；尚未发布的源码请使用下文的本地构建方式。
+支持 Linux AMD64 / ARM64。镜像示例跟随当前源码版本（`docker pull ghcr.io/a06342637/2apis:v0.1.89`），仅在对应镜像发布后可拉取；尚未发布的源码请使用下文的本地构建方式。
 
 ```bash
 cat > .env <<'EOF'
@@ -199,6 +199,12 @@ Miora 沙箱准备阶段若明确返回 `FailedOperation.RequestInProgress` 且�
 
 - **API Key 渠道绑定升级为多选白名单**：`provider_binding` 支持逗号分隔多选渠道（空串 = 自动/全部渠道），保留已选顺序并去重，同时全链路兼容既有账号绑定（`credential_ids`）、正式分组绑定（`group_ids`）、`/v1/models`、`/v1/user/balance`、`/v1/tools/*`、Miora 预检与文生图/视频媒体服务。
 - **新增 Key 级模型别名（`api_keys.model_aliases`，Schema 51 → 52）**：语法与全局 `MODEL_ALIASES` 一致（`对外名=模型@渠道;…`），保存时严格校验段语法与目标模型存在性；请求入口按鉴权快照改写，优先级高于全局别名且不绕过模型白名单与渠道白名单。
+
+### v0.1.89 Miora 免审内置工具防护与旧思考精简
+
+- Prompt 显式封禁 Miora 免审内置云端工具（`ToolSearch`、`DeferExecuteTool`、`Fetch`/`WebFetch`、`WebSearch`、`Agent`/`Task`、`Skill`、`TodoWrite` 及云端 MCP），并在携带客户端工具编码 ACP `Conversation JSON` 时仅剥离早于最后一条 `user` 的旧轮次 `assistant.reasoning_content`（无工具纯对话保持原样，保留当轮思考、全部客户端工具定义与历史记录）。
+- 诊断新增 `fetch` 类型、白名单内置工具标签（`tool=<label>`）与 `invalid_native_start` 子因（`repeat_pending` / `max_attempts`）；仅同回合容忍零数据泄漏的 `ToolSearch`、`DeferExecuteTool` 失败回执及 `WebFetch` 安全中心策略拦截，回合结束仍强制校验合法客户端 JSON 提案。
+- 公网 `Fetch`/`Agent`/`WebSearch`、`DeferExecuteTool` 完成输出与 `execute`/`edit` 继续严格拦截；未出可见帧、无权限回调且本轮无 `execute`/`edit` 接触时，仅针对已知非写内置工具拦截或 `invalid_native_start`/`missing_client_proposal` 共享 `cap=1` 预算静默纠偏重试 1 次（未知 `kind=other` 输出不重放）。
 
 ### v0.1.88 Miora 普通答复兼容与超时归因修复
 

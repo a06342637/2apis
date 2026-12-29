@@ -966,5 +966,90 @@ def test_sibling_call_metadata_and_declared_property_merge():
             parse_response(bad, payload(tool_choice="required"))
 
 
+def test_instruction_and_contract_forbid_auto_approved_cloud_tools():
+    request = payload()
+    text = prepare_prompt(request)[0]["text"]
+    header, contract = text.split("\nClient handoff:", 1)
+    for name in (
+        "ToolSearch",
+        "DeferExecuteTool",
+        "Fetch",
+        "WebFetch",
+        "WebSearch",
+        "Agent",
+        "Task",
+        "Skill",
+        "TodoWrite",
+    ):
+        assert name in header
+        assert name in contract
+    assert "never in Miora's deferred tool registry" in contract
+
+
+def test_strip_prior_turn_reasoning_preserves_current_turn_and_never_mutates():
+    from src.provider.miora.tools import _strip_prior_turn_reasoning
+
+    no_user = [{"role": "assistant", "content": "hi", "reasoning_content": "keep"}]
+    assert _strip_prior_turn_reasoning(no_user) is no_user
+    first_user = [
+        {"role": "user", "content": "q"},
+        {"role": "assistant", "content": "a", "reasoning_content": "keep"},
+    ]
+    assert _strip_prior_turn_reasoning(first_user) is first_user
+
+    history = [
+        {"role": "system", "content": "sys"},
+        "non-dict-sentinel",
+        {"role": "user", "content": "turn 1"},
+        {
+            "role": "assistant",
+            "content": "old answer",
+            "reasoning_content": "OLD LONG REASONING 1",
+            "tool_calls": [
+                {
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": '{"path":"a"}'},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "c1", "name": "read_file", "content": "data 1"},
+        {"role": "assistant", "content": "no reasoning here"},
+        {"role": "user", "content": "turn 2"},
+        {
+            "role": "assistant",
+            "content": None,
+            "reasoning_content": "CURRENT TURN REASONING",
+            "tool_calls": [
+                {
+                    "id": "c2",
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": '{"path":"b"}'},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "c2", "name": "read_file", "content": "data 2"},
+    ]
+    request = payload(messages=history)
+    original = copy.deepcopy(request)
+    prompt_text = prepare_prompt(request)[0]["text"]
+    conv_json = prompt_text.split("\nConversation JSON:\n", 1)[1].split(
+        "\nClient handoff:", 1
+    )[0]
+    loaded = json.loads(conv_json)
+
+    assert request == original
+    assert loaded[1] == "non-dict-sentinel"
+    assert "reasoning_content" not in loaded[3]
+    assert loaded[3]["content"] == "old answer"
+    assert loaded[3]["tool_calls"][0]["function"]["name"] == "caller__read_file"
+    assert loaded[4]["content"] == "data 1"
+    assert loaded[5] == {"role": "assistant", "content": "no reasoning here"}
+    assert loaded[7]["reasoning_content"] == "CURRENT TURN REASONING"
+    assert loaded[7]["tool_calls"][0]["function"]["name"] == "caller__read_file"
+    assert loaded[8]["content"] == "data 2"
+    assert "OLD LONG REASONING 1" not in prompt_text
+
+
 
 

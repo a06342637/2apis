@@ -9,6 +9,15 @@ export type ReleaseNote = {
 // Add one entry for every Neon2API release. Grouping and ordering are derived from the version.
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: "0.1.89", title: "Miora 免审内置工具防护与旧思考精简",
+    categories: ["Miora", "工具桥接", "诊断"],
+    changes: [
+      "Prompt 显式封禁 Miora 免审内置云端工具（ToolSearch、DeferExecuteTool、Fetch/WebFetch、WebSearch、Agent、Skill 等），并在携带客户端工具发往 ACP 时仅剥离早于最后一条 user 的旧轮次 assistant.reasoning_content，保留无工具纯对话、当轮思考与全部客户端工具定义。",
+      "诊断新增 fetch 类型、白名单内置工具标签与 invalid_native_start 子因；仅同回合容忍零数据泄漏的 ToolSearch、DeferExecuteTool 失败回执与 WebFetch 安全中心策略拦截，回合结束仍强制校验合法客户端 JSON 提案。",
+      "公网 Fetch/Agent/WebSearch 与 execute/edit 继续严格拦截；未出可见帧、无权限回调且本轮无写/执行接触时，仅对已知非写内置工具拦截共享 cap=1 预算静默纠偏重试 1 次。",
+    ],
+  },
+  {
     version: "0.1.88", title: "Miora 普通答复兼容与超时归因修复",
     categories: ["Miora", "兼容性", "统计"],
     changes: [

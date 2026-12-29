@@ -1,5 +1,11 @@
 # Neon2API 设计文档
 
+## v0.1.89：Miora 免审内置工具防护与旧思考精简
+
+- **源头禁令与旧思考精简**：`miora.tools` 在指令与契约中显式禁止 Miora 免审内置云端工具（`ToolSearch`、`DeferExecuteTool`、`Fetch`/`WebFetch`、`WebSearch`、`Agent`/`Task`、`Skill`、`TodoWrite` 及云端 MCP 工具），明确 `caller__*` 不存在于 Miora 延迟工具注册表；携带客户端工具编码 ACP `Conversation JSON` 时仅剥离早于最后一条 `user` 消息的旧轮次 `assistant.reasoning_content`（无工具纯对话保持原样，不改原 `payload`，当轮思考及全部客户端工具定义、`content`/`tool_calls`/`tool` 历史 100% 保留）。
+- **脱敏诊断与零泄漏同回合恢复**：`miora.client` 新增 `fetch` 类型与白名单内置工具标签（`tool=<label>`），`invalid_native_start` 区分 `subreason=repeat_pending`/`max_attempts`；仅放行零数据泄漏、零外部副作用的 `ToolSearch` 元数据查询、`DeferExecuteTool` 失败回执及 `WebFetch` 安全中心策略拦截，回合结束仍强制校验合法客户端 JSON 提案。
+- **有界静默纠偏重试**：公网 `Fetch`/`Agent`/`WebSearch`、`DeferExecuteTool` 完成输出与 `execute`/`edit` 继续 fail-closed 拦截；未出可见帧、无权限回调且本轮无 `execute`/`edit` 接触时，仅针对已知非写内置工具（`fetch`/`search`/`agent`/`web_search`/`tool_search`/`defer_execute`/`skill`）或 `invalid_native_start`/`missing_client_proposal` 共享 `cap=1` 预算静默新开隔离会话纠偏重试 1 次（未知 `kind=other` 输出不重放）。
+
 ## v0.1.88 Miora 普通答复兼容与超时归因修复
 
 修正超时归因。上游尝试耗尽绝对账号准入预算后，使用该次上游失败的类型和凭证记账并结束，不再进入已经过期的账号排队窗口。零等待配置仍允许立即获取名额，预算内仍执行原有重试策略。此次修改不改变上游推理超时阈值，不推断 Miora 无输出的内部原因。

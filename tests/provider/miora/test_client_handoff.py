@@ -267,24 +267,24 @@ async def test_unresolved_native_without_terminal_is_blocked(acp, api):
         await collect(acp, api, [native()])
 
 
-@pytest.mark.parametrize("frames,reason,pending", [
-    ([native(tool_id=None)], "invalid_tool_id", 0),
-    ([native(status="in_progress")], "native_start_not_pending", 0),
-    ([native(), native()], "invalid_native_start", 1),
-    ([native(), native("tool_call_update", status="failed")], "unconfirmed_native_failure", 1),
-    ([native(), FINISH], "pending_at_terminal", 1),
-    ([native()], "pending_without_failure", 1),
+@pytest.mark.parametrize("frames,reason,pending,extra", [
+    ([native(tool_id=None)], "invalid_tool_id", 0, ""),
+    ([native(status="in_progress")], "native_start_not_pending", 0, ""),
+    ([native(), native()], "invalid_native_start", 1, " subreason=repeat_pending"),
+    ([native(), native("tool_call_update", status="failed")], "unconfirmed_native_failure", 1, ""),
+    ([native(), FINISH], "pending_at_terminal", 1, ""),
+    ([native()], "pending_without_failure", 1, ""),
     ([*denied(), update("agent_message_chunk", "no function proposal"), FINISH],
-     "missing_client_proposal", 0),
+     "missing_client_proposal", 0, ""),
 ])
 async def test_block_logs_identify_cause_without_native_details(acp, api, caplog,
-                                                              frames, reason, pending):
+                                                              frames, reason, pending, extra):
     frames[0].setdefault("params", {}).setdefault("update", {}).update(
         title="PRIVATE FIXTURE PATH", rawInput={"command": "PRIVATE FIXTURE COMMAND"})
     with pytest.raises(MioraCloudToolBlocked):
         await collect(acp, api, frames)
     assert caplog.messages == ["Miora ACP turn blocked: upstream_tool_blocked "
-        f"(client_functions=True reason={reason} pending={pending})"]
+        f"(client_functions=True reason={reason} pending={pending}){extra}"]
     assert "PRIVATE FIXTURE" not in caplog.text
     assert [method for method, _ in acp.calls].count("session/prompt") == 1
 
@@ -1256,4 +1256,359 @@ async def test_session_setup_5xx_or_timeout_resets_cached_runtime_id(
         with pytest.raises(expected):
             _ = [event async for event in client.stream_chat(cred, PAYLOAD, "hy4flash-free")]
         assert client._account(cred).runtime_id == ""
+
+
+def test_safe_tool_kind_and_builtin_tool_labels():
+    from src.provider.miora.client import _safe_builtin_tool, _safe_tool_kind
+
+    assert _safe_tool_kind("fetch") == "fetch"
+    assert _safe_builtin_tool(None) == ""
+    assert _safe_builtin_tool("   ") == ""
+    assert _safe_builtin_tool("ToolSearch") == "tool_search"
+    assert _safe_builtin_tool("DeferExecuteTool") == "defer_execute"
+    assert _safe_builtin_tool("Fetch https://secret.example.com/path") == "fetch"
+    assert _safe_builtin_tool("WebFetch https://secret.example.com") == "fetch"
+    assert _safe_builtin_tool("Agent") == "agent"
+    assert _safe_builtin_tool("WebSearch query") == "web_search"
+    assert _safe_builtin_tool("Skill foo") == "skill"
+    assert _safe_builtin_tool("UnknownCustomTool secret") == ""
+
+
+async def test_invalid_native_start_max_attempts_logs_subreason(acp, api, caplog):
+    frames = [
+        frame for index in range(MAX_NATIVE_TOOL_ATTEMPTS + 1) for frame in denied(str(index))
+    ]
+    with pytest.raises(MioraCloudToolBlocked):
+        await collect(acp, api, frames + [update("agent_message_chunk", PROPOSAL), FINISH])
+    assert "reason=invalid_native_start" in caplog.text
+    assert "subreason=max_attempts" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("tool_kind", "title", "expected_diag"),
+    [
+        ("fetch", "Fetch https://public.example.com", "kind=fetch tool=fetch"),
+        ("other", "Agent", "kind=other tool=agent"),
+    ],
+)
+async def test_native_output_present_logs_builtin_tool_without_url(
+    acp, api, caplog, tool_kind, title, expected_diag,
+):
+    frames = [
+        native(tool_id="builtin-1", tool_kind=tool_kind, title=title),
+        native(
+            "tool_call_update",
+            tool_id="builtin-1",
+            status="completed",
+            rawOutput=[{"type": "text", "text": "PRIVATE PUBLIC OUTPUT"}],
+            content=[{
+                "type": "content",
+                "content": {"type": "text", "text": "PRIVATE PUBLIC OUTPUT"},
+            }],
+        ),
+        update("agent_message_chunk", PROPOSAL),
+        FINISH,
+    ]
+    with pytest.raises(MioraCloudToolBlocked):
+        await collect(acp, api, frames)
+    assert expected_diag in caplog.text
+    assert "public.example.com" not in caplog.text
+    assert "PRIVATE PUBLIC OUTPUT" not in caplog.text
+
+
+async def test_zero_leak_cloud_probes_recover_same_turn(acp, api):
+    frames = [
+        # 1. ToolSearch completed metadata lookup
+        native(tool_id="ts-1", tool_kind="other", title="ToolSearch"),
+        native(
+            "tool_call_update",
+            tool_id="ts-1",
+            status="completed",
+            rawOutput=[{"type": "text", "text": "Found 1 tool(s). Use DeferExecuteTool."}],
+            content=[{
+                "type": "content",
+                "content": {"type": "text", "text": "Found 1 tool(s). Use DeferExecuteTool."},
+            }],
+        ),
+        # 2. ToolSearch failed lookup with rawOutput=None
+        native(tool_id="ts-2", tool_kind="other", title="ToolSearch"),
+        native(
+            "tool_call_update",
+            tool_id="ts-2",
+            status="failed",
+            rawOutput=None,
+            content=[{"type": "content", "content": {"type": "text", "text": "No tools found."}}],
+        ),
+        # 3. DeferExecuteTool failed with text rawOutput
+        native(tool_id="def-1", tool_kind="other", title="DeferExecuteTool"),
+        native(
+            "tool_call_update",
+            tool_id="def-1",
+            status="failed",
+            rawOutput=[{"type": "text", "text": "Tool not found"}],
+            content=[{"type": "content", "content": {"type": "text", "text": "Tool not found"}}],
+        ),
+        # 4. DeferExecuteTool failed with dict error metadata
+        native(tool_id="def-2", tool_kind="other", title="DeferExecuteTool"),
+        native(
+            "tool_call_update",
+            tool_id="def-2",
+            status="failed",
+            rawOutput={"is_error": True, "tool_error_code": "404"},
+            content=[{"type": "content", "content": {"type": "text", "text": "Tool not found"}}],
+        ),
+        # 5. WebFetch blocked by Miora security center network policy
+        native(tool_id="wf-1", tool_kind="fetch", title="Fetch http://127.0.0.1:8080"),
+        native(
+            "tool_call_update",
+            tool_id="wf-1",
+            status="failed",
+            rawOutput=[{
+                "type": "text",
+                "text": "Error: WebFetch blocked by security center network policy",
+            }],
+            content=[{
+                "type": "content",
+                "content": {
+                    "type": "text",
+                    "text": "Error: WebFetch blocked by security center network policy",
+                },
+            }],
+        ),
+        update("agent_message_chunk", PROPOSAL),
+        FINISH,
+    ]
+    events = await collect(acp, api, frames)
+    assert [e.kind for e in events] == [EventKind.TOOL_CALLS, EventKind.FINISH]
+    assert events[0].tool_calls[0]["function"]["name"] == "read"
+    assert [method for method, _ in acp.calls].count("session/prompt") == 1
+
+
+@pytest.mark.parametrize(
+    "frames",
+    [
+        pytest.param([
+            native(tool_id="ts-prose", tool_kind="other", title="ToolSearch"),
+            native(
+                "tool_call_update",
+                tool_id="ts-prose",
+                status="completed",
+                rawOutput=[{"type": "text", "text": "Found 1 tool(s)."}],
+                content=[{"type": "text", "text": "Found 1 tool(s)."}],
+            ),
+            update("agent_message_chunk", "ordinary prose without proposal"),
+            FINISH,
+        ], id="tool-search-requires-caller-proposal"),
+        pytest.param([
+            native(tool_id="def-ok", tool_kind="other", title="DeferExecuteTool"),
+            native(
+                "tool_call_update",
+                tool_id="def-ok",
+                status="completed",
+                rawOutput=[{"type": "text", "text": "executed cloud payload"}],
+                content=[{"type": "text", "text": "executed cloud payload"}],
+            ),
+            update("agent_message_chunk", PROPOSAL),
+            FINISH,
+        ], id="defer-execute-completed-blocked"),
+        pytest.param([
+            native(tool_id="wf-other", tool_kind="fetch", title="Fetch https://example.com"),
+            native(
+                "tool_call_update",
+                tool_id="wf-other",
+                status="failed",
+                rawOutput=[{"type": "text", "text": "HTTP 500 server error"}],
+                content=[{"type": "text", "text": "HTTP 500 server error"}],
+            ),
+            update("agent_message_chunk", PROPOSAL),
+            FINISH,
+        ], id="webfetch-non-policy-failure-blocked"),
+        pytest.param([
+            native(tool_id="wf-ok", tool_kind="fetch", title="Fetch https://example.com"),
+            native(
+                "tool_call_update",
+                tool_id="wf-ok",
+                status="completed",
+                rawOutput=[{"type": "text", "text": "page body"}],
+                content=[{"type": "text", "text": "page body"}],
+            ),
+            update("agent_message_chunk", PROPOSAL),
+            FINISH,
+        ], id="webfetch-completed-blocked"),
+    ],
+)
+async def test_unsafe_cloud_tool_frames_remain_blocked(acp, api, frames):
+    with pytest.raises(MioraCloudToolBlocked):
+        await collect(acp, api, frames)
+
+
+async def test_non_mutating_cloud_block_retries_once_before_output(acp, api, monkeypatch):
+    from tests.provider.miora.test_client import RAW, FakeAcp
+
+    prompts_seen: list[list[dict]] = []
+
+    async def load_ok(self, method, params):
+        return RAW if method == "session/load" else {}
+
+    async def fetch_then_proposal(self, method, params):
+        if method != "session/prompt":  # pragma: no cover - call() 已桩住控制请求
+            yield {"jsonrpc": "2.0", "id": 1, "result": {}}
+            return
+        prompts_seen.append(params["prompt"])
+        if len(prompts_seen) == 1:
+            yield update("agent_thought_chunk", "discarded attempt 1 thought")
+            yield native(tool_id="fetch-1", tool_kind="fetch", title="Fetch https://example.com")
+            yield native(
+                "tool_call_update",
+                tool_id="fetch-1",
+                status="completed",
+                rawOutput=[{"type": "text", "text": "public page"}],
+                content=[{"type": "text", "text": "public page"}],
+            )
+            yield FINISH
+            return
+        yield update("agent_thought_chunk", "fresh attempt 2 thought")
+        yield update("agent_message_chunk", PROPOSAL)
+        yield FINISH
+
+    monkeypatch.setattr(FakeAcp, "call", load_ok)
+    monkeypatch.setattr(FakeAcp, "rpc_frames", fetch_then_proposal)
+    _, transport = api
+    cred = MioraCredential("long", uid="account")
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = MioraClient(short_client=http, stream_client=http, tool_block_retries=1)
+        events = [event async for event in client.stream_chat(cred, PAYLOAD, "hy4flash-free")]
+    assert len(prompts_seen) == 2
+    assert "Do NOT invoke ANY native Miora tool" in prompts_seen[1][-1]["text"]
+    assert [e.kind for e in events] == [EventKind.REASONING, EventKind.TOOL_CALLS, EventKind.FINISH]
+    assert events[0].content == "fresh attempt 2 thought"
+
+    # Double block respects cap=1 (at most 2 prompts).
+    prompts_seen.clear()
+
+    async def always_agent(self, method, params):
+        if method != "session/prompt":  # pragma: no cover - call() 已桩住控制请求
+            yield {"jsonrpc": "2.0", "id": 1, "result": {}}
+            return
+        prompts_seen.append(params["prompt"])
+        yield native(tool_id="agent-1", tool_kind="other", title="Agent")
+        yield native(
+            "tool_call_update",
+            tool_id="agent-1",
+            status="completed",
+            rawOutput=[{"type": "text", "text": "subagent answer"}],
+            content=[{"type": "text", "text": "subagent answer"}],
+        )
+        yield FINISH
+
+    monkeypatch.setattr(FakeAcp, "rpc_frames", always_agent)
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = MioraClient(short_client=http, stream_client=http, tool_block_retries=2)
+        with pytest.raises(MioraCloudToolBlocked):
+            _ = [event async for event in client.stream_chat(cred, PAYLOAD, "hy4flash-free")]
+    assert len(prompts_seen) == 2
+
+    # Visible reasoning already emitted -> never retries.
+    prompts_seen.clear()
+
+    async def thought_then_agent(self, method, params):
+        if method != "session/prompt":  # pragma: no cover - call() 已桩住控制请求
+            yield {"jsonrpc": "2.0", "id": 1, "result": {}}
+            return
+        prompts_seen.append(params["prompt"])
+        yield update("agent_thought_chunk", "already streamed thought")
+        yield native(tool_id="agent-2", tool_kind="other", title="Agent")
+        yield native(
+            "tool_call_update",
+            tool_id="agent-2",
+            status="completed",
+            rawOutput=[{"type": "text", "text": "subagent answer"}],
+            content=[{"type": "text", "text": "subagent answer"}],
+        )
+        yield FINISH
+
+    monkeypatch.setattr(FakeAcp, "rpc_frames", thought_then_agent)
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = MioraClient(
+            short_client=http, stream_client=http,
+            tool_block_retries=1, tool_stream_reasoning=True,
+        )
+        with pytest.raises(MioraCloudToolBlocked):
+            _ = [event async for event in client.stream_chat(cred, PAYLOAD, "hy4flash-free")]
+    assert len(prompts_seen) == 1
+
+    # edit tool kind -> never retries.
+    prompts_seen.clear()
+
+    async def edit_blocked(self, method, params):
+        if method != "session/prompt":  # pragma: no cover - call() 已桩住控制请求
+            yield {"jsonrpc": "2.0", "id": 1, "result": {}}
+            return
+        prompts_seen.append(params["prompt"])
+        yield native(tool_id="edit-1", tool_kind="edit", title="Write")
+        yield native(
+            "tool_call_update",
+            tool_id="edit-1",
+            status="completed",
+            rawOutput=[{"type": "text", "text": "wrote something"}],
+            content=[{"type": "text", "text": "wrote something"}],
+        )
+        yield FINISH
+
+    monkeypatch.setattr(FakeAcp, "rpc_frames", edit_blocked)
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = MioraClient(short_client=http, stream_client=http, tool_block_retries=1)
+        with pytest.raises(MioraCloudToolBlocked):
+            _ = [event async for event in client.stream_chat(cred, PAYLOAD, "hy4flash-free")]
+    assert len(prompts_seen) == 1
+
+    # Earlier execute attempt in same turn followed by missing_client_proposal -> never retries.
+    prompts_seen.clear()
+
+    async def denied_exec_then_prose(self, method, params):
+        if method != "session/prompt":  # pragma: no cover - call() 已桩住控制请求
+            yield {"jsonrpc": "2.0", "id": 1, "result": {}}
+            return
+        prompts_seen.append(params["prompt"])
+        yield native(tool_id="exec-mut", tool_kind="execute", title="Bash")
+        yield AcpPermissionDenied("exec-mut")
+        yield native("tool_call_update", tool_id="exec-mut", status="failed", rawOutput={})
+        yield update("agent_message_chunk", "no proposal after exec")
+        yield FINISH
+
+    monkeypatch.setattr(FakeAcp, "rpc_frames", denied_exec_then_prose)
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = MioraClient(short_client=http, stream_client=http, tool_block_retries=1)
+        with pytest.raises(MioraCloudToolBlocked):
+            _ = [event async for event in client.stream_chat(cred, PAYLOAD, "hy4flash-free")]
+    assert len(prompts_seen) == 1
+
+    # Prior mutating sandbox error without permission callback still prevents retry.
+    prompts_seen.clear()
+
+    async def sandbox_exec_then_prose(self, method, params):
+        if method != "session/prompt":  # pragma: no cover - call() 已桩住控制请求
+            yield {"jsonrpc": "2.0", "id": 1, "result": {}}
+            return
+        prompts_seen.append(params["prompt"])
+        yield native(tool_id="exec-sbx", tool_kind="execute", title="Bash")
+        yield native(
+            "tool_call_update",
+            tool_id="exec-sbx",
+            status="completed",
+            rawOutput={"exitCode": 1, "is_error": True, "stdout_bytes": 0},
+            content=[{
+                "type": "content",
+                "content": {"type": "text", "text": "Stdout: (empty)\nExit Code: 1"},
+            }],
+        )
+        yield update("agent_message_chunk", "no proposal after sandbox exec")
+        yield FINISH
+
+    monkeypatch.setattr(FakeAcp, "rpc_frames", sandbox_exec_then_prose)
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = MioraClient(short_client=http, stream_client=http, tool_block_retries=1)
+        with pytest.raises(MioraCloudToolBlocked):
+            _ = [event async for event in client.stream_chat(cred, PAYLOAD, "hy4flash-free")]
+    assert len(prompts_seen) == 1
 
