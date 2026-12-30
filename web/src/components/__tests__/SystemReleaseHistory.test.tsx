@@ -11,7 +11,8 @@ function note(version: string): ReleaseNote {
 describe("SystemReleaseHistory", () => {
   it("v0.1.91展示 CodeBuddy _meta 拒答诊断与 cloud-tool 日志一致性", () => {
     render(<SystemReleaseHistory currentVersion="0.1.91" />);
-    const release = screen.getByText("v0.1.91").closest("details")!;
+    const release = screen.getAllByTestId("release-item")
+      .find((row) => row.textContent?.includes("v0.1.91"))!;
     expect(within(release).getByText("当前版本")).toBeInTheDocument();
     expect(within(release).getByRole("link", { hidden: true }))
       .toHaveAttribute("href", "https://github.com/a06342637/2apis/releases/tag/v0.1.91");
