@@ -346,7 +346,7 @@ class AcpConnection:
                             and ("error" in frame or "result" in frame)):
                         diagnostics.acp_observe(
                             "late_rpc_reply", dict(frame), method="session/prompt",
-                            is_prompt=True, source=getattr(frame, "source", "unknown"))
+                            is_prompt=True, source=getattr(frame, "source", "unknown"), force=True)
                         return
         except TimeoutError:
             pass
@@ -418,15 +418,16 @@ class AcpConnection:
                             async with asyncio.timeout_at(deadline):
                                 await self._reject_request(frame)
                     elif frame.get("id") == request_id:
-                        diagnostics.acp_observe(
-                            "rpc_reply", frame, method=method, is_prompt=is_prompt, source=source)
-                        result = frame
-                        self.prompt_terminal_source = (
-                            "rpc_error" if "error" in frame else "rpc_result")
                         terminal = frame.get("result")
                         # RPC error is authoritative; a conflicting result is not a refusal.
                         reason = (terminal.get("stopReason")
                                   if "error" not in frame and isinstance(terminal, dict) else None)
+                        diagnostics.acp_observe(
+                            "rpc_reply", frame, method=method, is_prompt=is_prompt, source=source,
+                            force=(is_prompt and reason == "refusal"))
+                        result = frame
+                        self.prompt_terminal_source = (
+                            "rpc_error" if "error" in frame else "rpc_result")
                         self.prompt_stop_reason = (
                             reason if isinstance(reason, str) and reason in (
                                 (*SUCCESS_STOP_REASONS, *_FAILED_STOP_REASONS))
@@ -454,11 +455,11 @@ class AcpConnection:
                             candidate = frame.get("params")
                             if (isinstance(candidate, dict)
                                     and candidate.get("sessionId") == session_id):
+                                reason = candidate.get("stopReason")
                                 diagnostics.acp_observe(
                                     "end_turn", candidate, method="session/endTurn",
-                                    is_prompt=True, source=source)
+                                    is_prompt=True, source=source, force=(reason == "refusal"))
                                 end_params = candidate
-                                reason = candidate.get("stopReason")
                                 self.prompt_terminal_source = f"{source}_end_turn"
                                 self.prompt_stop_reason = (
                                     reason if isinstance(reason, str) and reason in (
@@ -466,8 +467,7 @@ class AcpConnection:
                                     else "missing" if reason is None else "unknown")
                                 if reason is not None and reason not in SUCCESS_STOP_REASONS:
                                     # Never let a later RPC change this terminal decision.
-                                    if (reason == "refusal" and result is None
-                                            and diagnostics.enabled()):
+                                    if reason == "refusal" and result is None:
                                         await self._observe_late_reply(request_id, deadline)
                                     label = reason if reason in _FAILED_STOP_REASONS else "unknown"
                                     logger.warning("Miora ACP turn failed: stop_reason=%s", label)

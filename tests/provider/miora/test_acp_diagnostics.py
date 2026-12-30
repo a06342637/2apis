@@ -45,7 +45,8 @@ def test_private_strings_never_reach_record_arguments(caplog):
         "result": {"stopReason": secret},
         "error": {
             "code": secret, "type": secret, "message": secret,
-            "data": {"_meta": {secret: secret}, secret: secret},
+            "data": {"_meta": {secret: secret, "codebuddy.ai": {secret: secret}},
+                     secret: secret},
         },
         "errorCode": secret, "errorType": secret,
     }, method=secret, is_prompt=secret)
@@ -54,7 +55,8 @@ def test_private_strings_never_reach_record_arguments(caplog):
         "result": "True", "error": "True", "stop": "other",
         "code": "other", "type": "other", "data": "True", "message": "True",
         "errorCode": "other", "errorType": "other", "meta": "True", "source": "unknown",
-        "metaReason": "absent", "metaKeys": "other", "dataCode": "absent", "dataType": "absent",
+        "metaReason": "absent", "metaKeys": "codebuddy.ai,other", "finishReason": "absent",
+        "nestedMetaKeys": "other", "dataCode": "absent", "dataType": "absent",
     }
     assert caplog.messages[0] == "miora.acp stage=other"
     for record in caplog.records:
@@ -96,8 +98,54 @@ def test_invalid_or_empty_payload(payload, caplog):
         "result": "False", "error": "False", "stop": "absent",
         "code": "absent", "type": "absent", "data": "False", "message": "False",
         "errorCode": "absent", "errorType": "absent", "meta": "False", "source": "unknown",
-        "metaReason": "absent", "metaKeys": "absent", "dataCode": "absent", "dataType": "absent",
+        "metaReason": "absent", "metaKeys": "absent", "finishReason": "absent",
+        "nestedMetaKeys": "absent", "dataCode": "absent", "dataType": "absent",
     }
+
+
+@pytest.mark.parametrize("finish_reason,want", [
+    ("stop", "stop"), ("content_filter", "content_filter"),
+    ("refusal", "refusal"), ("unknown-private-value", "other"),
+])
+def test_codebuddy_meta_finish_reason(finish_reason, want, caplog):
+    fields = observe(caplog, "end_turn", {"_meta": {
+        "codebuddy.ai": {"finishReason": "nested-value"},
+        "codebuddy.ai/finishReason": finish_reason,
+        "timestamp": 123, "traceparent": "00-private",
+    }}, method="session/endTurn", is_prompt=True)
+    assert fields["finishReason"] == want
+    assert fields["nestedMetaKeys"] == "finishReason"
+    assert fields["metaKeys"] == "codebuddy.ai,codebuddy.ai/finishReason,timestamp,traceparent"
+
+
+@pytest.mark.parametrize("nested", [
+    {"finishReason": "stop", "refusalReason": "refusal"},
+    {"finishReason": "content_filter", "category": "content_filter"},
+])
+def test_codebuddy_nested_finish_and_reason_fallback(nested, caplog):
+    fields = observe(caplog, "end_turn", {"_meta": {"codebuddy.ai": nested}},
+                     method="session/endTurn", is_prompt=True)
+    assert fields["finishReason"] == nested["finishReason"]
+    expected_reason = nested["refusalReason"] if "refusalReason" in nested else nested["category"]
+    assert fields["metaReason"] == expected_reason
+    assert fields["nestedMetaKeys"] == ",".join(sorted(nested))
+
+
+def test_acp_nested_meta_keys_are_allowlisted_sorted_and_bounded():
+    from src.provider.miora.diagnostics import _ACP_NESTED_META_KEYS, _acp_nested_meta_keys
+    legal = {key: i for i, key in enumerate(_ACP_NESTED_META_KEYS)}
+    expected = ",".join(sorted(_ACP_NESTED_META_KEYS)[:12] + ["other"])
+    assert _acp_nested_meta_keys({"codebuddy.ai": legal}) == expected
+    assert _acp_nested_meta_keys({"codebuddy.ai": {"SECRET-key": 1}}) == "other"
+    assert _acp_nested_meta_keys({"codebuddy.ai": {}}) == "absent"
+    assert _acp_nested_meta_keys({}) == "absent"
+
+
+def test_force_observe_logs_when_disabled(monkeypatch, caplog):
+    monkeypatch.setattr(d, "enabled", lambda: False)
+    fields = observe(caplog, "end_turn", {"stopReason": "refusal"},
+                     method="session/endTurn", force=True)
+    assert fields["event"] == "end_turn"
 
 
 def test_unexpected_nested_types_and_null_presence(caplog):

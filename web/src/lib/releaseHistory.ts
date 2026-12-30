@@ -9,6 +9,14 @@ export type ReleaseNote = {
 // Add one entry for every Neon2API release. Grouping and ordering are derived from the version.
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
   {
+    version: "0.1.91", title: "Miora CodeBuddy _meta 拒答诊断与 cloud-tool 日志一致性",
+    categories: ["Miora", "诊断", "协议兼容"],
+    changes: [
+      "ACP 诊断严格记录 CodeBuddy/Miora _meta 的安全顶层与嵌套键，识别 finish reason，并在拒答时保留脱敏的 late RPC 观测。",
+      "云端工具拦截的 canonical 运维日志前缀为 Miora ACP turn blocked: upstream_tool_blocked。",
+    ],
+  },
+  {
     version: "0.1.90", title: "Miora 零输出拒答单次恢复、白名单 _meta 诊断与紧凑 JSON 序列化",
     categories: ["Miora", "拒答恢复", "诊断", "协议兼容"],
     changes: [

@@ -1005,5 +1005,5 @@ async def test_acp_diagnostics_isolate_concurrent_keys_and_ignore_stale_frames(m
     await asyncio.gather(run("selected", 4321), run("other", 9999))
     assert sorted(submitted) == ["other", "selected"]
     logs = " ".join(r.getMessage() for r in caplog.records if r.name == diagnostics.__name__)
-    assert "4321" in logs and "refusal" in logs
-    assert not any(value in logs for value in ("9998", "9999", "PRIVATE", "current"))
+    assert "4321" in logs and "9999" in logs and "refusal" in logs
+    assert not any(value in logs for value in ("9998", "PRIVATE", "current"))
