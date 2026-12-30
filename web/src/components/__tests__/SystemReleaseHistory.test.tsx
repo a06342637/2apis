@@ -9,6 +9,17 @@ function note(version: string): ReleaseNote {
 }
 
 describe("SystemReleaseHistory", () => {
+  it("v0.1.91展示 CodeBuddy _meta 拒答诊断与 cloud-tool 日志一致性", () => {
+    render(<SystemReleaseHistory currentVersion="0.1.91" />);
+    const release = screen.getAllByTestId("release-item")
+      .find((row) => row.textContent?.includes("v0.1.91"))!;
+    expect(within(release).getByText("当前版本")).toBeInTheDocument();
+    expect(within(release).getByRole("link", { hidden: true }))
+      .toHaveAttribute("href", "https://github.com/a06342637/2apis/releases/tag/v0.1.91");
+    expect(release).toHaveTextContent("CodeBuddy _meta");
+    expect(release).toHaveTextContent("upstream_tool_blocked");
+  });
+
   it("v0.1.90展示 Miora 零输出拒答单次恢复、白名单诊断与紧凑 JSON 序列化", () => {
     render(<SystemReleaseHistory currentVersion="0.1.90" />);
     const release = screen.getByText("v0.1.90").closest("details")!;
@@ -151,8 +162,9 @@ describe("SystemReleaseHistory", () => {
     expect(versions).toContain("0.1.87");
     expect(versions).toContain("0.1.88");
     expect(versions).toContain("0.1.89");
-    expect(versions[0]).toBe("0.1.90");
-    expect(versions).toHaveLength(84);
+    expect(versions).toContain("0.1.90");
+    expect(versions[0]).toBe("0.1.91");
+    expect(versions).toHaveLength(85);
     expect(RELEASE_NOTES.filter(({ published }) => published === false).map(({ version }) => version))
       .toEqual(["0.1.57"]);
     expect(RELEASE_NOTES.every(({ title, changes, categories }) =>
@@ -189,6 +201,7 @@ describe("SystemReleaseHistory", () => {
         && !row.textContent?.includes("v0.1.86")
         && !row.textContent?.includes("v0.1.87")
         && !row.textContent?.includes("v0.1.88")
+        && !row.textContent?.includes("v0.1.91")
         && !row.textContent?.includes("v0.1.90")
         && !row.textContent?.includes("v0.1.89"));
     expect(subgroups[0]).toHaveTextContent("v0.1.71 – v0.1.74");
@@ -210,6 +223,7 @@ describe("SystemReleaseHistory", () => {
         && !row.textContent?.includes("v0.1.86")
         && !row.textContent?.includes("v0.1.87")
         && !row.textContent?.includes("v0.1.88")
+        && !row.textContent?.includes("v0.1.91")
         && !row.textContent?.includes("v0.1.90")
         && !row.textContent?.includes("v0.1.89"));
     expect(rows[0]).toHaveTextContent("v0.1.74");

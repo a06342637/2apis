@@ -88,7 +88,7 @@ async def test_final_refusal(selected, monkeypatch, caplog, source, outcome):
     logs = [r.getMessage() for r in caplog.records if r.name == diagnostics.__name__]
     assert not any(s in caplog.text for s in ("PRIVATE", "spoof", "9999", "9998"))
     if outcome == "off":
-        assert not logs
+        assert len(logs) == 1 and "event=end_turn" in logs[0]
     else:
         assert len(logs) == 2 and "source=" + source in logs[0]
         if outcome == "missing":
@@ -104,3 +104,53 @@ async def test_expired_read_budget(selected, caplog):
         conn = AcpConnection(http, "https://example.test", "unused")
         await conn._observe_late_reply(1, 0)
     assert "late_rpc_missing" in caplog.text
+
+
+async def test_refusal_observation_is_forced_when_diagnostics_are_disabled(monkeypatch):
+    calls = []
+    monkeypatch.setattr(diagnostics, "enabled", lambda: False)
+
+    def observe(event, payload, **kwargs):
+        calls.append((event, kwargs))
+
+    monkeypatch.setattr(diagnostics, "acp_observe", observe)
+    async with httpx.AsyncClient() as http:
+        connection = AcpConnection(http, "https://example.test", "private")
+
+        async def post(request):
+            await connection._queue.put({"method": "session/endTurn", "params": {
+                "sessionId": "s", "stopReason": "refusal"}})
+            await connection._queue.put({"id": request["id"], "result": {
+                "stopReason": "refusal"}})
+
+        monkeypatch.setattr(connection, "_post", post)
+        with pytest.raises(UpstreamIncompleteResponse):
+            _ = [frame async for frame in connection.rpc_frames(
+                "session/prompt", {"sessionId": "s"})]
+    assert [(event, kwargs["force"]) for event, kwargs in calls] == [
+        ("end_turn", True), ("late_rpc_reply", True),
+    ]
+
+
+async def test_refusal_rpc_reply_is_forced_when_diagnostics_are_disabled(monkeypatch):
+    calls = []
+    monkeypatch.setattr(diagnostics, "enabled", lambda: False)
+
+    def observe(event, payload, **kwargs):
+        calls.append((event, kwargs))
+
+    monkeypatch.setattr(diagnostics, "acp_observe", observe)
+    async with httpx.AsyncClient() as http:
+        connection = AcpConnection(http, "https://example.test", "private")
+
+        async def post(request):
+            await connection._queue.put({"id": request["id"], "result": {
+                "stopReason": "refusal"}})
+            await connection._queue.put({"method": "session/endTurn", "params": {
+                "sessionId": "s", "stopReason": "refusal"}})
+
+        monkeypatch.setattr(connection, "_post", post)
+        with pytest.raises(UpstreamIncompleteResponse):
+            _ = [frame async for frame in connection.rpc_frames(
+                "session/prompt", {"sessionId": "s"})]
+    assert calls[0][0] == "rpc_reply" and calls[0][1]["force"] is True

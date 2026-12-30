@@ -1,4 +1,9 @@
-# 2apis · v0.1.90
+# 2apis · v0.1.91
+
+## v0.1.91 Miora CodeBuddy _meta refusal diagnostics and cloud-tool log consistency
+
+- ACP diagnostics now keep strictly allowlisted CodeBuddy/Miora `_meta` keys, nested keys, and finish reasons, with redacted late-RPC observations retained for refusals.
+- The canonical operational prefix for a blocked cloud tool is `Miora ACP turn blocked: upstream_tool_blocked`.
 
 ## v0.1.90 Miora zero-output refusal recovery, allowlisted _meta diagnostics, and compact JSON serialization
 

@@ -74,7 +74,7 @@
 
 ### 方式一：Docker Compose（推荐）
 
-支持 Linux AMD64 / ARM64。镜像示例跟随当前源码版本（`docker pull ghcr.io/a06342637/2apis:v0.1.90`），仅在对应镜像发布后可拉取；尚未发布的源码请使用下文的本地构建方式。
+支持 Linux AMD64 / ARM64。镜像示例跟随当前源码版本（`docker pull ghcr.io/a06342637/2apis:v0.1.91`），仅在对应镜像发布后可拉取；尚未发布的源码请使用下文的本地构建方式。
 
 ```bash
 cat > .env <<'EOF'
@@ -286,6 +286,11 @@ Miora 沙箱准备阶段若明确返回 `FailedOperation.RequestInProgress` 且�
 
 补齐小浣熊近期新增与已有连字符版本号模型的规范命名映射（`sn-glm-5-4` → `glm-5.4`、`sn-kimi-k3-1-pro` → `kimi-k3.1-pro`、`sn-deepseek-v4-1-flash-1214` → `deepseek-v4.1-flash-1214`、`sn-sensenova-6-9-flash` → `sensenova-6.9-flash`），使 `kimi-k3.1-pro` 可与 CodeArts / Miora 同名合并、其余新品展示与对外 ID 统一使用小数点版本号；转发仍按真实目录原 ID 下发。同时解析上游目录 `params.context_window` 与 `params.max_tokens`，补齐小浣熊模型的上下文长度与最大输出元数据。
 
+
+## v0.1.91 Miora CodeBuddy _meta 拒答诊断与 cloud-tool 日志一致性
+
+- ACP 诊断严格记录 CodeBuddy/Miora `_meta` 的安全顶层与嵌套键，识别 finish reason，并在拒答时保留脱敏的 late RPC 观测。
+- 云端工具拦截的 canonical 运维日志前缀为 `Miora ACP turn blocked: upstream_tool_blocked`。
 
 ## v0.1.90 Miora 零输出拒答单次恢复、白名单 _meta 诊断与紧凑 JSON 序列化
 

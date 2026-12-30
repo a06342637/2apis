@@ -1,5 +1,10 @@
 # Neon2API 设计文档
 
+## v0.1.91：Miora CodeBuddy _meta 拒答诊断与 cloud-tool 日志一致性
+
+- ACP 诊断识别 CodeBuddy/Miora 的严格白名单 `_meta` 键、嵌套键和 finish reason，拒答相关观测在诊断窗口关闭时仍保持脱敏记录。
+- 拒答回合统一记录 `late_rpc_reply`，云端工具拦截运维日志 canonical prefix 为 `Miora ACP turn blocked: upstream_tool_blocked`。
+
 ## v0.1.89：Miora 免审内置工具防护与旧思考精简
 
 - **源头禁令与旧思考精简**：`miora.tools` 在指令与契约中显式禁止 Miora 免审内置云端工具（`ToolSearch`、`DeferExecuteTool`、`Fetch`/`WebFetch`、`WebSearch`、`Agent`/`Task`、`Skill`、`TodoWrite` 及云端 MCP 工具），明确 `caller__*` 不存在于 Miora 延迟工具注册表；携带客户端工具编码 ACP `Conversation JSON` 时仅剥离早于最后一条 `user` 消息的旧轮次 `assistant.reasoning_content`（无工具纯对话保持原样，不改原 `payload`，当轮思考及全部客户端工具定义、`content`/`tool_calls`/`tool` 历史 100% 保留）。

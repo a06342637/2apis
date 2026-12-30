@@ -73,7 +73,9 @@ _ACP_META_KEYS = frozenset(("refusalReason", "reason", "stopReason", "stopDetail
                             "category", "errorType", "errorCode", "code", "type",
                             "status", "source", "usage", "quota", "model", "provider",
                             "retryable", "traceId", "requestId", "sessionId", "details",
-                            "message", "error", "info", "warnings", "claudeCode", "miora"))
+                            "message", "error", "info", "warnings", "claudeCode", "miora",
+                            "codebuddy.ai", "codebuddy.ai/finishReason", "timestamp",
+                            "traceparent"))
 _ACP_STAGES = ("prepare", "connect", "initialize", "set_model", "prompt", "stack_exit",
                "late_rpc_missing")
 _ACP_EVENTS = ("rpc_reply", "late_rpc_reply", "end_turn", "notification")
@@ -89,6 +91,18 @@ _ACP_TYPES = (
     "permission_denied", "forbidden", "rate_limit_error", "rate_limit_exceeded",
     "rate_limited", "runtime_error",
 )
+_ACP_FINISH_REASONS = (
+    "stop", "refusal", "content_filter", "length", "tool_calls",
+    "max_tokens", "error", "cancelled", "canceled",
+)
+_ACP_NESTED_META_KEYS = frozenset((
+    "requestId", "conversationRequestId", "lfConvId", "lfConvReqId",
+    "sandboxEpoch", "uuid", "phase", "status", "mode", "offset",
+    "parentToolUseId", "isFinalStop", "finishReason", "refusalReason",
+    "reason", "stopReason", "stopDetail", "category", "errorType",
+    "errorCode", "code", "type", "message", "error",
+    "availableModels", "telemetryClientInfo",
+))
 
 
 def _acp_dict(value: Any) -> dict:
@@ -113,6 +127,20 @@ def _acp_meta_keys(meta: dict) -> str:
     return ",".join(safe) if safe else "absent"
 
 
+def _acp_nested_meta_keys(meta: dict) -> str:
+    """Return only safe nested CodeBuddy _meta key names, never their values."""
+    nested = _acp_dict(meta.get("codebuddy.ai"))
+    safe = sorted({key for key in nested
+                   if type(key) is str and key in _ACP_NESTED_META_KEYS})
+    filtered = len(safe) != len(nested)
+    if len(safe) > 12:
+        safe = safe[:12]
+        filtered = True
+    if filtered:
+        safe.append("other")
+    return ",".join(safe) if safe else "absent"
+
+
 def _acp_code(value: Any) -> int | str:
     if value is _ACP_MISSING:
         return "absent"
@@ -129,9 +157,9 @@ def acp_stage(stage: str) -> None:
 
 
 def acp_observe(event: str, payload: Any, *, method: Any = _ACP_MISSING,
-                is_prompt: bool = False, source: str = "unknown") -> None:
+                is_prompt: bool = False, source: str = "unknown", force: bool = False) -> None:
     try:
-        if not enabled():
+        if not force and not enabled():
             return
         kind = _acp_label(event, _ACP_EVENTS)
         root = _acp_dict(payload)
@@ -145,16 +173,28 @@ def acp_observe(event: str, payload: Any, *, method: Any = _ACP_MISSING,
             if candidate:
                 meta = candidate
                 break
+        nested = _acp_dict(meta.get("codebuddy.ai"))
+        finish_reason = meta.get("codebuddy.ai/finishReason", _ACP_MISSING)
+        if finish_reason is _ACP_MISSING:
+            finish_reason = nested.get("finishReason", _ACP_MISSING)
         reason = _ACP_MISSING
-        for key in ("refusalReason", "reason", "stopReason", "stopDetail", "category", "errorType"):
+        for key in ("refusalReason", "reason", "stopReason", "stopDetail", "category",
+                    "errorType", "codebuddy.ai/finishReason"):
             if key in meta:
                 reason = meta[key]
                 break
+        if reason is _ACP_MISSING:
+            for key in ("refusalReason", "reason", "stopReason", "stopDetail", "category",
+                        "errorType", "finishReason"):
+                if key in nested:
+                    reason = nested[key]
+                    break
         logger.info(
             "miora.acp event=%s method=%s prompt=%s result=%s error=%s "
             "stop=%s code=%s type=%s data=%s message=%s "
             "errorCode=%s errorType=%s meta=%s source=%s "
-            "metaReason=%s metaKeys=%s dataCode=%s dataType=%s",
+            "metaReason=%s metaKeys=%s finishReason=%s nestedMetaKeys=%s "
+            "dataCode=%s dataType=%s",
             kind, _acp_label(method, _ACP_METHODS), is_prompt is True,
             "result" in root, raw_error is not _ACP_MISSING,
             _acp_label(body.get("stopReason", root.get("stopReason", _ACP_MISSING)),
@@ -167,8 +207,10 @@ def acp_observe(event: str, payload: Any, *, method: Any = _ACP_MISSING,
                        _ACP_TYPES),
             "_meta" in root or "_meta" in body or "_meta" in err or "_meta" in data,
             _acp_label(source, ("get", "post", "unknown")),
-            _acp_label(reason, _ACP_TYPES + _ACP_REASONS),
+            _acp_label(reason, _ACP_TYPES + _ACP_REASONS + _ACP_FINISH_REASONS),
             _acp_meta_keys(meta),
+            _acp_label(finish_reason, _ACP_FINISH_REASONS),
+            _acp_nested_meta_keys(meta),
             _acp_code(data.get("code", _ACP_MISSING)),
             _acp_label(data.get("type", _ACP_MISSING), _ACP_TYPES),
         )
